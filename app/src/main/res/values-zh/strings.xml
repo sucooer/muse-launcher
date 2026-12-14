@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Muse 登录器</string>
+    <string name="app_name">Muse 登录器 Plus</string>
     <string name="drawer_title">Muse 账号</string>
     <string name="accounts_count_fmt">%d 个账号 · 相互隔离</string>
     <string name="add_account">添加 Muse 账号</string>
@@ -131,8 +131,8 @@
     <string name="toast_shortcut_invalid">该账号已删除或快捷方式已失效</string>
     <string name="config_name">名称</string>
     <string name="config_proxy">代理</string>
-    <string name="config_proxy_ph">如 127.0.0.1:7890 或 socks5://127.0.0.1:1080</string>
-    <string name="config_proxy_hint">留空则跟随系统网络，支持 http / https / socks5。</string>
+    <string name="config_proxy_ph">如 127.0.0.1:7890、socks5://…、vless://… 或 vmess://…</string>
+    <string name="config_proxy_hint">本应用模式下，填了就优先用这个账号代理；留空才走全局代理（全局也留空则跟随系统网络）。支持 http / https / socks5（可带认证）、vless://（Reality、ws+tls、grpc、httpupgrade、xhttp、明文）、vmess://（ws+tls 等），与全局代理一致。</string>
     <string name="config_proxy_detect">探测</string>
     <string name="config_proxy_detecting">正在探测本机 Clash 端口…</string>
     <string name="config_proxy_saved">已保存到账号</string>
@@ -492,4 +492,23 @@
     <string name="plugin_btn_return">返回插件</string>
     <string name="plugin_btn_close">关闭插件</string>
     <string name="plugin_diag_title">Muse 燃料桥接诊断</string>
+    <string name="gs_proxy_title">全局代理</string>
+    <string name="gs_proxy_sub">支持 http / https / socks5（可带认证）/ vless://（Reality、ws+tls、grpc、httpupgrade、xhttp、明文）/ vmess://（ws+tls 等），填了打开应用自动运行，留空不运行。本应用模式下由没填账号代理的账号共用，填了账号代理的账号优先用自己的；全手机 VPN 模式下统一走全局代理（单核心），账号代理不生效。代理范围可切换本应用 / 全手机 VPN，所有协议都可用于全手机模式。</string>
+    <string name="gs_proxy_hint">http / https / socks5 / vless:// / vmess://…</string>
+    <string name="gs_proxy_scope_app">代理范围：本应用（点按切换为全手机 VPN）</string>
+    <string name="gs_proxy_scope_vpn">代理范围：全手机 VPN（点按切换为本应用）</string>
+    <string name="gs_proxy_save">保存并启动</string>
+    <string name="gs_proxy_test">测试代理（写 diag 日志）</string>
+    <string name="gs_proxy_cleared">全局代理已清空；没填账号代理的账号跟随系统网络</string>
+    <string name="gs_proxy_running_app">全局代理运行中（本应用 · 127.0.0.1:1081）· %1$s</string>
+    <string name="gs_proxy_running_vpn">全局代理运行中（全手机 VPN）· %1$s</string>
+    <string name="gs_proxy_failed">全局代理启动失败：%1$s</string>
+    <string name="gs_proxy_testing">测试中…</string>
+    <string name="gs_proxy_empty">先填全局代理</string>
+    <string name="gs_proxy_vpn_denied">VPN 权限未授予，已退回本应用模式</string>
+    <string name="toast_startup_healed">已从上次的坏状态恢复：全屏已清除，账号和代理配置保留</string>
+    <string name="toast_startup_safe_mode">安全模式：本次跳过代理自动启动和插件扫描。重启应用可恢复正常，或在设置里重新保存代理</string>
+    <string name="toast_startup_proxy_failed">代理启动失败，应用已照常打开。日志在 Download/MuseLauncherPlus/logs/</string>
+    <string name="toast_plugin_page_failed">插件页面加载失败，可返回重试。详情见 Download/MuseLauncherPlus/logs/</string>
+    <string name="gs_log_path">日志：%1$s</string>
 </resources>

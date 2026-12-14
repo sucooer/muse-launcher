@@ -124,10 +124,12 @@ public final class ProxyProbe {
         return "http://127.0.0.1:" + port;
     }
 
-    /** 从代理地址取协议标签（测活结果展示用）："HTTP" / "SOCKS5" / "SOCKS4" / "HTTPS"。 */
+    /** 从代理地址取协议标签（测活结果展示用）："HTTP" / "SOCKS5" / "SOCKS4" / "HTTPS" / "VLESS" / "VMESS"。 */
     public static String protocolLabel(String proxy) {
         if (proxy == null) return "HTTP";
-        String lower = proxy.toLowerCase();
+        String lower = proxy.trim().toLowerCase(java.util.Locale.ROOT);
+        if (lower.startsWith("vless://")) return "VLESS";
+        if (lower.startsWith("vmess://")) return "VMESS";
         if (lower.startsWith("socks5://") || lower.startsWith("socks://")) return "SOCKS5";
         if (lower.startsWith("socks4://")) return "SOCKS4";
         if (lower.startsWith("https://")) return "HTTPS";

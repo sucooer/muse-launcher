@@ -6,6 +6,12 @@ on:
   pull_request:
   workflow_dispatch:
 
+env:
+  # This fork is a separate app from upstream and is always signed with the
+  # same fixed release keystore, so every CI build upgrades in place.
+  EXPECTED_PACKAGE: io.muselauncher.plus
+  EXPECTED_CERT_SHA256: 804f07d71c2b60642530a375e53973fac84e33cace38e553ad5ae8e612f34772
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -24,19 +30,71 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
 
+      - name: Fetch proxy cores (pinned + SHA-256)
+        run: bash scripts/fetch-proxy-cores.sh
+
       - name: Run unit tests
         run: ./gradlew testDebugUnitTest --stacktrace
 
-      - name: Build release APK
+      # Pull requests (including forks) have no signing secrets: tests only,
+      # never a misleading release APK signed with a throwaway key.
+      - name: Pull request - skipping signed release build
+        if: github.event_name == 'pull_request'
+        run: echo "PR build runs tests only; signed release APK is built on push / manual dispatch."
+
+      - name: Restore fixed release keystore
+        if: github.event_name != 'pull_request'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          missing=""
+          [ -n "$ANDROID_KEYSTORE_BASE64" ] || missing="$missing ANDROID_KEYSTORE_BASE64"
+          [ -n "$ANDROID_KEYSTORE_PASSWORD" ] || missing="$missing ANDROID_KEYSTORE_PASSWORD"
+          [ -n "$ANDROID_KEY_ALIAS" ] || missing="$missing ANDROID_KEY_ALIAS"
+          [ -n "$ANDROID_KEY_PASSWORD" ] || missing="$missing ANDROID_KEY_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::error::Signing secrets missing:$missing - refusing to build a release APK with a temporary debug key."
+            exit 1
+          fi
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          chmod 600 "$RUNNER_TEMP/release.keystore"
+
+      - name: Build release APK (fixed signing)
+        if: github.event_name != 'pull_request'
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/release.keystore
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./gradlew assembleRelease --stacktrace
 
+      - name: Verify APK package and signing certificate
+        if: github.event_name != 'pull_request'
+        run: |
+          APK=app/build/outputs/apk/release/app-release.apk
+          BT="$ANDROID_HOME/build-tools/34.0.0"
+          BADGING=$("$BT/aapt2" dump badging "$APK")
+          echo "$BADGING" | head -3
+          echo "$BADGING" | grep -q "package: name='$EXPECTED_PACKAGE'" || {
+            echo "::error::APK package is not $EXPECTED_PACKAGE"; exit 1; }
+          CERT=$("$BT/apksigner" verify --print-certs "$APK" \
+            | grep -m1 "certificate SHA-256 digest:" | awk '{print $NF}' | tr 'A-F' 'a-f')
+          echo "Signing certificate SHA-256: $CERT"
+          [ "$CERT" = "$EXPECTED_CERT_SHA256" ] || {
+            echo "::error::Signing certificate does not match the fixed release keystore."; exit 1; }
+
       - name: Generate SHA256 checksum
+        if: github.event_name != 'pull_request'
         run: |
           cd app/build/outputs/apk/release
           sha256sum app-release.apk > app-release.apk.sha256
           cat app-release.apk.sha256
 
       - name: Upload APK
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: muse-launcher-apk

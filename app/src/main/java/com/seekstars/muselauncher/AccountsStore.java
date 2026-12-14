@@ -32,6 +32,10 @@ public class AccountsStore {
     private static final String KEY_PLUGIN_FUEL_ACCOUNT_ID = "plugin_fuel_account_id";
     private static final String KEY_PLUGIN_FUEL_DEMO = "plugin_fuel_demo";
     private static final String KEY_PLUGIN_CATALOG_URL = "plugin_catalog_url";
+    private static final String KEY_GLOBAL_PROXY = "global_proxy";
+    private static final String KEY_GLOBAL_PROXY_VPN = "global_proxy_vpn";
+    private static final String KEY_LAST_SEEN_VERSION = "last_seen_version_code";
+    private static final String KEY_INCOMPLETE_STARTUPS = "incomplete_startup_streak";
 
     private final KeyValueStore prefs;
     private final ProxyCrypto proxyCrypto;
@@ -454,5 +458,71 @@ public class AccountsStore {
 
     public synchronized void setPluginCatalogUrl(String url) {
         prefs.putString(KEY_PLUGIN_CATALOG_URL, url == null ? "" : url.trim());
+    }
+
+    // ---------- 全局代理（所有账号共用，留空不运行） ----------
+
+    /** 全局代理链接明文（落盘整条加密，vmess 没有 @ 也照样加密）；解密失败返回空串。 */
+    public synchronized String getGlobalProxy() {
+        String v = prefs.getString(KEY_GLOBAL_PROXY, "");
+        if (v == null || v.isEmpty()) return "";
+        if (ProxyCrypto.isEncrypted(v)) {
+            String plain = proxyCrypto.decrypt(v);
+            return plain == null ? "" : plain;
+        }
+        return v;
+    }
+
+    public synchronized void setGlobalProxy(String proxy) {
+        String v = proxy == null ? "" : proxy.trim();
+        if (v.isEmpty()) {
+            prefs.putString(KEY_GLOBAL_PROXY, "");
+            return;
+        }
+        String enc = proxyCrypto.encrypt(v);
+        prefs.putString(KEY_GLOBAL_PROXY, enc != null ? enc : v);
+    }
+
+    /** 代理范围：true=全手机 VPN/TUN，false=仅本应用。 */
+    public synchronized boolean isGlobalProxyVpn() {
+        return prefs.getBoolean(KEY_GLOBAL_PROXY_VPN, false);
+    }
+
+    public synchronized void setGlobalProxyVpn(boolean vpn) {
+        prefs.putBoolean(KEY_GLOBAL_PROXY_VPN, vpn);
+    }
+
+    // ---------- 启动自愈/安全阀状态（见 StartupGuard） ----------
+
+    /** 上次启动见到的 versionCode；1.7.1 及更早从没写过这个键，返回 0。 */
+    public long getLastSeenVersionCode() {
+        return prefs.getLong(KEY_LAST_SEEN_VERSION, 0L);
+    }
+
+    /** 连续没走到首帧的启动次数；旧版本无此键，返回 0。 */
+    public int getIncompleteStartupStreak() {
+        long v = prefs.getLong(KEY_INCOMPLETE_STARTUPS, 0L);
+        return v <= 0 ? 0 : v > 99 ? 99 : (int) v;
+    }
+
+    /**
+     * 启动一开始就同步落盘（commit，不是 apply）：版本 + 本次未完成标记，
+     * 必要时同时清掉持久化全屏。这样这次启动若黑屏被杀，下次一定看得到标记。
+     * 只碰这三个键：账号、登录态、全局/账号代理配置一概不动。
+     */
+    public synchronized void saveStartupState(long versionCode, int streak,
+                                              boolean clearFullscreen) {
+        Map<String, Object> vals = new HashMap<>();
+        vals.put(KEY_LAST_SEEN_VERSION, versionCode);
+        vals.put(KEY_INCOMPLETE_STARTUPS, (long) Math.max(0, streak));
+        if (clearFullscreen) vals.put(KEY_FULLSCREEN, false);
+        prefs.commitAll(vals);
+    }
+
+    /** 首帧已显示：清未完成标记（同步落盘，避免刚进界面被杀又算一次失败）。 */
+    public synchronized void markStartupCompleted() {
+        Map<String, Object> vals = new HashMap<>();
+        vals.put(KEY_INCOMPLETE_STARTUPS, 0L);
+        prefs.commitAll(vals);
     }
 }

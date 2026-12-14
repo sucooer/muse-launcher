@@ -82,10 +82,13 @@ public class AccountConfigActivity extends AppCompatActivity {
     private boolean pendingSave = false;
     /** 测活时代理 URL 内嵌的账密（供 407 挑战应答） */
     private String[] testCreds;
+    /** 本次测活捕获的代理（核心启动期间用户改输入框也不串协议标签） */
+    private String testingProxy = "";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         store = new AccountsStore(this);
+        ProxyHelper.init(this, store);
         LocaleHelper.applyLanguage(store.getLanguage());
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_config);
@@ -512,9 +515,40 @@ public class AccountConfigActivity extends AppCompatActivity {
         testBtn.setEnabled(false);
         testBtn.setText(R.string.config_proxy_testing);
         testStatus.setText("");
+        timeoutRunnable = null;
+        testingProxy = proxy;
 
-        // 临时应用被测代理
-        ProxyHelper.apply(proxy);
+        if (ProxyLink.needsCore(proxy)) {
+            // applyExplicit 只会异步启动核心，立刻 loadUrl 会撞上核心未就绪，
+            // vless/vmess 等首测可能假报错。先在后台等核心就绪（ensure 内部
+            // 有界超时，null=成功，否则是脱敏的可读原因），成功才回 UI 线程
+            // 显式应用这条账号链接并开始测活；10 秒测活超时也从核心就绪后
+            // 起算，耗时不含核心启动。testing + 按钮禁用在此期间一直保持。
+            Thread coreThread = new Thread(() -> {
+                String error;
+                try {
+                    error = ProxyCore.ensure(proxy);
+                } catch (Exception e) {
+                    error = "代理核心启动失败";
+                }
+                final String coreError = error;
+                runOnUiThread(() -> {
+                    if (!testing || isFinishing() || isDestroyed()) return;
+                    if (coreError != null) finishTest(false, coreError, 0);
+                    else startProxyTest(proxy);
+                });
+            }, "account-proxy-core");
+            coreThread.setDaemon(true);
+            coreThread.start();
+            return;
+        }
+        startProxyTest(proxy);
+    }
+
+    /** 核心已就绪（或本就不需要核心）后，临时应用被测代理并跑 WebView 测活。 */
+    private void startProxyTest(String proxy) {
+        // 临时应用被测代理（显式链接，绕过账号/全局优先级）
+        ProxyHelper.applyExplicit(proxy);
         testCreds = parseProxyCreds(proxy);
         final long start = SystemClock.uptimeMillis();
         ipLookupStage = false;
@@ -594,7 +628,7 @@ public class AccountConfigActivity extends AppCompatActivity {
         }
         testBtn.setEnabled(true);
         testBtn.setText(R.string.config_proxy_test);
-        String protocol = ProxyProbe.protocolLabel(proxyInput.getText().toString().trim());
+        String protocol = ProxyProbe.protocolLabel(testingProxy);
         String base = getString(R.string.config_proxy_ok) + "（" + ms + " ms）· " + protocol + " · "
                 + (info != null
                 ? getString(R.string.config_proxy_exit_ip_fmt, info.display())
@@ -662,7 +696,8 @@ public class AccountConfigActivity extends AppCompatActivity {
     private void finishTest(boolean ok, String err, long ms) {
         if (!testing) return;
         testing = false;
-        handler.removeCallbacks(timeoutRunnable);
+        // 核心启动失败时测活超时还没挂上，timeoutRunnable 可能为 null
+        if (timeoutRunnable != null) handler.removeCallbacks(timeoutRunnable);
         if (testWebView != null) {
             testWebView.destroy();
             testWebView = null;

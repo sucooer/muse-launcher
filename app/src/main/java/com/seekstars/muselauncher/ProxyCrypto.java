@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.security.SecureRandom;
 import java.util.Base64;
+import java.util.Locale;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -139,13 +140,33 @@ public class ProxyCrypto {
         return value != null && value.startsWith(PREFIX);
     }
 
-    /** 代理地址里是否带账密（user:pass@ 或 user@）。 */
+    /**
+     * 代理/订阅链接是否应按带凭据加密落盘：vless/vmess 一律算（vmess 的
+     * base64 通常没有 @，旧判定会漏掉明文落盘）；带非空 query 的 http(s)
+     * 也算（订阅 URL 的 token 常在 query 里，普通无认证代理没有 query，
+     * 即使误加密也无害）；其余看 user:pass@ / user@。
+     * 注意 token 在路径里的订阅 URL 这里认不出，订阅字段集成时应整条无条件加密。
+     */
     static boolean hasCredentials(String proxy) {
         if (proxy == null) return false;
-        int at = proxy.indexOf('@');
-        if (at < 0) return false;
-        int scheme = proxy.indexOf("://");
-        String head = scheme >= 0 ? proxy.substring(scheme + 3, at) : proxy.substring(0, at);
-        return !head.isEmpty();
+        String s = proxy.trim();
+        if (s.isEmpty()) return false;
+        String lower = s.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("vless://") || lower.startsWith("vmess://")) return true;
+        int scheme = s.indexOf("://");
+        if (scheme >= 0) {
+            String name = lower.substring(0, scheme);
+            if (name.equals("http") || name.equals("https")) {
+                int q = s.indexOf('?', scheme + 3);
+                if (q >= 0) {
+                    int hash = s.indexOf('#', q + 1);
+                    int end = hash >= 0 ? hash : s.length();
+                    if (end > q + 1) return true;
+                }
+            }
+        }
+        int at = s.indexOf('@');
+        if (at <= 0) return false;
+        return scheme < 0 || at > scheme + 3;
     }
 }

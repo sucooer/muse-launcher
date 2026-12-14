@@ -327,4 +327,66 @@ public class MergedPoolStoreTest {
         assertEquals("switch_weekly", evG.detail);
         assertEquals("继续写完", evG.userDraft);
     }
+
+    private static String persistedPoolProxy(File dir) throws Exception {
+        File f = new File(dir, "merged_pools.json");
+        org.json.JSONObject root = new org.json.JSONObject(new String(
+                java.nio.file.Files.readAllBytes(f.toPath()),
+                java.nio.charset.StandardCharsets.UTF_8));
+        return root.getJSONArray("pools").getJSONObject(0).getString("proxy");
+    }
+
+    @Test
+    public void poolProxy_oldPlaintextMigratesToCiphertextOnNextSave() throws Exception {
+        File dir = tmp.newFolder("pool_proxy_crypto");
+        ProxyCrypto crypto = new ProxyCrypto(new ProxyCrypto.MemoryKeyProvider());
+        MergedPoolStore store = new MergedPoolStore(dir, crypto);
+        MergedPoolStore.MergedAccountPool pool =
+                store.createPool("加密组", Arrays.asList(1L, 2L), 1000L);
+        String vmess = "vmess://eyJwbGFjZWhvbGRlciI6dHJ1ZX0=";
+
+        // 模拟旧版明文落盘：直接把 JSON 里的 proxy 写成明文
+        File f = new File(dir, "merged_pools.json");
+        org.json.JSONObject root = new org.json.JSONObject(new String(
+                java.nio.file.Files.readAllBytes(f.toPath()),
+                java.nio.charset.StandardCharsets.UTF_8));
+        root.getJSONArray("pools").getJSONObject(0).put("proxy", vmess);
+        java.nio.file.Files.write(f.toPath(),
+                root.toString(2).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+        // 旧明文原样读出，不丢数据；任一次后续保存（改名）后落盘变密文
+        MergedPoolStore migrated = new MergedPoolStore(dir, crypto);
+        assertEquals(vmess, migrated.getPool(pool.id).proxy);
+        assertTrue(migrated.renamePool(pool.id, "加密组二"));
+        String persisted = persistedPoolProxy(dir);
+        assertTrue(ProxyCrypto.isEncrypted(persisted));
+        assertFalse(persisted.contains("vmess"));
+        assertEquals(vmess, new MergedPoolStore(dir, crypto).getPool(pool.id).proxy);
+
+        // 无认证代理仍明文落盘
+        assertTrue(migrated.updatePoolConfig(pool.id, "加密组二", "", false,
+                "http://127.0.0.1:7890", false, Collections.emptyList(), null));
+        assertEquals("http://127.0.0.1:7890", persistedPoolProxy(dir));
+    }
+
+    @Test
+    public void poolProxy_decryptFailureKeepsCiphertext() throws Exception {
+        File dir = tmp.newFolder("pool_proxy_decrypt_fail");
+        ProxyCrypto crypto = new ProxyCrypto(new ProxyCrypto.MemoryKeyProvider());
+        MergedPoolStore store = new MergedPoolStore(dir, crypto);
+        MergedPoolStore.MergedAccountPool pool =
+                store.createPool("密文组", Arrays.asList(1L, 2L), 1000L);
+        assertTrue(store.updatePoolConfig(pool.id, "密文组", "", false,
+                "vmess://eyJwbGFjZWhvbGRlciI6dHJ1ZX0=", false,
+                Collections.emptyList(), null));
+        String token = persistedPoolProxy(dir);
+        assertTrue(ProxyCrypto.isEncrypted(token));
+
+        // 换一把密钥读：解密失败保留密文，后续保存也不清空/重加密
+        ProxyCrypto other = new ProxyCrypto(new ProxyCrypto.MemoryKeyProvider());
+        MergedPoolStore reloaded = new MergedPoolStore(dir, other);
+        assertEquals(token, reloaded.getPool(pool.id).proxy);
+        assertTrue(reloaded.renamePool(pool.id, "密文组二"));
+        assertEquals(token, persistedPoolProxy(dir));
+    }
 }

@@ -22,6 +22,8 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioManager;
 import android.net.Uri;
+import android.net.VpnService;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
@@ -123,6 +125,7 @@ import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -155,6 +158,15 @@ public class MainActivity extends AppCompatActivity {
 
     private AccountsStore store;
     private ProfileStore profileStore;
+    /** 本进程的启动自愈/安全阀决策（只在首个 MainActivity 评估一次，重建 Activity 不重算） */
+    private static StartupGuard.Plan startupPlan;
+    private static boolean startupCompleted;
+    /** 安全阀模式：本进程不自动启动代理；用户手动保存代理/改账号配置时解除 */
+    private static boolean proxyAutoStartSuppressed;
+    /** 原生网络代理短缓存：插件市场一屏缩略图不要逐张重跑核心 ensure（仅后台线程访问） */
+    private volatile String cachedNativeProxy;
+    private volatile long cachedNativeProxyAccountId = Long.MIN_VALUE;
+    private volatile long cachedNativeProxyAtMs;
     private boolean darkTheme = true;
 
     private View rootFrame;
@@ -324,6 +336,7 @@ public class MainActivity extends AppCompatActivity {
     private TextView btnCheckUpdate;
     private ActivityResultLauncher<Uri> pickDownloadDirLauncher;
     private ActivityResultLauncher<Intent> installPermissionLauncher;
+    private ActivityResultLauncher<Intent> vpnPermissionLauncher;
     private ActivityResultLauncher<String> backupExportLauncher;
     private ActivityResultLauncher<String[]> backupImportLauncher;
     private boolean pendingExportIncludeCreds = false;
@@ -381,6 +394,9 @@ public class MainActivity extends AppCompatActivity {
     private final SparseArray<Boolean> webErrored = new SparseArray<>();
     /** 加载耗时统计起点 */
     private final SparseArray<Long> loadStartAt = new SparseArray<>();
+    /** 每个 WebView 实例的启动期自动恢复状态机（按实例身份，销毁即移除） */
+    private final Map<WebView, StartupReloadPolicy> startupReloadPolicies =
+            new IdentityHashMap<>();
     /** 临时用于捕获 window.open / target="_blank" 的桥接 WebView，防止泄漏 */
     private final Set<WebView> transientPopups = new HashSet<>();
     private WebView currentWebView;
@@ -421,6 +437,12 @@ public class MainActivity extends AppCompatActivity {
      *  改为主线程分块（每块 20 个账号，块间让出一帧），账号多时不阻塞 UI，脏标记合并请求 */
     private static final int PROBE_CHUNK = 20;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    /** 代理核心就绪回调在后台线程触发，一律转 UI 线程再碰 WebView */
+    private final Runnable proxyCoreReadyListener =
+            () -> mainHandler.post(this::reloadStartupPendingWebViews);
+    /** 显式保存/测试全局代理切核心期间不响应就绪重载（那时核心跑的是全局
+     *  链接，恢复到当前有效代理后由显式路径自己补一次检查） */
+    private volatile boolean explicitCoreSwitchInProgress;
     private final java.util.concurrent.atomic.AtomicBoolean probeRunning =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private final java.util.concurrent.atomic.AtomicBoolean probeDirty =
@@ -433,7 +455,36 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        // 日志最先装：黑屏/崩溃也要在 Download/MuseLauncherPlus/logs/ 留下痕迹。
+        // AppLog 内部全后台 + 吞异常，绝不阻塞或拖垮启动。
+        AppLog.init(this);
         store = new AccountsStore(this);
+        if (startupPlan == null) {
+            boolean hasState = !store.all().isEmpty() || store.isFullscreen()
+                    || !store.getGlobalProxy().isEmpty();
+            startupPlan = StartupGuard.decide(store.getLastSeenVersionCode(),
+                    BuildConfig.VERSION_CODE, store.getIncompleteStartupStreak(),
+                    store.isFullscreen(), hasState);
+            // 同步落盘（commit）：这次启动若又黑屏被杀，下次必须看得到未完成标记。
+            // 只清坏的恢复状态（持久化全屏）；账号、登录态、代理配置本身一概不动。
+            store.saveStartupState(startupPlan.versionToPersist,
+                    startupPlan.streakToPersist, startupPlan.clearPersistedFullscreen);
+            proxyAutoStartSuppressed = !startupPlan.autoStartProxy;
+            AppLog.log("Startup", "start ver=" + BuildConfig.VERSION_NAME
+                    + "(" + BuildConfig.VERSION_CODE + ") device=" + Build.MANUFACTURER
+                    + " " + Build.MODEL + " android=" + Build.VERSION.RELEASE
+                    + " sdk=" + Build.VERSION.SDK_INT
+                    + " firstRunOfVersion=" + startupPlan.firstRunOfVersion
+                    + " healed=" + startupPlan.healedLegacyState
+                    + " safeMode=" + startupPlan.safeMode
+                    + " streak=" + startupPlan.streakToPersist
+                    + " restoreFullscreen=" + startupPlan.restoreFullscreen
+                    + " autoStartProxy=" + startupPlan.autoStartProxy);
+        }
+        ProxyHelper.init(this, store);
+        // 必须在 autostart / 首次 switchTo 之前注册：核心就绪后恢复启动期
+        // 向死本机口加载而失败/挂起的 WebView（onDestroy 注销）。
+        ProxyCore.setReadyListener(proxyCoreReadyListener);
         darkTheme = store.isDarkTheme();
         AppCompatDelegate.setDefaultNightMode(
                 darkTheme ? AppCompatDelegate.MODE_NIGHT_YES : AppCompatDelegate.MODE_NIGHT_NO);
@@ -441,7 +492,9 @@ public class MainActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
 
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+            AppLog.log("Startup", "webview multi-profile unsupported");
             showWebViewUpgradeDialog();
+            mainHandler.post(this::markStartupCompletedOnce);
             return;
         }
         if (BuildConfig.DEBUG) {
@@ -558,6 +611,20 @@ public class MainActivity extends AppCompatActivity {
                 });
         importPluginZipLauncher = registerForActivityResult(
                 new ActivityResultContracts.OpenDocument(), this::onPluginZipUriPicked);
+        vpnPermissionLauncher = registerForActivityResult(
+                new ActivityResultContracts.StartActivityForResult(), result -> {
+                    if (result.getResultCode() == RESULT_OK) {
+                        GlobalProxyVpnService.start(this);
+                    } else {
+                        store.setGlobalProxyVpn(false);
+                        ProxyCore.diag("vpn permission denied, app mode");
+                        // 回本应用模式即恢复账号优先，核心/ProxyController 一并切回
+                        reapplyCurrentProxy();
+                        toast(getString(R.string.gs_proxy_vpn_denied));
+                    }
+                });
+        // 代理 autostart 推迟到 initSharedSpaceUi() 之后（mergedPools 已就绪，
+        // 才能按快捷方式/工作组解析将打开的初始账号，账号代理优先于全局）。
         pluginManager = new PluginManager(getFilesDir());
         btnDrawerPlugins = findViewById(R.id.btnDrawerPlugins);
         drawerPluginsIcon = findViewById(R.id.drawerPluginsIcon);
@@ -594,7 +661,10 @@ public class MainActivity extends AppCompatActivity {
         if (btnPluginClose != null) {
             btnPluginClose.setOnClickListener(v -> closeActivePlugin());
         }
-        refreshDrawerPluginsEntry();
+        // 插件目录扫描（含目录大小）走后台；安全阀模式启动时干脆不扫，手动开插件页仍可用
+        if (startupPlan.scanPluginsAtStartup) refreshDrawerPluginsEntry();
+        else if (btnDrawerPlugins != null) btnDrawerPlugins.setVisibility(View.GONE);
+        if (pluginOverlay != null) pluginOverlay.setVisibility(View.GONE);
         if (btnPickDownloadDir != null) {
             btnPickDownloadDir.setOnClickListener(v -> openDownloadDirPicker());
         }
@@ -616,7 +686,7 @@ public class MainActivity extends AppCompatActivity {
         refreshUpdateCardUi();
         // 冷启动满 24 小时延迟 3.5 秒静默检查一次更新，避免与首屏网页加载争抢带宽
         mainHandler.postDelayed(() -> {
-            if (!isFinishing() && !isDestroyed() && store != null
+            if (!isFinishing() && !isDestroyed() && store != null && !startupPlan.safeMode
                     && AppUpdateHelper.shouldAutoCheck(store.getLastUpdateCheckAt(), System.currentTimeMillis())) {
                 checkForUpdates(false);
             }
@@ -669,6 +739,7 @@ public class MainActivity extends AppCompatActivity {
             });
         }
         initSharedSpaceUi();
+        autostartInitialProxy(savedInstanceState == null);
         if (btnClearAllTasks != null) {
             btnClearAllTasks.setOnClickListener(v -> {
                 if (taskBoard.clearAll() > 0) {
@@ -754,13 +825,194 @@ public class MainActivity extends AppCompatActivity {
             }
         }
 
-        // 恢复上次的全屏状态；调试 extra 优先
-        if (store.isFullscreen()) enterFullscreen();
+        // 只在正常同版本启动才恢复全屏：升级首次启动/安全阀已清掉持久化全屏，
+        // 避免「全屏藏掉所有栏 + 死代理空白 WebView」= 黑屏无路可退。调试 extra 优先。
+        if (startupPlan.restoreFullscreen) enterFullscreen();
 
         // 调试入口：am start --ez show_drawer true / --el start_account <id> / --ez fullscreen true
         if (savedInstanceState == null && launchIntent != null && !shortcutIntent)
             handleLaunchExtras(launchIntent);
         if (shortcutIntent) consumeShortcutIntent(launchIntent);
+        // 首帧之后才算启动完成并清未完成标记；在此之前被杀/崩溃，下次 streak+1
+        if (rootFrame != null) rootFrame.post(this::markStartupCompletedOnce);
+        else mainHandler.post(this::markStartupCompletedOnce);
+    }
+
+    private void markStartupCompletedOnce() {
+        if (startupCompleted || store == null) return;
+        startupCompleted = true;
+        store.markStartupCompleted();
+        AppLog.log("Startup", "first frame reached, streak cleared"
+                + (startupPlan != null && startupPlan.safeMode ? " (safe mode)" : ""));
+        if (isFinishing() || isDestroyed() || startupPlan == null) return;
+        if (startupPlan.safeMode) {
+            toast(getString(R.string.toast_startup_safe_mode));
+        } else if (startupPlan.healedLegacyState) {
+            toast(getString(R.string.toast_startup_healed));
+        }
+    }
+
+    /** 自动路径（启动/切号/回前台）应用代理：安全阀模式下不自动起代理。 */
+    private void applyProxyForAccount(long accountId, String proxy) {
+        if (proxyAutoStartSuppressed) return;
+        ProxyHelper.applyForAccount(accountId, proxy);
+    }
+
+    /** 有效代理链接（账号优先、VPN 模式全局，见 ProxyHelper），统一去空/trim。绝不进日志。 */
+    private static String effectiveProxyLinkTrimmed(String accountProxy) {
+        String link = ProxyHelper.effectiveProxyLink(accountProxy == null ? "" : accountProxy);
+        return link == null ? "" : link.trim();
+    }
+
+    /** 有效代理是否走内置核心：全局一律走核心，账号只有核心类（认证/vless 等）才走。 */
+    private static boolean effectiveProxyNeedsCore(String accountProxy) {
+        String link = effectiveProxyLinkTrimmed(accountProxy);
+        if (link.isEmpty()) return false;
+        return "global".equals(ProxyHelper.effectiveProxySource(
+                accountProxy == null ? "" : accountProxy)) || ProxyLink.needsCore(link);
+    }
+
+    /**
+     * 预测本次启动将打开的账号，复用 onCreate 末尾的现有选账号逻辑：
+     * 快捷方式（工作组取 active 成员 / 账号，校验同 handleShortcutIntent）
+     * 无效则落回当前账号，再无效取列表第一个，都没有返回 null。
+     * debug 的 start_account extra 不在此预测——它在初始 switchTo 之后
+     * 才切号，switchTo 的 applyForAccount 会自己 ensureAsync。
+     */
+    private Account resolveInitialAccount(boolean allowShortcut) {
+        if (allowShortcut) {
+            Intent intent = getIntent();
+            if (ShortcutsHelper.isPoolShortcutIntent(intent)) {
+                if (mergedPools != null) mergedPools.reload();
+                MergedPoolStore.MergedAccountPool pool =
+                        ShortcutsHelper.resolvePool(mergedPools, intent);
+                if (pool != null && !pool.memberAccountIds.isEmpty()) {
+                    long target = pool.memberAccountIds.contains(pool.activeAccountId)
+                            ? pool.activeAccountId : pool.memberAccountIds.get(0);
+                    Account a = store.findById(target);
+                    if (a != null) return a;
+                }
+            } else if (ShortcutsHelper.isShortcutIntent(intent)) {
+                Account a = ShortcutsHelper.resolve(store, intent);
+                if (a != null) return a;
+            }
+        }
+        Account cur = store.findById(store.getCurrentId());
+        if (cur != null) return cur;
+        return store.all().isEmpty() ? null : store.all().get(0);
+    }
+
+    /**
+     * 冷启动按初始账号的有效代理起核心（账号优先：当前账号有代理就直接起
+     * 账号的，不先起全局再切换；无账号时全局仍可起）。安全阀模式跳过；
+     * VPN 模式已授权仍起 VPN 服务（全局 TUN，账号代理此时不生效）；
+     * 账号无认证直连类不起核心。本应用模式只在后台 ensure，失败照常进
+     * 主界面只提示，fail-closed 不退回全局；superseded（被并发 apply 的
+     * 同/新请求取代，核心由那一路负责）只记日志，绝不当失败弹 toast。
+     */
+    private void autostartInitialProxy(boolean allowShortcut) {
+        Account initial = resolveInitialAccount(allowShortcut);
+        String accountProxy = initial == null ? "" : initial.proxy;
+        String link = effectiveProxyLinkTrimmed(accountProxy);
+        String source = ProxyHelper.effectiveProxySource(accountProxy == null ? "" : accountProxy);
+        long id = initial == null ? -1L : initial.id;
+        if (!startupPlan.autoStartProxy) {
+            if (!link.isEmpty()) {
+                AppLog.log("Startup", "proxy autostart skipped (safe mode) source="
+                        + source + " id=" + id);
+            }
+            return;
+        }
+        if (link.isEmpty()) return;
+        if (store.isGlobalProxyVpn() && !store.getGlobalProxy().trim().isEmpty()
+                && VpnService.prepare(this) == null) {
+            AppLog.log("Startup", "proxy autostart vpn (global) id=" + id);
+            GlobalProxyVpnService.start(this);
+            return;
+        }
+        if (!effectiveProxyNeedsCore(accountProxy)) {
+            AppLog.log("Startup", "proxy autostart no core needed source=" + source + " id=" + id);
+            return;
+        }
+        AppLog.log("Startup", "proxy autostart app mode (background) source="
+                + source + " id=" + id);
+        downloadExecutor.execute(() -> {
+            String err = ProxyCore.ensure(link);
+            if (err == null) return;
+            if (ProxyCore.isSuperseded(err)) {
+                AppLog.log("Startup", "proxy autostart superseded source=" + source
+                        + " id=" + id + " (concurrent apply owns the core)");
+                return;
+            }
+            AppLog.log("Startup", "proxy autostart failed source=" + source
+                    + " id=" + id + ": " + err);
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed()) {
+                    toast(getString(R.string.toast_startup_proxy_failed));
+                }
+            });
+        });
+    }
+
+    /**
+     * 用户显式保存/测试全局代理可能把核心切到全局链接；最终生效仍按账号
+     * 优先：后台把核心恢复到当前账号的有效代理（无核心需求就停掉，不留
+     * 测试链接的核心）。只许后台线程调用（ensure 阻塞）；绝不日志链接。
+     */
+    private void restoreEffectiveCoreAfterExplicitProxy(String explicitLink, String why) {
+        Account cur = store.findById(store.getCurrentId());
+        String accountProxy = cur == null ? "" : cur.proxy;
+        String link = effectiveProxyLinkTrimmed(accountProxy);
+        String source = ProxyHelper.effectiveProxySource(accountProxy == null ? "" : accountProxy);
+        long id = cur == null ? -1L : cur.id;
+        if (link.isEmpty() || !effectiveProxyNeedsCore(accountProxy)) {
+            ProxyCore.stop();
+            AppLog.log("Proxy", "core stopped after " + why + " source=" + source + " id=" + id);
+            return;
+        }
+        if (link.equals(explicitLink == null ? "" : explicitLink.trim())) return;
+        String err = ProxyCore.ensure(link);
+        AppLog.log("Proxy", "core restored after " + why + " source=" + source + " id=" + id
+                + (err == null ? " ok"
+                        : ProxyCore.isSuperseded(err) ? " superseded" : " failed: " + err));
+    }
+
+    /**
+     * 核心就绪后恢复启动期未成功加载的 WebView（UI 线程）。ProxyController
+     * 是 app 级全局开关、核心同一时刻只跑一条链接，所以只恢复有效链接与
+     * 当前账号相同者（同走全局的多个账号可一起恢复；异账号代理的待恢复
+     * 标记保留，切过去核心就绪时再恢复，绝不串代理）。每实例最多自动
+     * 重载一次（状态机保证）；只碰仍在注册表里的实例。
+     */
+    private void reloadStartupPendingWebViews() {
+        if (store == null || explicitCoreSwitchInProgress || !ProxyCore.isRunning()
+                || isFinishing() || isDestroyed()) return;
+        Account current = store.findById(store.getCurrentId());
+        if (current == null || !effectiveProxyNeedsCore(current.proxy)) return;
+        String currentLink = effectiveProxyLinkTrimmed(current.proxy);
+        for (Map.Entry<Long, WebView> en : webViews.snapshot().entrySet()) {
+            long id = en.getKey();
+            WebView wv = en.getValue();
+            Account a = store.findById(id);
+            if (wv == null || a == null
+                    || !currentLink.equals(effectiveProxyLinkTrimmed(a.proxy))) continue;
+            StartupReloadPolicy policy = startupReloadPolicies.get(wv);
+            // 先一次性消费状态机，再 stopLoading，避免 stop 的回调干扰
+            String target = policy == null ? null : policy.consumeReloadOnCoreReady();
+            if (target == null) continue;
+            webErrored.put((int) id, false);
+            loadStartAt.put((int) id, SystemClock.uptimeMillis());
+            if (id == current.id) hideErrorOverlay();
+            AppLog.log("WebView", "core ready, startup reload id=" + id);
+            wv.stopLoading();
+            wv.loadUrl(target);
+        }
+    }
+
+    private void clearNativeProxyCache() {
+        cachedNativeProxy = null;
+        cachedNativeProxyAccountId = Long.MIN_VALUE;
+        cachedNativeProxyAtMs = 0L;
     }
 
     @Override
@@ -798,7 +1050,7 @@ public class MainActivity extends AppCompatActivity {
                 return false;
             }
             activateMergedPool(pool.id);
-            enterFullscreen();
+            if (startupPlan == null || !startupPlan.safeMode) enterFullscreen();
             return true;
         }
         Account a = ShortcutsHelper.resolve(store, i);
@@ -807,7 +1059,7 @@ public class MainActivity extends AppCompatActivity {
             return false;
         }
         if (!switchTo(a.id, true)) return false;
-        enterFullscreen();
+        if (startupPlan == null || !startupPlan.safeMode) enterFullscreen();
         return true;
     }
 
@@ -1186,17 +1438,22 @@ public class MainActivity extends AppCompatActivity {
         TextView gsPluginsSub = content.findViewById(R.id.gsPluginsSub);
         TextView gsBtnPlugins = content.findViewById(R.id.gsBtnPlugins);
         if (gsPluginsSub != null && pluginManager != null) {
-            List<PluginManager.InstalledPlugin> installed = pluginManager.listInstalled();
-            if (installed.isEmpty()) {
-                gsPluginsSub.setText(R.string.gs_plugins_sub_empty);
-            } else {
+            // 目录扫描走后台，设置页先开出来
+            downloadExecutor.execute(() -> {
+                List<PluginManager.InstalledPlugin> installed = pluginManager.listInstalled();
                 long totalBytes = 0L;
                 for (PluginManager.InstalledPlugin p : installed) {
                     totalBytes += p.installedBytes + p.saveDataBytes;
                 }
-                gsPluginsSub.setText(getString(R.string.gs_plugins_sub_installed,
-                        installed.size(), MediaDownloadHelper.formatBytes(totalBytes)));
-            }
+                final long bytes = totalBytes;
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed() || !dialog.isShowing()) return;
+                    gsPluginsSub.setText(installed.isEmpty()
+                            ? getString(R.string.gs_plugins_sub_empty)
+                            : getString(R.string.gs_plugins_sub_installed,
+                                    installed.size(), MediaDownloadHelper.formatBytes(bytes)));
+                });
+            });
         }
         if (gsBtnPlugins != null) {
             gsBtnPlugins.setOnClickListener(v -> {
@@ -1263,9 +1520,137 @@ public class MainActivity extends AppCompatActivity {
             });
         }
 
+        setupGlobalProxyCard(content);
+        // 日志目录（公共 Download 下，Android 16 文件管理器可直接打开）
+        View gsCardUpdate = content.findViewById(R.id.gsCardUpdate);
+        if (gsCardUpdate != null && gsCardUpdate.getParent() instanceof LinearLayout) {
+            TextView logPath = new TextView(this);
+            // 显示真实落盘状态（公共文件写成/仅内部+原因），不再只报目录
+            logPath.setText(getString(R.string.gs_log_path, AppLog.statusText()));
+            logPath.setTextColor(ContextCompat.getColor(tc, R.color.text_muted));
+            logPath.setTextSize(11f);
+            logPath.setPadding(dp(12), dp(10), dp(12), dp(2));
+            ((LinearLayout) gsCardUpdate.getParent()).addView(logPath);
+        }
         if (gsBtnClose != null) gsBtnClose.setOnClickListener(v -> dialog.dismiss());
         globalSettingsDialog = dialog;
         dialog.show();
+    }
+
+    /** 全局设置里的全局代理卡片：保存并启动 / 范围切换 / 测试（diag 日志）。 */
+    private void setupGlobalProxyCard(View content) {
+        EditText input = content.findViewById(R.id.gsProxyInput);
+        TextView scope = content.findViewById(R.id.gsProxyScope);
+        TextView save = content.findViewById(R.id.gsProxySave);
+        TextView test = content.findViewById(R.id.gsProxyTest);
+        TextView status = content.findViewById(R.id.gsProxyStatus);
+        if (input == null || scope == null || save == null || test == null) return;
+        input.setText(store.getGlobalProxy());
+        final boolean[] vpn = {store.isGlobalProxyVpn()};
+        Runnable refreshScope = () -> scope.setText(
+                vpn[0] ? R.string.gs_proxy_scope_vpn : R.string.gs_proxy_scope_app);
+        refreshScope.run();
+        scope.setOnClickListener(v -> {
+            vpn[0] = !vpn[0];
+            refreshScope.run();
+        });
+        java.util.function.Consumer<String> show = text -> {
+            if (status != null) {
+                status.setText(text);
+                status.setVisibility(View.VISIBLE);
+            }
+        };
+        save.setOnClickListener(v -> {
+            String link = input.getText().toString().trim();
+            if (link.isEmpty()) {
+                store.setGlobalProxy("");
+                store.setGlobalProxyVpn(vpn[0]);
+                GlobalProxyVpnService.stop(this);
+                ProxyCore.stop();
+                reapplyCurrentProxy();
+                show.accept(getString(R.string.gs_proxy_cleared));
+                return;
+            }
+            try {
+                ProxyLink.parse(link);
+            } catch (IllegalArgumentException e) {
+                show.accept(getString(R.string.gs_proxy_failed, e.getMessage()));
+                return;
+            }
+            store.setGlobalProxy(link);
+            store.setGlobalProxyVpn(vpn[0]);
+            show.accept(getString(R.string.gs_proxy_testing));
+            downloadExecutor.execute(() -> {
+                explicitCoreSwitchInProgress = true;
+                String err;
+                try {
+                    err = ProxyCore.ensure(link);
+                    // 保存可验证全局，但最终生效按账号优先：当前账号有代理时
+                    // 后台先把核心切回账号的，再回 UI，免得页面短暂走全局。
+                    restoreEffectiveCoreAfterExplicitProxy(link, "global-save");
+                } finally {
+                    explicitCoreSwitchInProgress = false;
+                }
+                mainHandler.post(this::reloadStartupPendingWebViews);
+                runOnUiThread(() -> {
+                    if (err != null) {
+                        show.accept(getString(R.string.gs_proxy_failed, err));
+                        return;
+                    }
+                    reapplyCurrentProxy();
+                    if (vpn[0]) {
+                        Intent prep = VpnService.prepare(this);
+                        if (prep != null) {
+                            vpnPermissionLauncher.launch(prep);
+                        } else {
+                            GlobalProxyVpnService.start(this);
+                        }
+                        show.accept(getString(R.string.gs_proxy_running_vpn,
+                                ProxyLink.redacted(link)));
+                    } else {
+                        GlobalProxyVpnService.stop(this);
+                        show.accept(getString(R.string.gs_proxy_running_app,
+                                ProxyLink.redacted(link)));
+                    }
+                    // 当前账号走自己的代理时全局变更与它无关，不刷新用户页面
+                    Account cur = store.findById(store.getCurrentId());
+                    if (currentWebView != null && "global".equals(
+                            ProxyHelper.effectiveProxySource(cur == null || cur.proxy == null ? "" : cur.proxy))) {
+                        currentWebView.reload();
+                    }
+                });
+            });
+        });
+        test.setOnClickListener(v -> {
+            String link = input.getText().toString().trim();
+            if (link.isEmpty()) {
+                show.accept(getString(R.string.gs_proxy_empty));
+                return;
+            }
+            show.accept(getString(R.string.gs_proxy_testing));
+            downloadExecutor.execute(() -> {
+                explicitCoreSwitchInProgress = true;
+                String result;
+                try {
+                    result = ProxyCore.test(link);
+                    // 测试可能切了核心：测完按账号优先恢复当前有效代理
+                    restoreEffectiveCoreAfterExplicitProxy(link, "global-test");
+                } finally {
+                    explicitCoreSwitchInProgress = false;
+                }
+                mainHandler.post(this::reloadStartupPendingWebViews);
+                runOnUiThread(() -> show.accept(result));
+            });
+        });
+    }
+
+    private void reapplyCurrentProxy() {
+        // 用户手动保存/清空代理 = 明确要代理，解除安全阀的自动启动抑制
+        proxyAutoStartSuppressed = false;
+        clearNativeProxyCache();
+        Account cur = store.findById(store.getCurrentId());
+        if (cur != null) ProxyHelper.applyForAccount(cur.id, cur.proxy);
+        else ProxyHelper.apply("");
     }
 
     private boolean shouldKeepInactiveWebViewAlive(long accountId) {
@@ -1804,6 +2189,12 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
+                // 错误页也会走到这里：靠 webErrored 区分，成功才清启动期标记
+                StartupReloadPolicy startupPolicy = startupReloadPolicies.get(view);
+                if (startupPolicy != null && startupPolicy.onPageFinished(
+                        url, webErrored.get((int) a.id, false))) {
+                    startupReloadPolicies.remove(view);
+                }
                 webLoaded.put((int) a.id, true);
                 Long st = loadStartAt.get((int) a.id);
                 if (st != null) {
@@ -1846,7 +2237,13 @@ public class MainActivity extends AppCompatActivity {
                                         WebResourceError error) {
                 if (!request.isForMainFrame()) return;
                 webErrored.put((int) a.id, true);
+                StartupReloadPolicy startupPolicy = startupReloadPolicies.get(view);
+                if (startupPolicy != null) startupPolicy.onMainFrameError();
                 Log.i("MusePerf", "load error id=" + a.id
+                        + " desc=" + error.getDescription());
+                AppLog.log("WebView", "main frame error account=" + a.id
+                        + " code=" + error.getErrorCode()
+                        + " host=" + (request.getUrl() != null ? request.getUrl().getHost() : "?")
                         + " desc=" + error.getDescription());
                 if (a.id == store.getCurrentId()) {
                     showErrorOverlay(error.getDescription() != null
@@ -1997,7 +2394,13 @@ public class MainActivity extends AppCompatActivity {
         }
         syncThemeCookie(a.id);
 
-        ProxyHelper.applyForAccount(a.id, a.proxy);
+        applyProxyForAccount(a.id, a.proxy);
+        // apply 只 ensureAsync 后台起核心就立即返回本机口：记下这次首次
+        // 加载开始时核心是否就绪，未就绪且没成功加载的在核心就绪时自动
+        // 重载一次（reloadStartupPendingWebViews），不再白屏等用户重试。
+        startupReloadPolicies.put(wv, new StartupReloadPolicy(START_URL,
+                !proxyAutoStartSuppressed && effectiveProxyNeedsCore(a.proxy),
+                ProxyCore.isRunning()));
         loadStartAt.put((int) a.id, SystemClock.uptimeMillis());
         Log.i("MusePerf", "load start id=" + a.id);
         wv.loadUrl(START_URL);
@@ -2363,6 +2766,8 @@ public class MainActivity extends AppCompatActivity {
         if (requestCode == REQ_CONFIG && resultCode == RESULT_OK && store != null) {
             store.reload();
             if (mergedPools != null) mergedPools.reload();
+            proxyAutoStartSuppressed = false; // 用户刚改完账号配置，解除安全阀抑制
+            clearNativeProxyCache();
             Account cur = store.findById(store.getCurrentId());
             if (cur != null) ProxyHelper.applyForAccount(cur.id, cur.proxy);
             // 头像图片可能已更新，失效对应账号/工作组的内存缓存再重渲染
@@ -2413,8 +2818,8 @@ public class MainActivity extends AppCompatActivity {
         renderAccounts();
         refreshLogged(false);
         Account cur = store.findById(store.getCurrentId());
-        if (cur != null) ProxyHelper.applyForAccount(cur.id, cur.proxy);
-        else ProxyHelper.apply("");
+        if (cur != null) applyProxyForAccount(cur.id, cur.proxy);
+        else if (!proxyAutoStartSuppressed) ProxyHelper.apply("");
     }
 
     @Override
@@ -2564,6 +2969,7 @@ public class MainActivity extends AppCompatActivity {
 
     private void destroyWebView(WebView view) {
         if (view == null) return;
+        startupReloadPolicies.remove(view);
         try {
             view.stopLoading();
             view.removeJavascriptInterface("MuseDownload");
@@ -2584,6 +2990,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        ProxyCore.clearReadyListener(proxyCoreReadyListener);
         exitCustomFullscreenVideo();
         closeActivePlugin();
         if (pluginManagerDialog != null) {
@@ -3151,7 +3558,8 @@ public class MainActivity extends AppCompatActivity {
                         session.contentDisposition,
                         session.mimeType,
                         session.cookieManager,
-                        session.proxy,
+                        // 账号>全局>直连、需核心时走本地核心（本线程是 downloadExecutor，可同步 ensure）
+                        ProxyHelper.effectiveNativeProxy(session.proxy),
                         session.customTreeUri,
                         new MediaDownloadHelper.DownloadProgressListener() {
                             @Override
@@ -3694,18 +4102,37 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    /**
+     * 原生网络（插件市场/更新/下载）用的代理。只能在后台线程调用：
+     * effectiveNativeProxy 可能同步 ensure 代理核心（死核心一次几秒），
+     * 以前在主线程调用正是点插件卡死/黑屏的直接原因之一。
+     * 60 秒短缓存，避免市场一屏缩略图逐张重跑 ensure；改代理配置时清缓存。
+     */
     private String currentAccountProxy() {
-        if (store == null) return "";
+        if (store == null || proxyAutoStartSuppressed) return "";
         Account cur = store.findById(store.getCurrentId());
-        return (cur != null && cur.proxy != null) ? cur.proxy.trim() : "";
+        long id = cur != null ? cur.id : -1L;
+        long now = SystemClock.uptimeMillis();
+        String cached = cachedNativeProxy;
+        if (cached != null && cachedNativeProxyAccountId == id
+                && now - cachedNativeProxyAtMs < 60_000L) {
+            return cached;
+        }
+        String account = (cur != null && cur.proxy != null) ? cur.proxy.trim() : "";
+        // 全局优先；认证/https/vless/vmess 统一变成本机 mixed 口，原生下载也能用
+        String resolved = ProxyHelper.effectiveNativeProxy(account);
+        cachedNativeProxy = resolved;
+        cachedNativeProxyAccountId = id;
+        cachedNativeProxyAtMs = now;
+        return resolved;
     }
 
     private void checkForUpdates(boolean userInitiated) {
         if (checkingUpdate || isFinishing() || isDestroyed()) return;
         checkingUpdate = true;
         refreshUpdateCardUi();
-        final String proxy = currentAccountProxy();
         downloadExecutor.execute(() -> {
+            final String proxy = currentAccountProxy(); // 后台：可能 ensure 核心
             try {
                 AppUpdateHelper.ReleaseInfo info = AppUpdateHelper.fetchLatestRelease(proxy);
                 if (store != null) store.setLastUpdateCheckAt(System.currentTimeMillis());
@@ -3836,11 +4263,11 @@ public class MainActivity extends AppCompatActivity {
         final String fileName = (info.apkName != null && !info.apkName.isEmpty())
                 ? info.apkName : ("muse-launcher-" + info.tagName + ".apk");
         final File destFile = new File(new File(getCacheDir(), "updates"), fileName);
-        final String proxy = currentAccountProxy();
         final long[] lastUiAt = {0L};
 
         showDownloadProgressBanner(UPDATE_DOWNLOAD_TOKEN, fileName, 0L, info.apkSizeBytes);
         downloadExecutor.execute(() -> {
+            final String proxy = currentAccountProxy(); // 后台：可能 ensure 核心
             try {
                 File apk = AppUpdateHelper.downloadApkToFile(
                         info.apkUrl, destFile, proxy,
@@ -4043,11 +4470,11 @@ public class MainActivity extends AppCompatActivity {
         Account a = store.findById(id);
         if (a == null) return false;
         Account previous = store.findById(store.getCurrentId());
-        ProxyHelper.applyForAccount(a.id, a.proxy);
+        applyProxyForAccount(a.id, a.proxy);
         WebView target = getOrCreateWebView(a);
         if (target == null) {
-            if (previous != null) ProxyHelper.applyForAccount(previous.id, previous.proxy);
-            else ProxyHelper.apply("");
+            if (previous != null) applyProxyForAccount(previous.id, previous.proxy);
+            else if (!proxyAutoStartSuppressed) ProxyHelper.apply("");
             return false;
         }
         // 目标准备成功后才发布选中账号，避免失败时画面/代理/账号互相错位。
@@ -5044,15 +5471,27 @@ public class MainActivity extends AppCompatActivity {
 
     private void refreshDrawerPluginsEntry() {
         if (btnDrawerPlugins == null || pluginManager == null) return;
-        List<PluginManager.InstalledPlugin> list = pluginManager.listInstalled();
-        if (list.isEmpty()) {
-            btnDrawerPlugins.setVisibility(View.GONE);
-            return;
-        }
-        btnDrawerPlugins.setVisibility(View.VISIBLE);
-        if (drawerPluginsBadge != null) {
-            drawerPluginsBadge.setText(getString(R.string.pm_drawer_badge_fmt, list.size()));
-        }
+        // listInstalled 要扫目录+算大小，绝不放主线程（启动路径尤其）
+        downloadExecutor.execute(() -> {
+            List<PluginManager.InstalledPlugin> list;
+            try {
+                list = pluginManager.listInstalled();
+            } catch (Exception e) {
+                AppLog.log("Plugin", "listInstalled failed: " + e.getClass().getSimpleName());
+                return;
+            }
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || btnDrawerPlugins == null) return;
+                if (list.isEmpty()) {
+                    btnDrawerPlugins.setVisibility(View.GONE);
+                    return;
+                }
+                btnDrawerPlugins.setVisibility(View.VISIBLE);
+                if (drawerPluginsBadge != null) {
+                    drawerPluginsBadge.setText(getString(R.string.pm_drawer_badge_fmt, list.size()));
+                }
+            });
+        });
     }
 
     private Account resolvePluginFuelAccount() {
@@ -5179,6 +5618,18 @@ public class MainActivity extends AppCompatActivity {
 
     private void showPluginManagerDialog() {
         if (isFinishing() || isDestroyed() || pluginManager == null) return;
+        AppLog.log("Plugin", "plugin manager opened");
+        try {
+            showPluginManagerDialogInternal();
+        } catch (Exception e) {
+            // 插件页再怎么坏也只能弹提示，不能拖垮主界面
+            AppLog.log("Plugin", "plugin manager failed: " + e.getClass().getSimpleName()
+                    + " " + e.getMessage());
+            toast(getString(R.string.toast_plugin_page_failed));
+        }
+    }
+
+    private void showPluginManagerDialogInternal() {
         if (pluginManagerDialog != null && pluginManagerDialog.isShowing()) {
             try { pluginManagerDialog.dismiss(); } catch (Exception ignored) {}
         }
@@ -5186,6 +5637,8 @@ public class MainActivity extends AppCompatActivity {
         View content = LayoutInflater.from(tc).inflate(R.layout.dialog_plugins, null);
         Dialog dialog = new Dialog(this);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setCancelable(true); // 市场请求再慢也能返回/点外面关掉
+        dialog.setCanceledOnTouchOutside(true);
         dialog.setContentView(content);
         if (dialog.getWindow() != null) {
             dialog.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
@@ -5405,8 +5858,8 @@ public class MainActivity extends AppCompatActivity {
                 pmCatalogStatus.setVisibility(View.VISIBLE);
             }
             String catalogUrl = store != null ? store.getPluginCatalogUrl() : "";
-            String proxy = currentAccountProxy();
             downloadExecutor.execute(() -> {
+                String proxy = currentAccountProxy(); // 后台：死核心也不能卡住插件页
                 try {
                     List<PluginManager.CatalogEntry> entries = PluginManager.fetchCatalog(catalogUrl, proxy);
                     runOnUiThread(() -> {
@@ -5416,6 +5869,8 @@ public class MainActivity extends AppCompatActivity {
                         applyCatalogFilter[0].run();
                     });
                 } catch (Exception e) {
+                    AppLog.log("Plugin", "catalog fetch failed: " + e.getClass().getSimpleName()
+                            + " " + e.getMessage());
                     runOnUiThread(() -> {
                         if (!dialog.isShowing() || isFinishing() || isDestroyed()) return;
                         if (pmCatalogStatus != null) {
@@ -5577,10 +6032,10 @@ public class MainActivity extends AppCompatActivity {
             img.setImageBitmap(cached);
             return;
         }
-        final String proxy = currentAccountProxy();
         final File diskDir = new File(getCacheDir(), "plugin_thumbs");
         final File diskFile = new File(diskDir, Math.abs(thumbUrl.hashCode()) + "_" + cacheId + ".img");
         downloadExecutor.execute(() -> {
+            final String proxy = currentAccountProxy(); // 后台+短缓存，逐张缩略图不再卡主线程
             try {
                 Bitmap bmp = null;
                 if (diskFile.isFile() && diskFile.length() > 0) {
@@ -5772,9 +6227,10 @@ public class MainActivity extends AppCompatActivity {
         actionBtn.setEnabled(false);
         actionBtn.setText("…");
         toast(getString(R.string.pm_toast_downloading, entry.displayName(isChineseUi())));
-        final String proxy = currentAccountProxy();
+        AppLog.log("Plugin", "install click id=" + entry.id + " ver=" + entry.version);
         final File tmpZip = new File(new File(getCacheDir(), "plugins"), entry.id + "-" + entry.version + ".zip");
         downloadExecutor.execute(() -> {
+            final String proxy = currentAccountProxy(); // 后台：可能 ensure 核心
             try {
                 PluginManager.downloadPluginZip(entry.downloadUrl, tmpZip, proxy, null);
                 PluginManager.InstalledPlugin installed = pluginManager.installFromZipFile(tmpZip, entry.sha256);
@@ -5948,6 +6404,18 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void launchPlugin(String pluginId) {
+        AppLog.log("Plugin", "launch click id=" + pluginId);
+        try {
+            launchPluginInternal(pluginId);
+        } catch (Exception e) {
+            AppLog.log("Plugin", "launch failed id=" + pluginId + ": "
+                    + e.getClass().getSimpleName() + " " + e.getMessage());
+            try { closeActivePlugin(); } catch (Exception ignored) {}
+            toast(getString(R.string.toast_plugin_page_failed));
+        }
+    }
+
+    private void launchPluginInternal(String pluginId) {
         if (pluginManager == null || pluginOverlay == null || pluginWebContainer == null) return;
         PluginManager.InstalledPlugin plugin = pluginManager.getInstalled(pluginId);
         if (plugin == null) {
@@ -6052,7 +6520,18 @@ public class MainActivity extends AppCompatActivity {
             }
 
             @Override
+            public void onReceivedError(WebView view, WebResourceRequest request,
+                                        WebResourceError error) {
+                if (request == null || !request.isForMainFrame()) return;
+                // 宿主栏（含关闭按钮）保留，用户永远能返回；只记录+提示
+                AppLog.log("Plugin", "plugin page error id=" + plugin.manifest.id
+                        + " code=" + error.getErrorCode() + " desc=" + error.getDescription());
+                toast(getString(R.string.toast_plugin_page_failed));
+            }
+
+            @Override
             public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                AppLog.log("Plugin", "plugin renderer gone id=" + plugin.manifest.id);
                 closeActivePlugin();
                 return true;
             }
@@ -9307,7 +9786,7 @@ public class MainActivity extends AppCompatActivity {
         String curProxy = curAcct != null && curAcct.proxy != null ? curAcct.proxy : "";
         String tgtProxy = targetAcct.proxy != null ? targetAcct.proxy : "";
         if (!tgtProxy.equals(curProxy)) {
-            ProxyHelper.applyForAccount(targetAcct.id, tgtProxy);
+            applyProxyForAccount(targetAcct.id, tgtProxy);
         }
         WebView targetWv = getOrCreateWebView(targetAcct);
         if (targetWv == null) return null;

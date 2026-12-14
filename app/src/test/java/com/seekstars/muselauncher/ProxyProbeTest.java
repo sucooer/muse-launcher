@@ -54,6 +54,11 @@ public class ProxyProbeTest {
         assertEquals("HTTPS", ProxyProbe.protocolLabel("https://1.2.3.4:3129"));
         assertEquals("HTTP", ProxyProbe.protocolLabel("127.0.0.1:7890"));
         assertEquals("HTTP", ProxyProbe.protocolLabel(""));
+        assertEquals("VLESS", ProxyProbe.protocolLabel("vless://placeholder"));
+        assertEquals("VMESS", ProxyProbe.protocolLabel("vmess://placeholder"));
+        assertEquals("VLESS", ProxyProbe.protocolLabel("  VLESS://placeholder  "));
+        assertEquals("VMESS", ProxyProbe.protocolLabel("  VmEsS://placeholder  "));
+        assertEquals("HTTP", ProxyProbe.protocolLabel(null));
     }
 
     @Test

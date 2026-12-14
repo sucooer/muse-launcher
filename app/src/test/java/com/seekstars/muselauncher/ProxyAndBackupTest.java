@@ -154,6 +154,20 @@ public class ProxyAndBackupTest {
                 AccountBackup.stripProxyCredentials("user:pass@1.2.3.4:3129"));
         assertEquals("", AccountBackup.stripProxyCredentials(""));
         assertEquals("", AccountBackup.stripProxyCredentials(null));
+        // vless/vmess 整条算凭据：默认备份只留协议+主机+端口
+        assertEquals("vless://host.example:443",
+                AccountBackup.stripProxyCredentials(
+                        "vless://placeholder-id@host.example:443?security=none&type=tcp"));
+        String vmessJson = "{\"add\":\"host.example\",\"port\":443,"
+                + "\"id\":\"placeholder-id\",\"net\":\"tcp\"}";
+        String vmess = "vmess://" + java.util.Base64.getEncoder().encodeToString(
+                vmessJson.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals("vmess://host.example:443",
+                AccountBackup.stripProxyCredentials(vmess));
+        assertEquals("", AccountBackup.stripProxyCredentials("vmess://not-valid"));
+        assertEquals("https://example.com/sub",
+                AccountBackup.stripProxyCredentials(
+                        "https://example.com/sub?token=placeholder"));
     }
 
     @Test

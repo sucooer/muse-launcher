@@ -62,6 +62,31 @@ public class ProxyCryptoTest {
     }
 
     @Test
+    public void hasCredentialsVlessVmessAlways() {
+        // vmess 的 base64 没有 @，旧判定会漏掉明文落盘；vless 同理一律算
+        assertTrue(ProxyCrypto.hasCredentials("vmess://eyJwbGFjZWhvbGRlciI6dHJ1ZX0="));
+        assertTrue(ProxyCrypto.hasCredentials("  VMESS://eyJwbGFjZWhvbGRlciI6dHJ1ZX0=  "));
+        assertTrue(ProxyCrypto.hasCredentials("vless://placeholder-id@host.example:443?security=none"));
+        assertTrue(ProxyCrypto.hasCredentials("  VLESS://placeholder  "));
+    }
+
+    @Test
+    public void hasCredentialsQueryAndPlainAndMalformed() {
+        // 订阅 URL 的 token 常在 query 里；普通无认证代理没有 query
+        assertTrue(ProxyCrypto.hasCredentials("https://example.com/sub?token=placeholder"));
+        assertTrue(ProxyCrypto.hasCredentials("http://127.0.0.1:7890?x=1"));
+        assertFalse(ProxyCrypto.hasCredentials("http://127.0.0.1:7890"));
+        assertFalse(ProxyCrypto.hasCredentials("socks5://127.0.0.1:1080"));
+        assertFalse(ProxyCrypto.hasCredentials("127.0.0.1:7890"));
+        assertFalse(ProxyCrypto.hasCredentials("http://127.0.0.1:7890/?"));
+        assertTrue(ProxyCrypto.hasCredentials("user:pass@127.0.0.1:7890"));
+        assertFalse(ProxyCrypto.hasCredentials("   "));
+        assertFalse(ProxyCrypto.hasCredentials("@"));
+        assertFalse(ProxyCrypto.hasCredentials("http://@127.0.0.1:7890"));
+        assertFalse(ProxyCrypto.hasCredentials("a@b://host.example"));
+    }
+
+    @Test
     public void decryptFailureLeavesAccountUsable() throws Exception {
         ProxyCrypto crypto = new ProxyCrypto(new ProxyCrypto.MemoryKeyProvider());
         assertNull(crypto.decrypt("ENC1:aGVsbG8gd29ybGQ="));

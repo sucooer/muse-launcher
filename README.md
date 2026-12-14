@@ -40,7 +40,7 @@ Muse Launcher 用 AndroidX WebView 的 **Multi-Profile** 能力，给每个账�
 | 🔐 多账号完全隔离 | 每账号独立 WebView Profile，Cookie / 存储 / 登录态互不相通 |
 | ↕️ 账号拖动排序（v1.6.0） | 抽屉长按拖动排序，同时支持菜单「调整位置」（上移 / 下移 / 置顶 / 置底），顺序持久保存（感谢 [@does00](https://github.com/does00)） |
 | 🌍 多语言支持（v1.5.1） | 全局设置支持切换 **跟随系统 / 简体中文 / English**，原生界面与 WebView 语言同步生效 |
-| 🌐 每账号独立代理 | 支持 `http` / `https` / `socks5`，支持**带账密**的代理（以 Android Keystore AES/GCM 加密落盘），切换账号即时生效 |
+| 🌐 每账号独立代理 | 支持 `http` / `https` / `socks5`（可带认证）、`vless` / `vmess`（凭据以 Android Keystore AES/GCM 加密落盘）；本应用模式下账号代理优先于全局代理，切换账号即时生效 |
 | 📡 代理测活与出口 IP | 一键测试代理连通性（10 秒超时，显示耗时、**协议与出口 IP / 国家**），**测活通过才允许保存** |
 | 🔌 Clash 端口探测 | 自动扫描本机 Clash 端口 `7890–7899` 并逐口判定 HTTP / SOCKS5 协议，一键填入 |
 | 💾 账号备份导出 / 导入（v1.6.0） | 全局设置支持 JSON 备份与恢复（默认不含代理账密，显式勾选才包含；导入按 ID 原地更新避免重复建号） |
@@ -99,13 +99,13 @@ socks5://127.0.0.1:1080
 
 - 点 **探测**：自动扫描本机 Clash 端口 `7890–7899` 并逐口判定 HTTP / SOCKS5 协议后填入；
 - 点 **测活**：临时应用该代理访问探针地址，返回「连接成功（耗时）· 协议 · 出口 IP（国家）/ 失败原因 / 超时」；
-- **留空**表示跟随系统网络（系统开了 VPN/TUN 时即走 TUN）；
+- 本应用模式下**账号代理 > 全局代理 > 直连**：填了账号代理就优先用账号的，留空才走全局代理，全局也留空才跟随系统网络（系统开了 VPN/TUN 时即走 TUN）；全手机 VPN 模式下统一走全局代理（单核心），账号代理不生效；
 - 保存前会自动测活，**测活不通过的代理不会被保存**。
 
 ### 🤖 adb 自动化接口（仅 Debug 构建生效）
 
 ```bash
-adb shell am start -n com.seekstars.muselauncher/.MainActivity \
+adb shell am start -n io.muselauncher.plus/com.seekstars.muselauncher.MainActivity \
   --el open_config 3 \
   --es proxy_preset 'http://user:pass@1.2.3.4:3129' \
   --ez proxy_save true
@@ -143,7 +143,7 @@ adb shell am start -n com.seekstars.muselauncher/.MainActivity \
 | 🔐 True Account Isolation | Dedicated AndroidX WebView `Profile` per account — cookies, storage, and login sessions never mix |
 | ↕️ Account Drag-Reorder (v1.6.0) | Long-press to drag-reorder accounts in the drawer or use the overflow **Reorder** menu (Up / Down / Top / Bottom), persisted across restarts (thanks [@does00](https://github.com/does00)) |
 | 🌍 Multi-Language Support (v1.5.1) | Switch between **System / 简体中文 / English** in Global Settings; syncs with both native UI and WebView |
-| 🌐 Per-Account Proxy | Supports `http` / `https` / `socks5` (credentials encrypted at rest via Android Keystore AES/GCM), applied automatically on switch |
+| 🌐 Per-Account Proxy | Supports `http` / `https` / `socks5` (auth supported) and `vless` / `vmess` (credentials encrypted at rest via Android Keystore AES/GCM); in this-app mode an account proxy takes priority over the global proxy, while whole-phone VPN uses the global proxy only |
 | 📡 Proxy Health Check & Clash Scan | Scans local Clash ports `7890–7899` with per-port HTTP/SOCKS5 protocol detection, and displays protocol + exit IP / country on test |
 | 💾 Account Backup Export / Import (v1.6.0) | Export/import account metadata JSON in Global Settings (credentials excluded by default; idempotent upsert by ID) |
 | 🟢 Session Status Indicator | Detects active `muse.ai` login sessions via `hatch_sess` cookie without false positives |

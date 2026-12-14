@@ -46,14 +46,37 @@ public final class AccountBackup {
         return AccountJsonCodec.toJson(copies);
     }
 
-    /** 去掉代理地址里的账密（user:pass@ / user@），只留协议 + 主机 + 端口；无账密原样返回。 */
+    /**
+     * 去掉代理地址里的凭据，只留协议 + 主机 + 端口。vless/vmess 整条都算
+     * 凭据（vmess 的 base64 没有 @，旧判定会把完整链接漏进默认备份），
+     * 走 ProxyLink.redacted，解析不了就整条丢弃；其余去掉 user:pass@，
+     * 并截掉 query/fragment（订阅 token 可能在里面）。
+     */
     public static String stripProxyCredentials(String proxy) {
         if (proxy == null) return "";
-        int at = proxy.indexOf('@');
-        if (at < 0) return proxy;
-        int scheme = proxy.indexOf("://");
-        String head = scheme >= 0 ? proxy.substring(0, scheme + 3) : "";
-        return head + proxy.substring(at + 1);
+        String s = proxy.trim();
+        String lower = s.toLowerCase(java.util.Locale.ROOT);
+        if (lower.startsWith("vless://") || lower.startsWith("vmess://")) {
+            String redacted = ProxyLink.redacted(s);
+            return redacted.startsWith("(") ? "" : redacted;
+        }
+        int scheme = s.indexOf("://");
+        int authorityStart = scheme >= 0 ? scheme + 3 : 0;
+        int authorityEnd = s.length();
+        for (char c : new char[]{'/', '?', '#'}) {
+            int i = s.indexOf(c, authorityStart);
+            if (i >= 0) authorityEnd = Math.min(authorityEnd, i);
+        }
+        int at = s.substring(0, authorityEnd).lastIndexOf('@');
+        if (at >= authorityStart) {
+            s = s.substring(0, authorityStart) + s.substring(at + 1);
+        }
+        int cut = s.length();
+        int q = s.indexOf('?');
+        if (q >= 0) cut = Math.min(cut, q);
+        int hash = s.indexOf('#');
+        if (hash >= 0) cut = Math.min(cut, hash);
+        return s.substring(0, cut);
     }
 
     /**

@@ -18,3 +18,21 @@ local.properties
 .externalNativeBuild/
 .cxx/
 .DS_Store
+
+# 内置代理核心（scripts/fetch-proxy-cores.sh 按校验和拉取）
+.proxy-cores/
+.proxy-core-version
+app/libs/hev-socks5-tunnel.aar
+app/src/main/jniLibs/*/libxray.so
+
+# Signing keys (never commit)
+*.keystore
+*.jks
+keystore.properties
+*.p12
+.password
+.env
+.env.*
+*.log
+app/libs/*.aar
+app/src/main/jniLibs/*/lib*.so

@@ -7,12 +7,21 @@ android {
     compileSdk 34
 
     defaultConfig {
-        applicationId "com.seekstars.muselauncher"
+        applicationId "io.muselauncher.plus"
         minSdk 29
         targetSdk 34
-        versionCode 11
-        versionName "1.6.1"
+        versionCode 15
+        versionName "1.7.3"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        // 内置 Xray 核心只有官方 Android arm64 / amd64 构建
+        ndk { abiFilters 'arm64-v8a', 'x86_64' }
+    }
+
+    packaging {
+        jniLibs {
+            // libxray.so 实际是可执行文件，必须解压到 nativeLibraryDir 才能运行
+            useLegacyPackaging true
+        }
     }
 
     testBuildType project.findProperty('testBuildType') ?: 'debug'
@@ -36,7 +45,7 @@ android {
             if (keyPath != null && !keyPath.isEmpty() && file(keyPath).exists()) {
                 storeFile file(keyPath)
                 storePassword System.getenv("KEYSTORE_PASSWORD")
-                keyAlias System.getenv("KEY_ALIAS") ?: "androiddebugkey"
+                keyAlias System.getenv("KEY_ALIAS")
                 keyPassword System.getenv("KEY_PASSWORD")
             }
         }
@@ -47,7 +56,7 @@ android {
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            signingConfig System.getenv("KEYSTORE_PATH") ? signingConfigs.release : signingConfigs.debug
+            signingConfig signingConfigs.release
         }
     }
 
@@ -59,6 +68,8 @@ android {
 
 dependencies {
     implementation 'androidx.appcompat:appcompat:1.7.0'
+    // hev-socks5-tunnel 官方 AAR（scripts/fetch-proxy-cores.sh 下载并核对 SHA-256）
+    implementation files('libs/hev-socks5-tunnel.aar')
     // 头像 SVG 解码渲染（纯 Java，选图时转 PNG 存储）
     implementation 'com.caverock:androidsvg:1.4'
     implementation 'androidx.webkit:webkit:1.12.1'
@@ -74,6 +85,41 @@ dependencies {
         }
         implementation('org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.8.22') {
             because('kotlin-stdlib 1.8+ merged jdk7/jdk8, align old transitive pins')
+        }
+    }
+}
+
+// 核心二进制不进 git：缺失时构建前自动按固定版本+校验和拉取
+tasks.register('fetchProxyCores', Exec) {
+    // 标记与 scripts/fetch-proxy-cores.sh 的 CORE_VERSION 保持一致；只看文件
+    // 存在会把旧版 libxray.so 直接打包（v26.11.9 禁止公网明文 VLESS，见脚本注释）
+    onlyIf {
+        def marker = file("${rootDir}/.proxy-core-version")
+        !file('libs/hev-socks5-tunnel.aar').exists() ||
+            !file('src/main/jniLibs/arm64-v8a/libxray.so').exists() ||
+            !file('src/main/jniLibs/x86_64/libxray.so').exists() ||
+            !marker.exists() || marker.text.trim() != 'xray-v26.6.27+hev-2.21.0'
+    }
+    commandLine 'bash', "${rootDir}/scripts/fetch-proxy-cores.sh"
+}
+tasks.named('preBuild') { dependsOn 'fetchProxyCores' }
+
+// Fixed release signing: this fork (io.muselauncher.plus) is always signed with the
+// same release keystore so CI builds can upgrade in place. Building a release APK
+// without the keystore env vars fails loudly instead of silently using a temporary
+// debug key (which could never upgrade an installed build).
+gradle.taskGraph.whenReady { graph ->
+    def releaseApkTasks = ["assembleRelease", "bundleRelease", "packageRelease", "installRelease"]
+    def wantsReleaseApk = graph.allTasks.any { releaseApkTasks.contains(it.name) }
+    if (wantsReleaseApk) {
+        def required = ["KEYSTORE_PATH", "KEYSTORE_PASSWORD", "KEY_ALIAS", "KEY_PASSWORD"]
+        def missing = required.findAll { !System.getenv(it) }
+        if (!missing.isEmpty()) {
+            throw new GradleException("Release signing env vars missing: " + missing.join(", ")
+                    + ". Refusing to build a release APK with a temporary debug key.")
+        }
+        if (!file(System.getenv("KEYSTORE_PATH")).exists()) {
+            throw new GradleException("KEYSTORE_PATH does not exist: " + System.getenv("KEYSTORE_PATH"))
         }
     }
 }

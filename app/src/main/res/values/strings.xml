@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Muse Launcher</string>
+    <string name="app_name">Muse Launcher Plus</string>
     <string name="drawer_title">Muse Accounts</string>
     <string name="accounts_count_fmt">%d accounts · Isolated</string>
     <string name="add_account">Add Muse Account</string>
@@ -131,8 +131,8 @@
     <string name="toast_shortcut_invalid">This account was deleted or the shortcut is no longer valid</string>
     <string name="config_name">Name</string>
     <string name="config_proxy">Proxy</string>
-    <string name="config_proxy_ph">e.g. 127.0.0.1:7890 or socks5://127.0.0.1:1080</string>
-    <string name="config_proxy_hint">Leave blank to use system network. Supports http / https / socks5.</string>
+    <string name="config_proxy_ph">e.g. 127.0.0.1:7890, socks5://…, vless://… or vmess://…</string>
+    <string name="config_proxy_hint">In this-app mode, a proxy set here takes priority for this account; leave blank to use the global proxy (or the system network if that is blank too). Same protocols as the global proxy: http / https / socks5 (auth supported), vless:// (Reality, ws+tls, grpc, httpupgrade, xhttp, plaintext), and vmess:// (ws+tls etc.).</string>
     <string name="config_proxy_detect">Detect</string>
     <string name="config_proxy_detecting">Detecting local Clash ports…</string>
     <string name="config_proxy_saved">Saved to account</string>
@@ -492,4 +492,23 @@
     <string name="plugin_btn_return">Return to Plugin</string>
     <string name="plugin_btn_close">Close plugin</string>
     <string name="plugin_diag_title">Muse Fuel Bridge Diagnostics</string>
+    <string name="gs_proxy_title">Global Proxy</string>
+    <string name="gs_proxy_sub">http / https / socks5 (auth supported) / vless:// (Reality, ws+tls, grpc, httpupgrade, xhttp, plaintext) / vmess:// (ws+tls etc.). Runs automatically on launch when set; empty means off. In this-app mode it is shared by accounts without their own proxy; an account proxy takes priority. In whole-phone VPN mode everything uses the global proxy (single core) and per-account proxies do not apply. Scope can switch between this app and whole-phone VPN; every protocol works in VPN mode.</string>
+    <string name="gs_proxy_hint">http / https / socks5 / vless:// / vmess://…</string>
+    <string name="gs_proxy_scope_app">Scope: this app (tap for whole-phone VPN)</string>
+    <string name="gs_proxy_scope_vpn">Scope: whole-phone VPN (tap for this app)</string>
+    <string name="gs_proxy_save">Save and Start</string>
+    <string name="gs_proxy_test">Test Proxy (diag log)</string>
+    <string name="gs_proxy_cleared">Global proxy cleared; accounts without their own proxy use the system network</string>
+    <string name="gs_proxy_running_app">Global proxy running (this app · 127.0.0.1:1081) · %1$s</string>
+    <string name="gs_proxy_running_vpn">Global proxy running (whole-phone VPN) · %1$s</string>
+    <string name="gs_proxy_failed">Global proxy failed: %1$s</string>
+    <string name="gs_proxy_testing">Testing…</string>
+    <string name="gs_proxy_empty">Enter a global proxy first</string>
+    <string name="gs_proxy_vpn_denied">VPN permission denied; fell back to this-app mode</string>
+    <string name="toast_startup_healed">Recovered from the previous bad state: fullscreen was cleared, accounts and proxy settings kept</string>
+    <string name="toast_startup_safe_mode">Safe mode: proxy auto-start and plugin scan skipped this time. Restart the app to try normally, or re-save the proxy in settings</string>
+    <string name="toast_startup_proxy_failed">Proxy failed to start; the app opened anyway. See logs in Download/MuseLauncherPlus/logs/</string>
+    <string name="toast_plugin_page_failed">Plugin page failed to load; you can go back and retry. Details in Download/MuseLauncherPlus/logs/</string>
+    <string name="gs_log_path">Logs: %1$s</string>
 </resources>

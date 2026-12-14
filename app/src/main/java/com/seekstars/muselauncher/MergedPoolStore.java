@@ -228,11 +228,18 @@ public final class MergedPoolStore {
     private final File rootDir;
     private final File storeFile;
     private final File mediaRootDir;
+    private final ProxyCrypto proxyCrypto;
     private String activePoolId = "";
     private final List<MergedAccountPool> pools = new ArrayList<>();
 
     public MergedPoolStore(File rootDirectory) throws IOException {
+        this(rootDirectory, new ProxyCrypto());
+    }
+
+    /** 测试用：注入代理加密实现（内存密钥，纯 JVM 可测）。默认构造的 Keystore 密钥是懒加载的。 */
+    MergedPoolStore(File rootDirectory, ProxyCrypto crypto) throws IOException {
         if (rootDirectory == null) throw new IllegalArgumentException("rootDirectory == null");
+        this.proxyCrypto = crypto != null ? crypto : new ProxyCrypto();
         this.rootDir = rootDirectory;
         if (!rootDir.exists() && !rootDir.mkdirs()) {
             throw new IOException("Cannot create merged pool dir: " + rootDir);
@@ -1505,6 +1512,24 @@ public final class MergedPoolStore {
         }
     }
 
+    // ---------- 组代理凭据加密（与账号代理同一 ProxyCrypto） ----------
+
+    /** 带凭据的组代理加密落盘；无认证原样；加密失败降级明文不丢数据（同 AccountsStore）。 */
+    private String toPersistedProxy(String proxy) {
+        if (proxy == null) return "";
+        if (ProxyCrypto.isEncrypted(proxy) || !ProxyCrypto.hasCredentials(proxy)) return proxy;
+        String enc = proxyCrypto.encrypt(proxy);
+        return enc != null ? enc : proxy;
+    }
+
+    /** 旧版明文原样读入（下次保存自动变密文）；解密失败保留密文，绝不悄悄清空。 */
+    private String fromPersistedProxy(String proxy) {
+        if (proxy == null) return "";
+        if (!ProxyCrypto.isEncrypted(proxy)) return proxy;
+        String plain = proxyCrypto.decrypt(proxy);
+        return plain != null ? plain : proxy;
+    }
+
     private void loadNoLock() {
         pools.clear();
         activePoolId = "";
@@ -1525,7 +1550,7 @@ public final class MergedPoolStore {
                 p.name = po.optString("name", "合并组");
                 p.avatar = po.optString("avatar", "");
                 p.hasImage = po.optBoolean("hasImage", false);
-                p.proxy = po.optString("proxy", "");
+                p.proxy = fromPersistedProxy(po.optString("proxy", ""));
                 p.forceProxy = po.optBoolean("forceProxy", false);
                 p.shortcutToken = po.optString("shortcutToken", "");
                 JSONArray tagArr = po.optJSONArray("tags");
@@ -1626,7 +1651,7 @@ public final class MergedPoolStore {
                 po.put("name", p.name);
                 po.put("avatar", p.avatar == null ? "" : p.avatar);
                 po.put("hasImage", p.hasImage);
-                po.put("proxy", p.proxy == null ? "" : p.proxy);
+                po.put("proxy", toPersistedProxy(p.proxy));
                 po.put("forceProxy", p.forceProxy);
                 po.put("shortcutToken", p.shortcutToken == null ? "" : p.shortcutToken);
                 JSONArray tagArr = new JSONArray();

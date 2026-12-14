@@ -73,11 +73,13 @@ public class AppUpdateHelperTest {
     }
 
     @Test
-    public void updaterPointsAtUpstreamRepo() {
+    public void updaterPointsAtForkRepo() {
+        // io.muselauncher.plus must only offer this fork's own signed builds,
+        // never upstream APKs (different package and signing key).
         assertTrue(AppUpdateHelper.RELEASES_API_URL
-                .contains("seekstars306/muse-launcher"));
+                .contains("sucooer/muse-launcher"));
         assertTrue(AppUpdateHelper.RELEASES_WEB_URL
-                .contains("seekstars306/muse-launcher"));
+                .contains("sucooer/muse-launcher"));
     }
 
     @Test

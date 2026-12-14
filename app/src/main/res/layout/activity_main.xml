@@ -43,13 +43,6 @@
                         android:src="@drawable/ic_menu"
                         app:tint="@color/icon_primary" />
 
-                    <View
-                        android:layout_width="7dp"
-                        android:layout_height="7dp"
-                        android:layout_gravity="top|end"
-                        android:layout_marginTop="9dp"
-                        android:layout_marginEnd="9dp"
-                        android:background="@drawable/bg_notify" />
                 </FrameLayout>
 
                 <FrameLayout
