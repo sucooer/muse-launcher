@@ -1,6 +1,6 @@
 # 更新日志
 
-Muse Launcher Plus 的版本更新记录。GitHub Release 正文由 CI 从本文件提取对应版本段落；发版前先在这里写好新版本，再打同版本 tag。
+Muse Launcher Plus 截至 v1.8.2 的手写版本记录，保留作历史。此后 GitHub Release 正文由 CI 自动从上一个版本 tag 到本 tag 的 commit 生成（按 feat / fix / perf 等前缀分组），发版前不用再维护本文件。
 
 ## v1.8.2 - 2026-12-14
 
