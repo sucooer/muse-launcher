@@ -110,6 +110,10 @@ public final class ProxyCore {
     private static volatile String lastError;
     /** 当前选中节点的 udp 字段（控制器 API 报告；未知为 null）。 */
     private static volatile Boolean selectedUdp;
+    private static final java.util.concurrent.atomic.AtomicBoolean SELF_CHECKING =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static volatile String lastSelfCheckLink;
+    private static volatile long lastSelfCheckAtMs;
 
     private ProxyCore() {
     }
@@ -124,6 +128,20 @@ public final class ProxyCore {
     public static boolean isRunning() {
         Process p = process;
         return p != null && p.isAlive();
+    }
+
+    /**
+     * 真就绪：进程活着且 runningLink 已是这条链接（runningLink 在控制器
+     * 选节点验证后才赋值）。isRunning() 只看进程，spawn 后、就绪前的
+     * 半就绪窗口也为 true——启动重载判定绝不能用它（1.8.2 根因）。
+     */
+    public static boolean isReady(String link) {
+        return isReady(link, runningLink, isRunning());
+    }
+
+    static boolean isReady(String link, String running, boolean alive) {
+        return alive && link != null && !link.trim().isEmpty()
+                && link.trim().equals(running);
     }
 
     public static String lastError() {
@@ -216,6 +234,7 @@ public final class ProxyCore {
         }
         if (result == null && flight.freshStart
                 && SINGLEFLIGHT.isLatestGeneration(flight.generation)) {
+            selfCheckAfterFreshReady(flight.target);
             Runnable r = READY_LISTENER.get();
             if (r != null) {
                 try {
@@ -941,28 +960,61 @@ public final class ProxyCore {
             diag("test " + desc + " ensure-failed: " + err);
             return "失败：" + err;
         }
+        Probe r = probe204(desc, "test", 8000);
+        if (r.code < 0) return "失败：" + r.error + "（" + r.ms + " ms）";
+        return r.code == 204 || (r.code >= 200 && r.code < 400)
+                ? "连接成功（" + r.ms + " ms）· " + desc
+                : "代理已连通但目标返回 " + r.code + "（" + r.ms + " ms）";
+    }
+
+    private static final class Probe {
+        final int code; final long ms; final String error;
+        Probe(int code, long ms, String error) { this.code = code; this.ms = ms; this.error = error; }
+    }
+
+    /** 经本机 mixed 口一次 generate_204（不 ensure）；test 与就绪自检共用。 */
+    private static Probe probe204(String desc, String tag, int timeoutMs) {
         long start = System.currentTimeMillis();
         try {
             Proxy proxy = new Proxy(Proxy.Type.HTTP,
                     new InetSocketAddress("127.0.0.1", MIXED_PORT));
             HttpURLConnection c = (HttpURLConnection)
                     new URL("https://www.gstatic.com/generate_204").openConnection(proxy);
-            c.setConnectTimeout(8000);
-            c.setReadTimeout(8000);
+            c.setConnectTimeout(timeoutMs);
+            c.setReadTimeout(timeoutMs);
             c.setInstanceFollowRedirects(false);
             int code = c.getResponseCode();
             long ms = System.currentTimeMillis() - start;
             c.disconnect();
-            diag("test " + desc + " http=" + code + " ms=" + ms + " ports " + portHealth());
-            return code == 204 || (code >= 200 && code < 400)
-                    ? "连接成功（" + ms + " ms）· " + desc
-                    : "代理已连通但目标返回 " + code + "（" + ms + " ms）";
+            diag(tag + " " + desc + " http=" + code + " ms=" + ms + " ports " + portHealth());
+            return new Probe(code, ms, null);
         } catch (Exception e) {
             long ms = System.currentTimeMillis() - start;
-            diag("test " + desc + " failed " + e.getClass().getSimpleName()
+            diag(tag + " " + desc + " failed " + e.getClass().getSimpleName()
                     + " ms=" + ms + " ports " + portHealth());
-            return "失败：" + e.getClass().getSimpleName() + "（" + ms + " ms）";
+            return new Probe(-1, ms, e.getClass().getSimpleName());
         }
+    }
+
+    /**
+     * 新核心真就绪后后台自检一次 204，只记日志不门控任何 UI（节点慢/
+     * 目标不可达不能挡页面）。同链接 30 秒内与进行中不重复刷。
+     */
+    private static void selfCheckAfterFreshReady(String link) {
+        long now = System.currentTimeMillis();
+        if (link == null || (link.equals(lastSelfCheckLink) && now - lastSelfCheckAtMs < 30000)) return;
+        if (!SELF_CHECKING.compareAndSet(false, true)) return;
+        lastSelfCheckLink = link;
+        lastSelfCheckAtMs = now;
+        Thread t = new Thread(() -> {
+            try {
+                if (isReady(link)) probe204(ProxyLink.redacted(link), "core-selfcheck", 5000);
+            } finally {
+                SELF_CHECKING.set(false);
+            }
+        }, "core-selfcheck");
+        t.setDaemon(true);
+        t.start();
     }
 
     /** 代理诊断统一走 AppLog（后台异步写、内部再脱敏一遍），不阻塞调用方。 */

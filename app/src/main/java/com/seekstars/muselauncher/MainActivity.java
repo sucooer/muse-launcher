@@ -337,6 +337,13 @@ public class MainActivity extends AppCompatActivity {
     private ActivityResultLauncher<Uri> pickDownloadDirLauncher;
     private ActivityResultLauncher<Intent> installPermissionLauncher;
     private ActivityResultLauncher<Intent> vpnPermissionLauncher;
+    private ActivityResultLauncher<String> notificationPermissionLauncher;
+    private Runnable pendingAfterNotification;
+    private Runnable pendingVpnGranted;
+    private Runnable pendingVpnDenied;
+    private GlobalProxyVpnService.Listener vpnCardListener;
+    /** 未授权提示本次进程只弹一次（不能静默，也不能每次冷启动刷屏到烦）。 */
+    private static boolean vpnUnauthorizedWarned;
     private ActivityResultLauncher<String> backupExportLauncher;
     private ActivityResultLauncher<String[]> backupImportLauncher;
     private boolean pendingExportIncludeCreds = false;
@@ -613,15 +620,23 @@ public class MainActivity extends AppCompatActivity {
                 new ActivityResultContracts.OpenDocument(), this::onPluginZipUriPicked);
         vpnPermissionLauncher = registerForActivityResult(
                 new ActivityResultContracts.StartActivityForResult(), result -> {
-                    if (result.getResultCode() == RESULT_OK) {
-                        GlobalProxyVpnService.start(this);
-                    } else {
-                        store.setGlobalProxyVpn(false);
-                        ProxyCore.diag("vpn permission denied, app mode");
-                        // 回本应用模式即恢复账号优先，核心/ProxyController 一并切回
-                        reapplyCurrentProxy();
-                        toast(getString(R.string.gs_proxy_vpn_denied));
-                    }
+                    Runnable granted = pendingVpnGranted;
+                    Runnable denied = pendingVpnDenied;
+                    pendingVpnGranted = null;
+                    pendingVpnDenied = null;
+                    boolean ok = result.getResultCode() == RESULT_OK;
+                    AppLog.log("Proxy", "vpn permission result=" + (ok ? "granted" : "denied")
+                            + " pending=" + (granted != null));
+                    if (ok && granted != null) granted.run();
+                    else if (!ok && denied != null) denied.run();
+                    else if (!ok) toast(getString(R.string.gs_proxy_vpn_denied));
+                });
+        notificationPermissionLauncher = registerForActivityResult(
+                new ActivityResultContracts.RequestPermission(), granted -> {
+                    AppLog.log("Proxy", "notification permission=" + granted);
+                    Runnable next = pendingAfterNotification;
+                    pendingAfterNotification = null;
+                    if (next != null) next.run(); // 拒绝不阻塞 VPN
                 });
         // 代理 autostart 推迟到 initSharedSpaceUi() 之后（mergedPools 已就绪，
         // 才能按快捷方式/工作组解析将打开的初始账号，账号代理优先于全局）。
@@ -916,26 +931,34 @@ public class MainActivity extends AppCompatActivity {
         String link = effectiveProxyLinkTrimmed(accountProxy);
         String source = ProxyHelper.effectiveProxySource(accountProxy == null ? "" : accountProxy);
         long id = initial == null ? -1L : initial.id;
-        if (!startupPlan.autoStartProxy) {
-            if (!link.isEmpty()) {
-                AppLog.log("Startup", "proxy autostart skipped (safe mode) source="
-                        + source + " id=" + id);
-            }
+        boolean scopeVpn = store.isGlobalProxyVpn();
+        boolean globalEmpty = store.getGlobalProxy().trim().isEmpty();
+        boolean authorized = scopeVpn && !globalEmpty && VpnService.prepare(this) == null;
+        VpnLifecycle.Decision d = VpnLifecycle.decideAutostart(startupPlan.autoStartProxy,
+                scopeVpn, globalEmpty, authorized, GlobalProxyVpnService.isRunningOrStarting(),
+                link.isEmpty(), effectiveProxyNeedsCore(accountProxy));
+        // 全分支记日志：旧代码 scope=true 未授权静默回落，日志无法区分
+        AppLog.log("Startup", "proxy autostart decision scope=" + (scopeVpn ? "vpn" : "app")
+                + " globalEmpty=" + globalEmpty + " authorized=" + authorized
+                + " vpn=" + GlobalProxyVpnService.snapshot() + " source=" + source
+                + " id=" + id + " action=" + d.action + " reason=" + d.reason);
+        if (d.action == VpnLifecycle.Action.START_VPN) {
+            GlobalProxyVpnService.start(this, "autostart", s -> {
+                AppLog.log("Startup", "proxy autostart vpn result " + s
+                        + (s.detail.isEmpty() ? "" : " " + s.detail));
+                if (s.phase == VpnLifecycle.Phase.FAILED) {
+                    runOnUiThread(() -> {
+                        if (!isFinishing() && !isDestroyed()) toast(vpnFailureText(s));
+                    });
+                }
+            });
             return;
         }
-        if (link.isEmpty()) return;
-        if (store.isGlobalProxyVpn() && !store.getGlobalProxy().trim().isEmpty()
-                && VpnService.prepare(this) == null) {
-            AppLog.log("Startup", "proxy autostart vpn (global) id=" + id);
-            GlobalProxyVpnService.start(this);
-            return;
+        if (d.warnUnauthorized && !vpnUnauthorizedWarned) {
+            vpnUnauthorizedWarned = true;
+            toast(getString(R.string.gs_proxy_vpn_unauthorized));
         }
-        if (!effectiveProxyNeedsCore(accountProxy)) {
-            AppLog.log("Startup", "proxy autostart no core needed source=" + source + " id=" + id);
-            return;
-        }
-        AppLog.log("Startup", "proxy autostart app mode (background) source="
-                + source + " id=" + id);
+        if (d.action != VpnLifecycle.Action.START_APP_CORE) return;
         downloadExecutor.execute(() -> {
             String err = ProxyCore.ensure(link);
             if (err == null) return;
@@ -952,6 +975,62 @@ public class MainActivity extends AppCompatActivity {
                 }
             });
         });
+    }
+
+    /** VPN 失败阶段 -> 分开文案（授权/核心/establish/hev 不再一锅烩）。 */
+    private String vpnFailureText(VpnLifecycle.Snapshot s) {
+        if (s.phase == VpnLifecycle.Phase.REVOKED) return getString(R.string.gs_proxy_vpn_revoked);
+        switch (s.failure) {
+            case PERMISSION_DENIED: return getString(R.string.gs_proxy_fail_permission);
+            case CORE: return getString(R.string.gs_proxy_fail_core, s.detail);
+            case ESTABLISH_NULL: return getString(R.string.gs_proxy_fail_establish);
+            case HEV: return getString(R.string.gs_proxy_fail_hev, s.detail);
+            case EMPTY_LINK: return getString(R.string.gs_proxy_fail_empty);
+            case FOREGROUND: return getString(R.string.gs_proxy_fail_foreground, s.detail);
+            case CANCELLED: return getString(R.string.gs_proxy_fail_cancelled);
+            default: return getString(R.string.gs_proxy_fail_unknown,
+                    s.detail.isEmpty() ? s.failure.name() : s.detail);
+        }
+    }
+
+    /** 通知权限运行时请求（拒绝不阻塞）；已授予/旧系统直接继续。 */
+    private void requestNotificationThen(Runnable next) {
+        if (Build.VERSION.SDK_INT < 33
+                || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                        == PackageManager.PERMISSION_GRANTED
+                || notificationPermissionLauncher == null) {
+            next.run();
+            return;
+        }
+        pendingAfterNotification = next;
+        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS);
+    }
+
+    /** VpnService.prepare：已授权直接继续，未授权带本次流程回调去授权。 */
+    private void withVpnPermission(String why, Runnable granted, Runnable denied) {
+        Intent prep = VpnService.prepare(this);
+        AppLog.log("Proxy", "vpn prepare why=" + why + " alreadyAuthorized=" + (prep == null));
+        if (prep == null) {
+            granted.run();
+            return;
+        }
+        pendingVpnGranted = granted;
+        pendingVpnDenied = denied;
+        vpnPermissionLauncher.launch(prep);
+    }
+
+    /** 全局链接本地校验：订阅引用查可用性，单链接解析；null=可用。 */
+    private String globalLinkError(SubscriptionStore subscriptions, String link) {
+        String refError = SubscriptionUi.refError(this, subscriptions, link);
+        if (refError != null) return refError;
+        if (!SubscriptionRef.isSubscriptionRef(link)) {
+            try {
+                ProxyLink.parse(link);
+            } catch (IllegalArgumentException e) {
+                return e.getMessage();
+            }
+        }
+        return null;
     }
 
     /**
@@ -985,11 +1064,12 @@ public class MainActivity extends AppCompatActivity {
      * 重载一次（状态机保证）；只碰仍在注册表里的实例。
      */
     private void reloadStartupPendingWebViews() {
-        if (store == null || explicitCoreSwitchInProgress || !ProxyCore.isRunning()
+        if (store == null || explicitCoreSwitchInProgress
                 || isFinishing() || isDestroyed()) return;
         Account current = store.findById(store.getCurrentId());
         if (current == null || !effectiveProxyNeedsCore(current.currentProxy())) return;
         String currentLink = effectiveProxyLinkTrimmed(current.currentProxy());
+        if (!ProxyCore.isReady(currentLink)) return; // 进程活着不算就绪
         for (Map.Entry<Long, WebView> en : webViews.snapshot().entrySet()) {
             long id = en.getKey();
             WebView wv = en.getValue();
@@ -1562,20 +1642,147 @@ public class MainActivity extends AppCompatActivity {
                 content.findViewById(R.id.gsProxySourceSubscription),
                 content.findViewById(R.id.gsProxySourceNone));
         proxyField.setSources(store.getGlobalProxySources());
+        // 1.8.2：vpn[0] 只镜像落盘 scope（真起来才变 true）；旧代码点击
+        // 只翻内存布尔换文案，不落盘/不授权/不起服务——「范围不生效」根因。
         final boolean[] vpn = {store.isGlobalProxyVpn()};
-        Runnable refreshScope = () -> scope.setText(
-                vpn[0] ? R.string.gs_proxy_scope_vpn : R.string.gs_proxy_scope_app);
-        refreshScope.run();
-        scope.setOnClickListener(v -> {
-            vpn[0] = !vpn[0];
-            refreshScope.run();
-        });
+        final boolean[] busy = {false};
+        final boolean[] vpnCancellable = {false};
         java.util.function.Consumer<String> show = text -> {
             if (status != null) {
                 status.setText(text);
                 status.setVisibility(View.VISIBLE);
             }
         };
+        java.util.function.Supplier<String> shownGlobal = () -> {
+            String l = store.getGlobalProxy();
+            return SubscriptionRef.isSubscriptionRef(l)
+                    ? subscriptions.describeRef(l) : ProxyLink.redacted(l);
+        };
+        Runnable refreshScope = () -> scope.setText(vpnCancellable[0]
+                ? R.string.gs_proxy_scope_starting
+                : vpn[0] ? R.string.gs_proxy_scope_vpn : R.string.gs_proxy_scope_app);
+        // 卡片只显示真实状态：服务快照 + 落盘 scope + 核心真就绪
+        Runnable refreshStatus = () -> {
+            VpnLifecycle.Snapshot s = GlobalProxyVpnService.snapshot();
+            String link = store.getGlobalProxy();
+            switch (s.phase) {
+                case STARTING:
+                    show.accept(getString(R.string.gs_proxy_vpn_starting));
+                    return;
+                case UP:
+                    show.accept(getString(R.string.gs_proxy_running_vpn, shownGlobal.get())
+                            + (Boolean.FALSE.equals(s.udpDnsOk)
+                                    ? " · " + getString(R.string.gs_proxy_udp_dns_bad)
+                                    : Boolean.TRUE.equals(s.udpDnsOk)
+                                            ? " · " + getString(R.string.gs_proxy_udp_dns_ok) : ""));
+                    return;
+                case FAILED:
+                    show.accept(vpnFailureText(s));
+                    return;
+                case REVOKED:
+                    show.accept(getString(R.string.gs_proxy_vpn_revoked));
+                    return;
+                default:
+                    break;
+            }
+            if (vpn[0]) show.accept(getString(R.string.gs_proxy_vpn_not_running));
+            else if (link.trim().isEmpty()) show.accept(getString(R.string.gs_proxy_app_unconfigured));
+            else if (ProxyCore.isReady(link)) {
+                show.accept(getString(R.string.gs_proxy_running_app, shownGlobal.get()));
+            } else show.accept(getString(R.string.gs_proxy_app_saved, shownGlobal.get()));
+        };
+        java.util.function.Consumer<Boolean> setBusy = b -> {
+            busy[0] = b;
+            save.setEnabled(!b);
+            test.setEnabled(!b);
+            scope.setEnabled(!b || vpnCancellable[0]);
+            refreshScope.run();
+        };
+        GlobalProxyVpnService.removeListener(vpnCardListener);
+        vpnCardListener = s -> runOnUiThread(refreshStatus);
+        GlobalProxyVpnService.addListener(vpnCardListener);
+        refreshScope.run();
+        refreshStatus.run();
+
+        // 统一起 VPN 链（范围点击/保存并启动共用）：通知权限 -> VPN 授权
+        // -> 服务后台 ensure 核心/TUN/hev -> 真 UP 才落盘 scope=true；
+        // 任一步失败回滚到尝试前 scope 并显示具体阶段原因。
+        java.util.function.BiConsumer<String, Boolean> startVpnFlow = (why, previous) -> {
+            vpnCancellable[0] = true;
+            setBusy.accept(true);
+            show.accept(getString(R.string.gs_proxy_vpn_starting));
+            Runnable rollback = () -> {
+                vpn[0] = VpnLifecycle.scopeAfterFailedStart(previous);
+                store.setGlobalProxyVpn(vpn[0]);
+                vpnCancellable[0] = false;
+                setBusy.accept(false);
+                reapplyCurrentProxy();
+            };
+            requestNotificationThen(() -> withVpnPermission(why,
+                    () -> GlobalProxyVpnService.start(this, why, s -> runOnUiThread(() -> {
+                        if (s.phase == VpnLifecycle.Phase.UP) {
+                            store.setGlobalProxyVpn(true);
+                            vpn[0] = true;
+                            vpnCancellable[0] = false;
+                            setBusy.accept(false);
+                            AppLog.log("Proxy", "vpn scope persisted=true why=" + why + " " + s);
+                            reapplyCurrentProxy();
+                            Account cur = store.findById(store.getCurrentId());
+                            if (currentWebView != null && "global".equals(ProxyHelper
+                                    .effectiveProxySource(cur == null ? "" : cur.currentProxy()))) {
+                                currentWebView.reload();
+                            }
+                            refreshStatus.run();
+                        } else {
+                            AppLog.log("Proxy", "vpn start not up why=" + why + " " + s
+                                    + " rollbackScope=" + previous);
+                            rollback.run();
+                            // CANCELLED/REVOKED 快照刷新会盖掉原因时直接显示本次结果
+                            show.accept(vpnFailureText(s));
+                        }
+                    })),
+                    () -> {
+                        AppLog.log("Proxy", "vpn permission denied why=" + why
+                                + " rollbackScope=" + previous);
+                        rollback.run();
+                        show.accept(getString(R.string.gs_proxy_fail_permission));
+                    }));
+        };
+
+        scope.setOnClickListener(v -> {
+            if (vpnCancellable[0]) {
+                AppLog.log("Proxy", "scope tap cancel vpn start");
+                store.setGlobalProxyVpn(false);
+                vpn[0] = false;
+                GlobalProxyVpnService.stop(this, "scope-cancel");
+                return;
+            }
+            if (busy[0]) return;
+            if (!vpn[0]) {
+                ProxySources sources = proxyField.sources();
+                String link = sources.current();
+                AppLog.log("Proxy", "scope tap from=app to=vpn linkEmpty=" + link.isEmpty());
+                if (link.isEmpty()) {
+                    show.accept(getString(R.string.gs_proxy_need_link_first));
+                    return;
+                }
+                String err = globalLinkError(subscriptions, link);
+                if (err != null) {
+                    show.accept(getString(R.string.gs_proxy_failed, err));
+                    return;
+                }
+                store.setGlobalProxySources(sources); // 来源落盘，scope 等真 UP
+                startVpnFlow.accept("scope-tap", false);
+            } else {
+                AppLog.log("Proxy", "scope tap from=vpn to=app");
+                GlobalProxyVpnService.stop(this, "scope-tap");
+                store.setGlobalProxyVpn(false);
+                vpn[0] = false;
+                refreshScope.run();
+                reapplyCurrentProxy(); // 恢复账号优先
+                refreshStatus.run();
+            }
+        });
         if (subscriptionsBtn != null) {
             subscriptionsBtn.setOnClickListener(v -> SubscriptionUi.showManage(
                     this, themedContext(), subscriptions, store, proxyField::refreshDisplay));
@@ -1590,71 +1797,50 @@ public class MainActivity extends AppCompatActivity {
                     }, proxyField::refreshDisplay));
         }
         save.setOnClickListener(v -> {
+            if (busy[0]) return;
             ProxySources sources = proxyField.sources();
             String link = sources.current();
+            AppLog.log("Proxy", "global save scope=" + (vpn[0] ? "vpn" : "app")
+                    + " linkEmpty=" + link.isEmpty());
             if (link.isEmpty()) {
-                // 当前来源为空/不使用：整份照存（另一份不丢），只是不起全局核心
                 store.setGlobalProxySources(sources);
-                store.setGlobalProxyVpn(vpn[0]);
-                GlobalProxyVpnService.stop(this);
+                GlobalProxyVpnService.stop(this, "save-empty");
                 ProxyCore.stop();
                 reapplyCurrentProxy();
                 show.accept(getString(sources.manual.isEmpty() && sources.subscription.isEmpty()
                         ? R.string.gs_proxy_cleared : R.string.gs_proxy_disabled_kept));
                 return;
             }
-            // 订阅引用不走 ProxyLink（节点在订阅缓存里）：先查引用还可不可用，
-            // 单链接照旧本地解析校验。ProxyCore.ensure 两种都吃。
-            String refError = SubscriptionUi.refError(this, subscriptions, link);
-            if (refError != null) {
-                show.accept(getString(R.string.gs_proxy_failed, refError));
+            String err = globalLinkError(subscriptions, link);
+            if (err != null) {
+                show.accept(getString(R.string.gs_proxy_failed, err));
                 return;
             }
-            if (!SubscriptionRef.isSubscriptionRef(link)) {
-                try {
-                    ProxyLink.parse(link);
-                } catch (IllegalArgumentException e) {
-                    show.accept(getString(R.string.gs_proxy_failed, e.getMessage()));
-                    return;
-                }
-            }
-            // 只校验当前选中这一条（上面）；另一份原样保留，切过去保存时再校验
             store.setGlobalProxySources(sources);
-            store.setGlobalProxyVpn(vpn[0]);
+            if (vpn[0]) {
+                startVpnFlow.accept("save", true); // 改链接/节点按当前 scope 同一链重建
+                return;
+            }
+            setBusy.accept(true);
             show.accept(getString(R.string.gs_proxy_testing));
             downloadExecutor.execute(() -> {
                 explicitCoreSwitchInProgress = true;
-                String err;
+                String coreErr;
                 try {
-                    err = ProxyCore.ensure(link);
-                    // 保存可验证全局，但最终生效按账号优先：当前账号有代理时
-                    // 后台先把核心切回账号的，再回 UI，免得页面短暂走全局。
+                    coreErr = ProxyCore.ensure(link);
                     restoreEffectiveCoreAfterExplicitProxy(link, "global-save");
                 } finally {
                     explicitCoreSwitchInProgress = false;
                 }
                 mainHandler.post(this::reloadStartupPendingWebViews);
                 runOnUiThread(() -> {
-                    if (err != null) {
-                        show.accept(getString(R.string.gs_proxy_failed, err));
+                    setBusy.accept(false);
+                    if (coreErr != null) {
+                        show.accept(getString(R.string.gs_proxy_failed, coreErr));
                         return;
                     }
                     reapplyCurrentProxy();
-                    String shown = SubscriptionRef.isSubscriptionRef(link)
-                            ? subscriptions.describeRef(link) : ProxyLink.redacted(link);
-                    if (vpn[0]) {
-                        Intent prep = VpnService.prepare(this);
-                        if (prep != null) {
-                            vpnPermissionLauncher.launch(prep);
-                        } else {
-                            GlobalProxyVpnService.start(this);
-                        }
-                        show.accept(getString(R.string.gs_proxy_running_vpn, shown));
-                    } else {
-                        GlobalProxyVpnService.stop(this);
-                        show.accept(getString(R.string.gs_proxy_running_app, shown));
-                    }
-                    // 当前账号走自己的代理时全局变更与它无关，不刷新用户页面
+                    refreshStatus.run();
                     Account cur = store.findById(store.getCurrentId());
                     if (currentWebView != null && "global".equals(
                             ProxyHelper.effectiveProxySource(cur == null ? "" : cur.currentProxy()))) {
@@ -1664,6 +1850,7 @@ public class MainActivity extends AppCompatActivity {
             });
         });
         test.setOnClickListener(v -> {
+            if (busy[0]) return;
             String link = proxyField.value();
             if (link.isEmpty()) {
                 show.accept(getString(R.string.gs_proxy_empty));
@@ -1674,19 +1861,22 @@ public class MainActivity extends AppCompatActivity {
                 show.accept(refError);
                 return;
             }
+            setBusy.accept(true);
             show.accept(getString(R.string.gs_proxy_testing));
             downloadExecutor.execute(() -> {
                 explicitCoreSwitchInProgress = true;
                 String result;
                 try {
                     result = ProxyCore.test(link);
-                    // 测试可能切了核心：测完按账号优先恢复当前有效代理
                     restoreEffectiveCoreAfterExplicitProxy(link, "global-test");
                 } finally {
                     explicitCoreSwitchInProgress = false;
                 }
                 mainHandler.post(this::reloadStartupPendingWebViews);
-                runOnUiThread(() -> show.accept(result));
+                runOnUiThread(() -> {
+                    setBusy.accept(false);
+                    show.accept(result);
+                });
             });
         });
     }
@@ -2445,9 +2635,18 @@ public class MainActivity extends AppCompatActivity {
         // apply 只 ensureAsync 后台起核心就立即返回本机口：记下这次首次
         // 加载开始时核心是否就绪，未就绪且没成功加载的在核心就绪时自动
         // 重载一次（reloadStartupPendingWebViews），不再白屏等用户重试。
-        startupReloadPolicies.put(wv, new StartupReloadPolicy(START_URL,
-                !proxyAutoStartSuppressed && effectiveProxyNeedsCore(a.currentProxy()),
-                ProxyCore.isRunning()));
+        boolean needsCore = !proxyAutoStartSuppressed && effectiveProxyNeedsCore(a.currentProxy());
+        // 1.8.2 根因：旧代码传 isRunning()（spawn 即 true），半就绪时
+        // pending=false，就绪回调什么都不做，页面超时后无人重载。
+        // 不另加「启动期错误自动重试」：未就绪时报错 pending 本就保留，
+        // 就绪重载一次已覆盖；再加一条只会和它抢、还可能盖用户导航。
+        boolean coreReady = ProxyCore.isReady(effectiveProxyLinkTrimmed(a.currentProxy()));
+        StartupReloadPolicy startupPolicy =
+                new StartupReloadPolicy(START_URL, needsCore, coreReady);
+        startupReloadPolicies.put(wv, startupPolicy);
+        AppLog.log("WebView", "startup policy id=" + a.id + " needsCore=" + needsCore
+                + " coreReady=" + coreReady + " pending=" + startupPolicy.isPending()
+                + " suppressed=" + proxyAutoStartSuppressed);
         loadStartAt.put((int) a.id, SystemClock.uptimeMillis());
         Log.i("MusePerf", "load start id=" + a.id);
         wv.loadUrl(START_URL);
@@ -2864,9 +3063,32 @@ public class MainActivity extends AppCompatActivity {
         checkStoreNotice();
         renderAccounts();
         refreshLogged(false);
+        maybeRelaunchVpnOnResume();
         Account cur = store.findById(store.getCurrentId());
         if (cur != null) applyProxyForAccount(cur.id, cur.currentProxy());
         else if (!proxyAutoStartSuppressed) ProxyHelper.apply("");
+    }
+
+    /**
+     * 回前台时 scope=true、已授权、VPN 没跑就拉起（防被系统杀）。
+     * 本进程内被 revoke（用户在系统里断开/别的 VPN 抢占）绝不立刻强拉，
+     * 等用户点范围或新进程冷启动；用户点本应用已落盘 false，也不会拉。
+     */
+    private void maybeRelaunchVpnOnResume() {
+        boolean scopeVpn = store.isGlobalProxyVpn();
+        if (!scopeVpn || GlobalProxyVpnService.isRunningOrStarting()) return;
+        boolean globalEmpty = store.getGlobalProxy().trim().isEmpty();
+        boolean authorized = !globalEmpty && VpnService.prepare(this) == null;
+        boolean revoked = GlobalProxyVpnService.wasRevokedInProcess();
+        boolean go = VpnLifecycle.shouldRelaunchOnResume(!proxyAutoStartSuppressed,
+                scopeVpn, globalEmpty, authorized, false, revoked);
+        AppLog.log("Proxy", "vpn resume check globalEmpty=" + globalEmpty
+                + " authorized=" + authorized + " revokedInProcess=" + revoked
+                + " suppressed=" + proxyAutoStartSuppressed + " relaunch=" + go);
+        if (!go) return;
+        GlobalProxyVpnService.start(this, "resume", s ->
+                AppLog.log("Proxy", "vpn resume result " + s
+                        + (s.detail.isEmpty() ? "" : " " + s.detail)));
     }
 
     @Override
@@ -3038,6 +3260,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         ProxyCore.clearReadyListener(proxyCoreReadyListener);
+        GlobalProxyVpnService.removeListener(vpnCardListener);
         exitCustomFullscreenVideo();
         closeActivePlugin();
         if (pluginManagerDialog != null) {

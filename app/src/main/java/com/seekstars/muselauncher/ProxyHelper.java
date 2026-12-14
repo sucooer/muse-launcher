@@ -69,8 +69,10 @@ public class ProxyHelper {
      * 直到 VPN 真停。
      */
     private static ProxySelection.Decision resolveCurrent(String accountProxy) {
+        // STARTING 也算 VPN 模式：scope 只在 TUN+hev 真起来后才落盘，
+        // 启动窗口里 apply 不能把单核心翻回账号链接
         boolean vpnMode = (store != null && store.isGlobalProxyVpn())
-                || GlobalProxyVpnService.isRunning();
+                || GlobalProxyVpnService.isRunningOrStarting();
         return ProxySelection.resolve(accountProxy, globalProxy(), vpnMode);
     }
 
@@ -155,10 +157,7 @@ public class ProxyHelper {
                 });
                 lastApplied = "";
             } else {
-                ProxyConfig config = new ProxyConfig.Builder()
-                        .addProxyRule(target)
-                        .addDirect()
-                        .build();
+                ProxyConfig config = proxyConfig(target);
                 controller.setProxyOverride(config, EXEC, () -> {
                 });
                 lastApplied = target;
@@ -188,8 +187,7 @@ public class ProxyHelper {
                 controller.clearProxyOverride(EXEC, () -> {
                 });
             } else {
-                controller.setProxyOverride(new ProxyConfig.Builder()
-                        .addProxyRule(target).addDirect().build(), EXEC, () -> {
+                controller.setProxyOverride(proxyConfig(target), EXEC, () -> {
                 });
             }
             lastApplied = null; // 下次按账号应用时强制重设
@@ -200,6 +198,21 @@ public class ProxyHelper {
         } catch (Exception e) {
             AppLog.log("Proxy", "apply explicit failed " + e.getClass().getSimpleName());
         }
+    }
+
+    /**
+     * 核心本机口绝不带 addDirect()：那是「代理失败就直连」的回退，违背
+     * fail-closed，还可能直连挂几十秒掩盖核心未就绪。无认证直连代理
+     * （旧行为，目标不是本机核心口）保留 addDirect 不误伤。
+     */
+    private static ProxyConfig proxyConfig(String target) {
+        ProxyConfig.Builder b = new ProxyConfig.Builder().addProxyRule(target);
+        if (allowsDirectFallback(target)) b.addDirect();
+        return b.build();
+    }
+
+    static boolean allowsDirectFallback(String target) {
+        return target != null && !ProxyCore.LOCAL_PROXY.equals(target.trim());
     }
 
     /** 最近一次应用代理的账号 id（测试/日志用）。 */
