@@ -33,4 +33,8 @@
     <color name="fab_bg">#F01A1F2A</color>
     <color name="fab_stroke">#3D7FFF</color>
     <color name="fab_text">#E9EBEE</color>
+    <color name="delay_good">#34C759</color>
+    <color name="delay_fair">#E3B341</color>
+    <color name="delay_slow">#F0883E</color>
+    <color name="delay_bad">#F26D6D</color>
 </resources>

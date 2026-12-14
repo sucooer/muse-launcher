@@ -105,8 +105,27 @@ public final class MergedPoolStore {
         public String name = "";
         public String avatar = "";
         public boolean hasImage;
+        /** 组手动代理链接（旧字段名）；与订阅选择分开存，见 ProxySources。 */
         public String proxy = "";
+        public String proxySubscription = "";
+        public String proxySource = "";
         public boolean forceProxy;
+
+        public ProxySources proxySources() {
+            return ProxySources.of(proxy, proxySubscription, proxySource);
+        }
+
+        public void setProxySources(ProxySources sources) {
+            ProxySources v = sources == null ? ProxySources.empty() : sources;
+            proxy = v.manual;
+            proxySubscription = v.subscription;
+            proxySource = v.active;
+        }
+
+        /** 组当前选中的代理（手动或订阅引用），空 = 组不设代理。 */
+        public String currentProxy() {
+            return proxySources().current();
+        }
         public List<String> tags = new ArrayList<>();
         public String shortcutToken = "";
         public List<Long> memberAccountIds = new ArrayList<>();
@@ -456,8 +475,15 @@ public final class MergedPoolStore {
         }
     }
 
+    /** 旧单字段入口：整份替换为该链接（UI 已改走 ProxySources 重载）。 */
     public boolean updatePoolConfig(String poolId, String name, String avatar, boolean hasImage,
                                     String proxy, boolean forceProxy, List<String> tags, String shortcutToken) {
+        return updatePoolConfig(poolId, name, avatar, hasImage,
+                ProxySources.legacy(proxy), forceProxy, tags, shortcutToken);
+    }
+
+    public boolean updatePoolConfig(String poolId, String name, String avatar, boolean hasImage,
+                                    ProxySources proxy, boolean forceProxy, List<String> tags, String shortcutToken) {
         if (poolId == null || poolId.isEmpty()) return false;
         synchronized (gate) {
             MergedAccountPool pool = findPoolRawNoLock(poolId);
@@ -468,7 +494,7 @@ public final class MergedPoolStore {
             }
             pool.avatar = avatar == null ? "" : avatar.trim();
             pool.hasImage = hasImage;
-            pool.proxy = proxy == null ? "" : proxy.trim();
+            pool.setProxySources(proxy);
             pool.forceProxy = forceProxy;
             pool.tags = new ArrayList<>();
             if (tags != null) {
@@ -1550,7 +1576,11 @@ public final class MergedPoolStore {
                 p.name = po.optString("name", "合并组");
                 p.avatar = po.optString("avatar", "");
                 p.hasImage = po.optBoolean("hasImage", false);
-                p.proxy = fromPersistedProxy(po.optString("proxy", ""));
+                // 旧数据只有 proxy：sub:// 归订阅引用、其余归手动
+                p.setProxySources(ProxySources.of(
+                        fromPersistedProxy(po.optString("proxy", "")),
+                        po.optString("proxySubscription", ""),
+                        po.optString("proxySource", "")));
                 p.forceProxy = po.optBoolean("forceProxy", false);
                 p.shortcutToken = po.optString("shortcutToken", "");
                 JSONArray tagArr = po.optJSONArray("tags");
@@ -1652,6 +1682,11 @@ public final class MergedPoolStore {
                 po.put("avatar", p.avatar == null ? "" : p.avatar);
                 po.put("hasImage", p.hasImage);
                 po.put("proxy", toPersistedProxy(p.proxy));
+                if (p.proxySubscription != null && !p.proxySubscription.isEmpty()) {
+                    po.put("proxySubscription", p.proxySubscription);
+                }
+                String proxySource = p.proxySources().persistedActive();
+                if (!proxySource.isEmpty()) po.put("proxySource", proxySource);
                 po.put("forceProxy", p.forceProxy);
                 po.put("shortcutToken", p.shortcutToken == null ? "" : p.shortcutToken);
                 JSONArray tagArr = new JSONArray();
@@ -1933,7 +1968,7 @@ public final class MergedPoolStore {
         c.name = p.name;
         c.avatar = p.avatar == null ? "" : p.avatar;
         c.hasImage = p.hasImage;
-        c.proxy = p.proxy == null ? "" : p.proxy;
+        c.setProxySources(p.proxySources());
         c.forceProxy = p.forceProxy;
         c.tags = p.tags != null ? new ArrayList<>(p.tags) : new ArrayList<>();
         c.shortcutToken = p.shortcutToken == null ? "" : p.shortcutToken;

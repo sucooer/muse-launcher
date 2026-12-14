@@ -28,9 +28,11 @@ import java.nio.charset.StandardCharsets;
 import java.text.DateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -104,56 +106,157 @@ public final class SubscriptionUi {
 
     // ---------- ProxyField ----------
 
+    /**
+     * 代理输入区状态：输入框永远只装手动链接（不再把订阅节点的人话塞进
+     * 输入框），订阅引用单独持有，当前来源可切手动/订阅/不使用，切走不丢
+     * 另一份。手改输入框 = 想用手动，自动切到手动（订阅选择仍保留）；
+     * 从订阅选节点 = 切到订阅（手动链接仍在输入框里）。
+     */
     public static final class ProxyField {
         private final Context context;
         private final EditText input;
         private final SubscriptionStore subscriptions;
-        private String selectedRef;
-        private String displayedText;
+        private String subscriptionRef = "";
+        private String active = ProxySources.UNSET;
+        private boolean programmatic;
+        private TextView status;
+        private TextView manualBtn;
+        private TextView subscriptionBtn;
+        private TextView noneBtn;
 
         public ProxyField(Context context, EditText input, SubscriptionStore subscriptions) {
             this.context = context;
             this.input = input;
             this.subscriptions = subscriptions;
+            input.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+                @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
+                @Override public void afterTextChanged(Editable e) {
+                    if (programmatic) return;
+                    active = ProxySources.MANUAL;
+                    refreshDisplay();
+                }
+            });
         }
 
-        public void setValue(String proxy) {
-            String p = proxy == null ? "" : proxy.trim();
-            if (SubscriptionRef.isSubscriptionRef(p)) {
-                // 畸形引用也只显示人话（describeRef 给固定文案），绝不露 sub:// 原文
-                selectedRef = p;
-                displayedText = describe();
-                input.setText(displayedText);
-                return;
+        /** 绑定来源状态行与三选一按钮（布局里可缺，缺了只是不显示）。 */
+        public void bindSourceControls(TextView status, TextView manualBtn,
+                                       TextView subscriptionBtn, TextView noneBtn) {
+            this.status = status;
+            this.manualBtn = manualBtn;
+            this.subscriptionBtn = subscriptionBtn;
+            this.noneBtn = noneBtn;
+            if (manualBtn != null) manualBtn.setOnClickListener(v -> select(ProxySources.MANUAL));
+            if (subscriptionBtn != null) {
+                subscriptionBtn.setOnClickListener(v -> select(ProxySources.SUBSCRIPTION));
             }
-            selectedRef = null;
-            displayedText = null;
-            input.setText(proxy == null ? "" : proxy);
+            if (noneBtn != null) noneBtn.setOnClickListener(v -> select(ProxySources.NONE));
+            refreshDisplay();
         }
 
+        private void select(String source) {
+            active = source;
+            refreshDisplay();
+        }
+
+        public void setSources(ProxySources sources) {
+            ProxySources v = sources == null ? ProxySources.empty() : sources;
+            subscriptionRef = v.subscription;
+            active = v.active;
+            programmatic = true;
+            try {
+                input.setText(v.manual);
+            } finally {
+                programmatic = false;
+            }
+            refreshDisplay();
+        }
+
+        /** 当前三份（手动取输入框现文）；输入框里手打 sub:// 也会归到订阅引用。 */
+        public ProxySources sources() {
+            String manual = input.getText() == null ? "" : input.getText().toString();
+            return ProxySources.of(manual, subscriptionRef, active);
+        }
+
+        /** 当前选中的一条（测活/启动用），空 = 这一级不设代理。 */
         public String value() {
-            String cur = input.getText() == null ? "" : input.getText().toString();
-            if (selectedRef != null && displayedText != null && cur.equals(displayedText)) {
-                return selectedRef;
+            return sources().current();
+        }
+
+        /** 已存的订阅引用（选节点弹窗标当前节点用，哪怕现在启用的是手动）。 */
+        public String subscriptionRef() {
+            return subscriptionRef;
+        }
+
+        public void pickSubscription(String ref) {
+            subscriptionRef = ref == null ? "" : ref.trim();
+            active = ProxySources.SUBSCRIPTION;
+            refreshDisplay();
+        }
+
+        /** 预填/探测到一条手动链接：填进输入框并启用手动，订阅选择保留。 */
+        public void setManual(String link) {
+            programmatic = true;
+            try {
+                input.setText(link == null ? "" : link);
+            } finally {
+                programmatic = false;
             }
-            // 手动编辑后视为普通链接，绝不把人类可读文本当作 ref 返回
-            return cur.trim();
+            active = ProxySources.MANUAL;
+            refreshDisplay();
         }
 
         public void refreshDisplay() {
-            if (selectedRef == null || displayedText == null) return;
-            String cur = input.getText() == null ? "" : input.getText().toString();
-            if (!cur.equals(displayedText)) return; // 用户已手动编辑，不覆盖
-            String nd = describe();
-            displayedText = nd;
-            input.setText(nd);
+            ProxySources v = sources();
+            // 输入框手打了 sub:// 时 sources() 已归类，把状态同步回来免得显示串
+            subscriptionRef = v.subscription;
+            active = v.active;
+            highlight(manualBtn, ProxySources.MANUAL.equals(active));
+            highlight(subscriptionBtn, ProxySources.SUBSCRIPTION.equals(active));
+            highlight(noneBtn, ProxySources.NONE.equals(active)
+                    || ProxySources.UNSET.equals(active));
+            if (status == null) return;
+            StringBuilder sb = new StringBuilder();
+            if (ProxySources.MANUAL.equals(active)) {
+                sb.append(context.getString(v.manual.isEmpty()
+                        ? R.string.proxy_current_manual_empty : R.string.proxy_current_manual));
+                if (!v.subscription.isEmpty()) {
+                    sb.append('\n').append(context.getString(
+                            R.string.proxy_stored_subscription_fmt, describe(v.subscription)));
+                }
+            } else if (ProxySources.SUBSCRIPTION.equals(active)) {
+                sb.append(v.subscription.isEmpty()
+                        ? context.getString(R.string.proxy_current_subscription_empty)
+                        : context.getString(R.string.proxy_current_subscription_fmt,
+                                describe(v.subscription)));
+                if (!v.manual.isEmpty()) {
+                    sb.append('\n').append(context.getString(R.string.proxy_stored_manual));
+                }
+            } else {
+                sb.append(context.getString(R.string.proxy_current_none));
+                if (!v.manual.isEmpty()) {
+                    sb.append('\n').append(context.getString(R.string.proxy_stored_manual));
+                }
+                if (!v.subscription.isEmpty()) {
+                    sb.append('\n').append(context.getString(
+                            R.string.proxy_stored_subscription_fmt, describe(v.subscription)));
+                }
+            }
+            status.setText(sb.toString());
+            status.setVisibility(View.VISIBLE);
         }
 
-        private String describe() {
-            String human = subscriptions.describeRef(selectedRef);
-            if (human == null) human = "";
-            SubscriptionStore.RefStatus st = subscriptions.checkRef(selectedRef);
-            if (st != SubscriptionStore.RefStatus.OK) {
+        private void highlight(TextView btn, boolean on) {
+            if (btn == null) return;
+            btn.setBackgroundResource(on ? R.drawable.bg_editbtn_ok : R.drawable.bg_editbtn);
+            btn.setTextColor(on ? android.graphics.Color.WHITE
+                    : ContextCompat.getColor(context, R.color.btn_gray_text));
+        }
+
+        private String describe(String ref) {
+            String human = subscriptions.describeRef(ref);
+            if (human == null || human.isEmpty()) human = context.getString(R.string.sub_ref_malformed);
+            if (subscriptions.checkRef(ref) != SubscriptionStore.RefStatus.OK) {
                 human = human + context.getString(R.string.sub_ref_unavailable_suffix);
             }
             return human;
@@ -186,27 +289,36 @@ public final class SubscriptionUi {
     // ---------- 使用情况收集 ----------
 
     private static List<String> collectUsages(Context c, AccountsStore accounts, long subId, Set<String> nodeNames) {
+        // 看已存的订阅引用（不只是当前启用的）：删订阅/节点消失时，
+        // 没启用的那份选择同样会失效，也要告诉用户。
         List<String> out = new ArrayList<>();
         if (accounts == null) return out;
-        String global = accounts.getGlobalProxy();
-        if (global != null) {
-            SubscriptionRef r = SubscriptionRef.parse(global.trim());
-            if (r != null && r.subscriptionId == subId && (nodeNames == null || nodeNames.contains(r.nodeName))) {
-                out.add(c.getString(R.string.sub_usage_global_fmt, r.nodeName));
-            }
+        ProxySources global = accounts.getGlobalProxySources();
+        SubscriptionRef gr = SubscriptionRef.parse(global.subscription);
+        if (gr != null && gr.subscriptionId == subId
+                && (nodeNames == null || nodeNames.contains(gr.nodeName))) {
+            out.add(c.getString(R.string.sub_usage_global_fmt, gr.nodeName)
+                    + inactiveSuffix(c, global));
         }
         List<Account> list = accounts.all();
         if (list != null) {
             for (Account a : list) {
-                if (a == null || a.proxy == null) continue;
-                SubscriptionRef r = SubscriptionRef.parse(a.proxy.trim());
-                if (r != null && r.subscriptionId == subId && (nodeNames == null || nodeNames.contains(r.nodeName))) {
-                    String nm = a.name == null ? "" : a.name;
-                    out.add(c.getString(R.string.sub_usage_account_fmt, nm, r.nodeName));
+                if (a == null) continue;
+                ProxySources v = a.proxySources();
+                SubscriptionRef r = SubscriptionRef.parse(v.subscription);
+                if (r != null && r.subscriptionId == subId
+                        && (nodeNames == null || nodeNames.contains(r.nodeName))) {
+                    out.add(c.getString(R.string.sub_usage_account_fmt,
+                            a.name == null ? "" : a.name, r.nodeName) + inactiveSuffix(c, v));
                 }
             }
         }
         return out;
+    }
+
+    private static String inactiveSuffix(Context c, ProxySources v) {
+        return ProxySources.SUBSCRIPTION.equals(v.active)
+                ? "" : c.getString(R.string.sub_usage_inactive_suffix);
     }
 
     private static String joinUsages(List<String> usages) {
@@ -463,6 +575,19 @@ public final class SubscriptionUi {
 
     // ---------- 新增/编辑对话框 ----------
 
+    private static int saveErrorText(SubscriptionStore.SaveError e) {
+        switch (e) {
+            case INVALID_URL:
+                return R.string.sub_invalid_url;
+            case DUPLICATE_NAME:
+                return R.string.sub_duplicate_name;
+            case NOT_FOUND:
+                return R.string.sub_not_found;
+            default:
+                return R.string.sub_save_failed;
+        }
+    }
+
     private static void showEditDialog(Activity activity, Context c, SubscriptionStore subscriptions,
                                        AccountsStore accounts,
                                        SubscriptionStore.Subscription existing, AlertDialog manageDialog,
@@ -472,9 +597,10 @@ public final class SubscriptionUi {
 
         LinearLayout root = new LinearLayout(c);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(c, 18), dp(c, 10), dp(c, 18), dp(c, 6));
+        root.setPadding(dp(c, 18), dp(c, 10), dp(c, 18), dp(c, 12));
 
-        EditText nameInput = input(c, c.getString(R.string.sub_name_hint), InputType.TYPE_CLASS_TEXT);
+        EditText nameInput = input(c, c.getString(isEdit
+                ? R.string.sub_name_hint_edit : R.string.sub_name_hint), InputType.TYPE_CLASS_TEXT);
         nameInput.setSingleLine(true);
         root.addView(nameInput);
 
@@ -488,71 +614,77 @@ public final class SubscriptionUi {
         urlInput.setLayoutParams(ulp);
         root.addView(urlInput);
 
-        TextView error = text(c, "", 11.5f, R.color.del_btn_bg);
+        TextView error = text(c, "", 12f, R.color.del_btn_bg);
         error.setVisibility(View.GONE);
         LinearLayout.LayoutParams erlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        erlp.topMargin = dp(c, 6);
+        erlp.topMargin = dp(c, 8);
         error.setLayoutParams(erlp);
         root.addView(error);
 
-        String oldUrl = "";
         if (isEdit) {
+            // 现名现址都预填；名称清空保存 = 保持原名（数据层定死），不是校验失败
             nameInput.setText(existing.name == null ? "" : existing.name);
-            oldUrl = existing.url == null ? "" : existing.url;
-            urlInput.setText(oldUrl);
+            urlInput.setText(existing.url == null ? "" : existing.url);
         }
 
-        AlertDialog.Builder b = new AlertDialog.Builder(activity);
-        b.setTitle(isEdit ? R.string.sub_edit_title : R.string.sub_add);
-        b.setView(root);
-        b.setPositiveButton(R.string.sub_save, null);
-        b.setNegativeButton(R.string.btn_cancel, null);
-        AlertDialog d = b.create();
+        // 保存/取消做成弹窗内容里的自有按钮、显示前就绑好监听：不再靠
+        // OnShowListener 事后改 AlertDialog 按钮监听，失败原因也紧挨按钮显示，
+        // 键盘弹着也看得见，不会「点了没反应」。
+        LinearLayout row = new LinearLayout(c);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.topMargin = dp(c, 14);
+        row.setLayoutParams(rlp);
+        TextView cancelBtn = button(c, c.getString(R.string.btn_cancel), R.color.btn_gray_text);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        clp.rightMargin = dp(c, 8);
+        cancelBtn.setLayoutParams(clp);
+        cancelBtn.setPadding(dp(c, 8), dp(c, 11), dp(c, 8), dp(c, 11));
+        TextView saveBtn = button(c, c.getString(R.string.sub_save), R.color.btn_gray_text);
+        saveBtn.setBackgroundResource(R.drawable.bg_blue_btn);
+        saveBtn.setTextColor(android.graphics.Color.WHITE);
+        saveBtn.setTextSize(13f);
+        saveBtn.setLayoutParams(new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f));
+        saveBtn.setPadding(dp(c, 8), dp(c, 11), dp(c, 8), dp(c, 11));
+        row.addView(cancelBtn);
+        row.addView(saveBtn);
+        root.addView(row);
 
-        final String oldUrlFinal = oldUrl;
-        d.setOnShowListener(dd -> d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+        ScrollView scroll = new ScrollView(c);
+        scroll.addView(root);
+        AlertDialog d = new AlertDialog.Builder(activity)
+                .setTitle(isEdit ? R.string.sub_edit_title : R.string.sub_add)
+                .setView(scroll)
+                .create();
+        cancelBtn.setOnClickListener(v -> d.dismiss());
+        saveBtn.setOnClickListener(v -> {
             String name = nameInput.getText() == null ? "" : nameInput.getText().toString().trim();
-            String url = urlInput.getText() == null ? "" : urlInput.getText().toString().trim();
-            if (!isEdit) {
-                if (url.isEmpty()) {
-                    error.setText(R.string.sub_invalid_url);
-                    error.setVisibility(View.VISIBLE);
-                    return;
-                }
-                SubscriptionStore.Subscription added = subscriptions.add(name, url);
-                if (added == null) {
-                    error.setText(R.string.sub_invalid_url);
-                    error.setVisibility(View.VISIBLE);
-                    return;
-                }
-                d.dismiss();
-                if (alive(activity) && manageDialog.isShowing()) rebuild.run();
-                if (onChanged != null) onChanged.run();
-                if (alive(activity)) {
-                    inFlight.add(added.id);
-                    if (manageDialog.isShowing()) rebuild.run();
-                    startRefresh(activity, c, subscriptions, accounts, added.id, inFlight, manageDialog, rebuild, onChanged);
-                }
-            } else {
-                String urlArg = url.isEmpty() ? null : url;
-                boolean ok = subscriptions.update(existing.id, name, urlArg);
-                if (!ok) {
-                    error.setText(urlArg != null ? R.string.sub_invalid_url : R.string.sub_save_failed);
-                    error.setVisibility(View.VISIBLE);
-                    return;
-                }
-                d.dismiss();
-                if (alive(activity) && manageDialog.isShowing()) rebuild.run();
-                if (onChanged != null) onChanged.run();
-                boolean urlChanged = !url.isEmpty() && !url.equals(oldUrlFinal);
-                if (urlChanged && alive(activity) && !inFlight.contains(existing.id)) {
-                    inFlight.add(existing.id);
-                    if (manageDialog.isShowing()) rebuild.run();
-                    startRefresh(activity, c, subscriptions, accounts, existing.id, inFlight, manageDialog, rebuild, onChanged);
-                }
+            String url = urlInput.getText() == null ? "" : urlInput.getText().toString();
+            SubscriptionStore.SaveResult result = isEdit
+                    ? subscriptions.updateDetailed(existing.id, name, url)
+                    : subscriptions.addDetailed(name, url);
+            if (!result.ok()) {
+                error.setText(saveErrorText(result.error));
+                error.setVisibility(View.VISIBLE);
+                return;
             }
-        }));
+            SubscriptionStore.Subscription saved = result.subscription;
+            d.dismiss();
+            Toast.makeText(activity, c.getString(R.string.sub_saved_fmt,
+                    saved.name == null ? "" : saved.name), Toast.LENGTH_SHORT).show();
+            if (alive(activity) && manageDialog.isShowing()) rebuild.run();
+            if (onChanged != null) onChanged.run();
+            // 新建或改了地址才自动更新；只改名/没改不重拉（旧缓存照用）
+            if (result.urlChanged && alive(activity) && !inFlight.contains(saved.id)) {
+                inFlight.add(saved.id);
+                if (manageDialog.isShowing()) rebuild.run();
+                startRefresh(activity, c, subscriptions, accounts, saved.id, inFlight, manageDialog, rebuild, onChanged);
+            }
+        });
         if (alive(activity)) d.show();
     }
 
@@ -625,6 +757,9 @@ public final class SubscriptionUi {
         final long curSubIdF = curSubId;
         final String curNodeF = curNode;
 
+        // 延迟结果（先加载已持久化的旧结果）
+        final Map<String, NodeDelay.Result> delays = new HashMap<>(new NodeDelayStore(c).load(subscriptions, s));
+
         LinearLayout root = new LinearLayout(c);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(c, 18), dp(c, 10), dp(c, 18), dp(c, 6));
@@ -635,12 +770,28 @@ public final class SubscriptionUi {
         search.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         root.addView(search);
 
-        TextView count = text(c, "", 11.5f, R.color.text_muted);
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+        // 计数行：左侧计数，右侧测速/取消按钮
+        LinearLayout countRow = new LinearLayout(c);
+        countRow.setOrientation(LinearLayout.HORIZONTAL);
+        countRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams crlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        clp.topMargin = dp(c, 6);
+        crlp.topMargin = dp(c, 6);
+        countRow.setLayoutParams(crlp);
+        root.addView(countRow);
+
+        final TextView count = text(c, "", 11.5f, R.color.text_muted);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         count.setLayoutParams(clp);
-        root.addView(count);
+        countRow.addView(count);
+
+        final TextView testBtn = button(c, c.getString(R.string.sub_delay_test), R.color.btn_gray_text);
+        LinearLayout.LayoutParams tblp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tblp.leftMargin = dp(c, 8);
+        testBtn.setLayoutParams(tblp);
+        countRow.addView(testBtn);
 
         ListView lv = new ListView(c);
         LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
@@ -653,17 +804,72 @@ public final class SubscriptionUi {
         final ArrayAdapter<String> adapter = new ArrayAdapter<String>(c, android.R.layout.simple_list_item_1, shown) {
             @Override
             public View getView(int position, View convertView, ViewGroup parent) {
-                TextView tv = (TextView) super.getView(position, convertView, parent);
+                LinearLayout row;
+                TextView name;
+                TextView delay;
+                if (convertView instanceof LinearLayout && ((LinearLayout) convertView).getChildCount() == 2) {
+                    row = (LinearLayout) convertView;
+                    name = (TextView) row.getChildAt(0);
+                    delay = (TextView) row.getChildAt(1);
+                } else {
+                    row = new LinearLayout(c);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    row.setGravity(Gravity.CENTER_VERTICAL);
+                    row.setPadding(dp(c, 12), dp(c, 10), dp(c, 12), dp(c, 10));
+                    name = new TextView(c);
+                    name.setLayoutParams(new LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                    name.setTextSize(14f);
+                    name.setTextColor(ContextCompat.getColor(c, R.color.text_primary));
+                    delay = new TextView(c);
+                    LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    dlp.leftMargin = dp(c, 8);
+                    delay.setLayoutParams(dlp);
+                    delay.setTextSize(12f);
+                    delay.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+                    delay.setSingleLine(true);
+                    row.addView(name);
+                    row.addView(delay);
+                    // 子视图不拦截点击，保证 ListView 项可点
+                    name.setClickable(false);
+                    name.setFocusable(false);
+                    delay.setClickable(false);
+                    delay.setFocusable(false);
+                }
                 String node = getItem(position);
                 boolean isCurrent = curSubIdF == subId && node != null && node.equals(curNodeF);
-                tv.setText(isCurrent ? "✓ " + node : (node == null ? "" : node));
-                tv.setTextColor(ContextCompat.getColor(c, R.color.text_primary));
-                tv.setTextSize(14f);
-                tv.setPadding(dp(c, 12), dp(c, 10), dp(c, 12), dp(c, 10));
-                return tv;
+                name.setText(isCurrent ? "✓ " + node : (node == null ? "" : node));
+                name.setTextColor(ContextCompat.getColor(c, R.color.text_primary));
+                NodeDelay.Result r = node == null ? null : delays.get(node);
+                delay.setText(delayText(c, r));
+                delay.setTextColor(ContextCompat.getColor(c, delayColor(r)));
+                return row;
             }
         };
         lv.setAdapter(adapter);
+
+        // 测速状态
+        final boolean[] testing = new boolean[]{false};
+        final boolean[] cleared = new boolean[]{false};
+        final int[] progress = new int[]{0, 0};
+        final NodeDelayEngine.Handle[] handleRef = new NodeDelayEngine.Handle[]{null};
+        final boolean[] dismissed = new boolean[]{false};
+
+        final Runnable refreshCount = new Runnable() {
+            @Override
+            public void run() {
+                if (testing[0]) {
+                    count.setText(c.getString(R.string.sub_delay_testing_fmt, progress[0], progress[1]));
+                    return;
+                }
+                if (shown.isEmpty() && !allNodes.isEmpty()) {
+                    count.setText(R.string.sub_node_no_match);
+                } else {
+                    count.setText(c.getString(R.string.sub_node_count_fmt, shown.size()));
+                }
+            }
+        };
 
         final Runnable applyFilter = new Runnable() {
             @Override
@@ -675,11 +881,8 @@ public final class SubscriptionUi {
                     if (ql.isEmpty() || n.toLowerCase(Locale.ROOT).contains(ql)) shown.add(n);
                 }
                 adapter.notifyDataSetChanged();
-                if (shown.isEmpty() && !allNodes.isEmpty()) {
-                    count.setText(R.string.sub_node_no_match);
-                } else {
-                    count.setText(c.getString(R.string.sub_node_count_fmt, shown.size()));
-                }
+                // 测速中不覆盖进度文本
+                if (!testing[0]) refreshCount.run();
             }
         };
         applyFilter.run();
@@ -696,16 +899,103 @@ public final class SubscriptionUi {
         b.setNegativeButton(R.string.btn_cancel, null);
         AlertDialog d = b.create();
 
+        // 无节点时隐藏测速按钮
+        if (allNodes.isEmpty()) {
+            testBtn.setVisibility(View.GONE);
+        }
+
+        testBtn.setOnClickListener(v -> {
+            if (testing[0]) {
+                NodeDelayEngine.Handle h = handleRef[0];
+                if (h != null) h.cancel();
+                return;
+            }
+            if (allNodes.isEmpty()) return;
+            testing[0] = true;
+            cleared[0] = false;
+            progress[0] = 0;
+            progress[1] = allNodes.size();
+            testBtn.setText(R.string.btn_cancel);
+            refreshCount.run();
+            NodeDelayEngine.Handle h = new NodeDelayEngine(c).start(subId, new NodeDelayEngine.Listener() {
+                @Override
+                public void onResult(String nodeName, NodeDelay.Result result, int done, int total) {
+                    if (dismissed[0] || !alive(activity)) return;
+                    if (!cleared[0]) {
+                        // 首次结果才清空旧数据，启动失败时保留旧数字
+                        delays.clear();
+                        cleared[0] = true;
+                    }
+                    if (nodeName != null) delays.put(nodeName, result);
+                    progress[0] = done;
+                    progress[1] = total;
+                    adapter.notifyDataSetChanged();
+                    refreshCount.run();
+                }
+
+                @Override
+                public void onFinished(NodeDelayEngine.Summary summary) {
+                    if (dismissed[0] || !alive(activity)) return;
+                    testing[0] = false;
+                    handleRef[0] = null;
+                    testBtn.setText(R.string.sub_delay_test);
+                    refreshCount.run();
+                    adapter.notifyDataSetChanged();
+                    if (summary != null && summary.error != null) {
+                        Toast.makeText(activity, summary.error, Toast.LENGTH_LONG).show();
+                    }
+                }
+            });
+            handleRef[0] = h;
+        });
+
         lv.setOnItemClickListener((parent, view, position, id) -> {
             if (position < 0 || position >= shown.size()) return;
             String node = shown.get(position);
             String ref = SubscriptionRef.encode(subId, node);
             if (ref != null) {
+                // 选择节点前先取消测速（已测结果由引擎持久化）
+                NodeDelayEngine.Handle h = handleRef[0];
+                if (h != null) h.cancel();
                 d.dismiss();
                 if (onPicked != null) onPicked.accept(ref);
             }
         });
+
+        d.setOnDismissListener(dialog -> {
+            dismissed[0] = true;
+            NodeDelayEngine.Handle h = handleRef[0];
+            if (h != null) h.cancel();
+        });
+
         if (alive(activity)) d.show();
+    }
+
+    private static String delayText(Context c, NodeDelay.Result r) {
+        if (r == null) return "";
+        switch (r.status) {
+            case OK:
+                return r.delayMs + " ms";
+            case TIMEOUT:
+                return c.getString(R.string.sub_delay_timeout);
+            case FAILED:
+                return c.getString(R.string.sub_delay_failed);
+            case UNSUPPORTED:
+                return c.getString(R.string.sub_delay_unsupported);
+            default:
+                return "";
+        }
+    }
+
+    private static int delayColor(NodeDelay.Result r) {
+        NodeDelay.Tier tier = NodeDelay.tierOf(r);
+        switch (tier) {
+            case GOOD: return R.color.delay_good;
+            case FAIR: return R.color.delay_fair;
+            case SLOW: return R.color.delay_slow;
+            case BAD: return R.color.delay_bad;
+            default: return R.color.text_dim;
+        }
     }
 
     // ---------- 开源许可 ----------

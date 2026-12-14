@@ -24,6 +24,13 @@ final class AccountJsonCodec {
                 o.put("hasImage", a.hasImage);
                 if (a.shortcutToken != null) o.put("shortcut_token", a.shortcutToken);
                 o.put("proxy", a.proxy);
+                // 新字段为空就不写：旧版本读这份数据只看到手动链接，格式不变
+                if (a.proxySubscription != null && !a.proxySubscription.isEmpty()) {
+                    o.put("proxy_subscription", a.proxySubscription);
+                }
+                String source = ProxySources.of(a.proxy, a.proxySubscription,
+                        a.proxySource).persistedActive();
+                if (!source.isEmpty()) o.put("proxy_source", source);
                 JSONArray tagArr = new JSONArray();
                 for (String t : a.tags) tagArr.put(t);
                 o.put("tags", tagArr);
@@ -59,7 +66,11 @@ final class AccountJsonCodec {
                 Object token = o.opt("shortcut_token");
                 a.shortcutToken = token instanceof String && !((String) token).isEmpty()
                         ? (String) token : null;
-                a.proxy = o.optString("proxy", "");
+                // 旧数据只有 proxy：sub:// 归订阅引用、其余归手动，启用有值的一份。
+                // proxy 若还是 ENC1 密文，AccountsStore 解密后会再规范化一次。
+                a.setProxySources(ProxySources.of(o.optString("proxy", ""),
+                        o.optString("proxy_subscription", ""),
+                        o.optString("proxy_source", "")));
                 JSONArray tagArr = o.optJSONArray("tags");
                 if (tagArr != null) {
                     for (int j = 0; j < tagArr.length(); j++) {

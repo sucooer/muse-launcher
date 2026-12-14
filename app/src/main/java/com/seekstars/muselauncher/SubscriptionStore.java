@@ -11,28 +11,29 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * 订阅数据层：多订阅元数据 + 内容缓存。不是 Clash 客户端 —— 只管
  * 「订阅是谁、缓存里有哪些节点名、某个 proxy 字段引用的节点还在不在」，
  * 怎么把缓存变成 mihomo 配置是集成层的事。
  *
- * <p><b>与现有 proxy 字段的兼容（选引用字符串，不加独立字段）</b>：
- * 全局代理（AccountsStore 的 global_proxy）和每个账号的 Account.proxy
- * 仍是同一个字符串字段，选订阅节点时存 {@link SubscriptionRef} 的
- * {@code sub://<订阅id>/<百分号编码节点名>}，单链接照旧存链接本身。
- * 理由：(1) 零 schema 迁移，AccountJsonCodec / AccountsStore / 备份格式
- * 都不用改，覆盖安装旧数据原样保留；(2) 引用里没有凭据，且节点名里的
- * {@code @} 被编码，ProxyCrypto.hasCredentials 对它返回 false，账号代理
- * 不会被误加密、也不会被备份的 stripProxyCredentials 截断（全局代理整条
- * 加密的现有逻辑同样照常工作）；(3) 「单链接还是订阅节点」天然互斥，
- * 独立字段则要处理两字段同时有值谁优先、以及每个读取点都要改。
- * 代价：每个读取 proxy 的地方必须先判 {@link SubscriptionRef#isSubscriptionRef}
- * 再走 ProxyLink；降级到不认识 sub:// 的旧版本时该代理会报不支持的协议
- * （数据不丢）；备份导出到别的设备时引用里的订阅 id 可能不存在，
- * 用 {@link #checkRef(String)} 检出并提示用户重新选节点。
+ * <p><b>手动节点与订阅节点并存（1.8.1 起）</b>：全局/每个账号/合并池都用
+ * {@link ProxySources} 分别存手动链接、订阅引用
+ * （{@code sub://<订阅id>/<百分号编码节点名>}）与当前启用来源
+ * （manual/subscription/none），切来源不覆盖另一份。旧版单字段数据按
+ * 内容迁移：sub:// 进订阅引用并启用，其余进手动并启用（见 ProxySources.of，
+ * 含降级后单字段被引用覆盖、引用优先的情形）。实际用哪条仍由 ProxySelection
+ * 统一决策：账号当前选中 &gt; 全局当前选中 &gt; 直连，VPN 模式保持全局。
+ * 引用里没有凭据；备份只带引用本身，订阅 URL 与缓存从不进备份，导入到
+ * 别的设备时引用里的订阅 id 可能不存在，用 {@link #checkRef(String)}
+ * 检出并提示用户重新选节点。
  *
  * <p><b>落盘</b>：元数据在独立 SharedPreferences「subscriptions」
  * （list JSON + list_prev/list_corrupt 防损，同 AccountsStore 思路）；
@@ -66,8 +67,13 @@ public class SubscriptionStore {
         public List<String> nodeNames = new ArrayList<>();
         /** 落盘的加密 URL 解不开（Keystore 密钥丢失等）；缓存仍可用，重新填 URL 即恢复。 */
         public boolean urlDecryptFailed;
-        /** 解密失败时保留原始密文，后续保存不能把它覆盖成空。 */
+        /** 落盘密文（解密失败时也要保留，后续保存不能把它覆盖成空）。 */
         String preservedEncryptedUrl;
+        /**
+         * {@link #preservedEncryptedUrl} 对应的明文；URL 没变时原样复用密文，
+         * 不重新加密 —— 只改名/什么都不改的保存不该被 Keystore 加密成败左右。
+         */
+        String persistedPlainUrl;
 
         Subscription(long id, String name) {
             this.id = id;
@@ -104,6 +110,36 @@ public class SubscriptionStore {
         NOT_SUBSCRIPTION, MALFORMED, SUBSCRIPTION_MISSING, NO_CACHE, NODE_MISSING, OK
     }
 
+    /** 添加/编辑保存失败的分类，UI 按此显示确切原因（不再把一切失败都说成地址无效）。 */
+    public enum SaveError {
+        NONE, INVALID_URL, DUPLICATE_NAME, NOT_FOUND, SAVE_FAILED
+    }
+
+    /** 添加/编辑的结果。subscription 仅成功时非 null；urlChanged 供 UI 决定是否自动更新。 */
+    public static final class SaveResult {
+        public final SaveError error;
+        public final Subscription subscription;
+        public final boolean urlChanged;
+
+        private SaveResult(SaveError error, Subscription s, boolean urlChanged) {
+            this.error = error;
+            this.subscription = s;
+            this.urlChanged = urlChanged;
+        }
+
+        public boolean ok() {
+            return error == SaveError.NONE;
+        }
+
+        static SaveResult fail(SaveError e) {
+            return new SaveResult(e, null, false);
+        }
+
+        static SaveResult ok(Subscription s, boolean urlChanged) {
+            return new SaveResult(SaveError.NONE, s, urlChanged);
+        }
+    }
+
     /** 解析成功的引用：集成层拿它生成核心配置。 */
     public static final class Resolved {
         public final Subscription subscription;
@@ -128,18 +164,38 @@ public class SubscriptionStore {
     private final File dir;
     private final ProxyCrypto crypto;
     private final List<Subscription> subscriptions = new ArrayList<>();
+    /** 默认名格式（本地化，如「订阅 %1$d」/「Subscription %1$d」）。 */
+    private final String defaultNameFormat;
     private long nextId = 1;
 
     public SubscriptionStore(Context ctx) {
         this(new SharedPreferencesStore(ctx, PREFS),
-                new File(ctx.getFilesDir(), "subscriptions"), new ProxyCrypto());
+                new File(ctx.getFilesDir(), "subscriptions"), new ProxyCrypto(),
+                defaultNameFormat(ctx));
+    }
+
+    private static String defaultNameFormat(Context ctx) {
+        try {
+            String f = ctx.getString(R.string.sub_default_name_fmt);
+            if (f != null && !f.trim().isEmpty()) return f;
+        } catch (Exception ignored) {
+        }
+        return "订阅 %1$d";
     }
 
     /** 测试用：注入键值实现、缓存目录与加密实现（内存密钥）。 */
     public SubscriptionStore(KeyValueStore store, File dir, ProxyCrypto crypto) {
+        this(store, dir, crypto, "订阅 %1$d");
+    }
+
+    /** 测试用：同上，另可注入默认名格式（测英文默认名）。 */
+    public SubscriptionStore(KeyValueStore store, File dir, ProxyCrypto crypto,
+                             String defaultNameFormat) {
         this.prefs = store;
         this.dir = dir;
         this.crypto = crypto != null ? crypto : new ProxyCrypto();
+        this.defaultNameFormat = defaultNameFormat == null || defaultNameFormat.trim().isEmpty()
+                ? "订阅 %1$d" : defaultNameFormat;
         load();
     }
 
@@ -178,42 +234,129 @@ public class SubscriptionStore {
 
     // ---------- 增删改 ----------
 
+    /** 中英文默认名都认（有无空格、大小写不限），序号占用跨语言计算。 */
+    private static final Pattern DEFAULT_NAME =
+            Pattern.compile("^(?:订阅|(?i:subscription))\\s*(\\d+)$");
+
     /**
-     * 新建订阅（只存元数据，不拉取；拉取走 {@link #refresh}）。
-     * name 空时用「订阅 N」（不用主机名，免得 token 域名进 UI 标题/日志）。
-     * URL 不是 http/https 或加密失败返回 null，什么都不存。
+     * 最小未占用序号的默认名：删掉「订阅 3」后新建是「订阅 1」，已有 1 和 3
+     * 新建是 2；自填的「订阅 2」同样占号，中文「订阅 1」与英文
+     * 「Subscription 1」互占序号。内部 id 与此无关、照旧只增不复用，
+     * 旧引用不会顶到新订阅上。
      */
-    public synchronized Subscription add(String name, String url) {
-        String u = url == null ? "" : url.trim();
-        if (!SubscriptionFetcher.isHttpUrl(u) || crypto.encrypt(u) == null) return null;
-        Subscription s = new Subscription(nextId,
-                name == null || name.trim().isEmpty() ? "订阅 " + nextId : name.trim());
-        s.url = u;
-        nextId++;
-        subscriptions.add(s);
-        if (!save()) {
-            subscriptions.remove(s);
-            return null;
+    static String defaultName(List<String> existingNames, String format) {
+        Set<Long> used = new HashSet<>();
+        Set<String> exact = new HashSet<>();
+        if (existingNames != null) {
+            for (String n : existingNames) {
+                if (n == null) continue;
+                String t = n.trim();
+                exact.add(t.toLowerCase(Locale.ROOT));
+                Matcher m = DEFAULT_NAME.matcher(t);
+                if (m.matches()) {
+                    try {
+                        used.add(Long.parseLong(m.group(1)));
+                    } catch (NumberFormatException ignored) {
+                        // 序号大到溢出就不占号，exact 仍挡住同名
+                    }
+                }
+            }
         }
-        return s;
+        for (long n = 1; ; n++) {
+            if (used.contains(n)) continue;
+            String name;
+            try {
+                name = String.format(Locale.ROOT, format, n);
+            } catch (Exception e) {
+                name = "订阅 " + n;
+            }
+            if (!exact.contains(name.trim().toLowerCase(Locale.ROOT))) return name;
+        }
+    }
+
+    private String nextDefaultName() {
+        List<String> names = new ArrayList<>();
+        for (Subscription s : subscriptions) names.add(s.name);
+        return defaultName(names, defaultNameFormat);
+    }
+
+    /** 名称是否与别的订阅重名（trim 后不分大小写）；excludeId 为编辑中的自己。 */
+    private boolean nameTaken(String name, long excludeId) {
+        for (Subscription s : subscriptions) {
+            if (s.id == excludeId || s.name == null) continue;
+            if (s.name.trim().equalsIgnoreCase(name)) return true;
+        }
+        return false;
     }
 
     /**
-     * 改名/改 URL。url 为 null 表示不改 URL；改了 URL 也保留旧缓存，
-     * 下次更新成功才替换（新地址刷不出来时旧节点还能用）。
+     * 新建订阅（只存元数据，不拉取；拉取走 {@link #refresh}）。
+     * name 空时用最小未占用序号的默认名（不用主机名，免得 token 域名进
+     * UI 标题/日志）；自填名与现有重名返回 DUPLICATE_NAME，什么都不存。
+     * URL 先清洗粘贴带进的空白/零宽字符，再校验 http/https。
      */
-    public synchronized boolean update(long id, String name, String url) {
+    public synchronized SaveResult addDetailed(String name, String url) {
+        String u = SubscriptionFetcher.normalizeUrl(url);
+        if (!SubscriptionFetcher.isHttpUrl(u)) return SaveResult.fail(SaveError.INVALID_URL);
+        String n = name == null ? "" : name.trim();
+        if (n.isEmpty()) {
+            n = nextDefaultName();
+        } else if (nameTaken(n, -1L)) {
+            return SaveResult.fail(SaveError.DUPLICATE_NAME);
+        }
+        if (crypto.encrypt(u) == null) return SaveResult.fail(SaveError.SAVE_FAILED);
+        Subscription s = new Subscription(nextId, n);
+        s.url = u;
+        nextId++;
+        subscriptions.add(s);
+        if (!save()) return SaveResult.fail(SaveError.SAVE_FAILED); // save 失败已回滚磁盘状态
+        return SaveResult.ok(s, true);
+    }
+
+    /** 旧签名：成功返回订阅，失败 null（确切原因走 {@link #addDetailed}）。 */
+    public synchronized Subscription add(String name, String url) {
+        return addDetailed(name, url).subscription;
+    }
+
+    /**
+     * 改名/改 URL，语义（真机「编辑无法保存」后定死）：
+     * name 空 = 保持原名（名称可不填必须能保存）；url 为 null/空 = 不改 URL；
+     * URL 与已存的相同 = 不重新校验、不重新加密（复用落盘密文），只改名或
+     * 什么都不改点保存也成功；改了 URL 才清洗+校验，且保留旧缓存，下次更新
+     * 成功才替换。改名与别的订阅重名返回 DUPLICATE_NAME，但名字没动时不查
+     * （旧数据本就重名也不能挡住改 URL）。
+     */
+    public synchronized SaveResult updateDetailed(long id, String name, String url) {
         Subscription s = findById(id);
-        if (s == null) return false;
-        if (url != null) {
-            String u = url.trim();
-            if (!SubscriptionFetcher.isHttpUrl(u) || crypto.encrypt(u) == null) return false;
+        if (s == null) return SaveResult.fail(SaveError.NOT_FOUND);
+        String n = name == null ? "" : name.trim();
+        boolean rename = !n.isEmpty() && !n.equals(s.name);
+        if (rename && !n.equalsIgnoreCase(s.name == null ? "" : s.name.trim())
+                && nameTaken(n, id)) {
+            return SaveResult.fail(SaveError.DUPLICATE_NAME);
+        }
+        String u = url == null ? "" : SubscriptionFetcher.normalizeUrl(url);
+        boolean urlChanged = !u.isEmpty() && !u.equals(s.url);
+        if (urlChanged) {
+            if (!SubscriptionFetcher.isHttpUrl(u)) {
+                return SaveResult.fail(SaveError.INVALID_URL);
+            }
+            if (crypto.encrypt(u) == null) return SaveResult.fail(SaveError.SAVE_FAILED);
+        }
+        if (rename) s.name = n;
+        if (urlChanged) {
             s.url = u;
             s.urlDecryptFailed = false;
             s.preservedEncryptedUrl = null;
+            s.persistedPlainUrl = null;
         }
-        if (name != null && !name.trim().isEmpty()) s.name = name.trim();
-        return save();
+        if (!save()) return SaveResult.fail(SaveError.SAVE_FAILED);
+        return SaveResult.ok(s, urlChanged);
+    }
+
+    /** 旧签名：是否保存成功（确切原因走 {@link #updateDetailed}）。 */
+    public synchronized boolean update(long id, String name, String url) {
+        return updateDetailed(id, name, url).ok();
     }
 
     /** 删除订阅及其缓存文件。引用它的 proxy 字段不会被动（集成层用 checkRef 提示）。 */
@@ -410,8 +553,13 @@ public class SubscriptionStore {
                 o.put("id", s.id);
                 o.put("name", s.name);
                 if (s.url != null && !s.url.isEmpty()) {
-                    String enc = crypto.encrypt(s.url);
+                    // URL 没变就复用落盘密文：改名/更新状态等保存不依赖重新加密成功
+                    String enc = s.url.equals(s.persistedPlainUrl)
+                            && s.preservedEncryptedUrl != null
+                            ? s.preservedEncryptedUrl : crypto.encrypt(s.url);
                     if (enc == null) return null;
+                    s.preservedEncryptedUrl = enc;
+                    s.persistedPlainUrl = s.url;
                     o.put("url_enc", enc);
                 } else if (s.preservedEncryptedUrl != null) {
                     o.put("url_enc", s.preservedEncryptedUrl);
@@ -447,12 +595,13 @@ public class SubscriptionStore {
                 String enc = o.optString("url_enc", "");
                 if (!enc.isEmpty()) {
                     String plain = ProxyCrypto.isEncrypted(enc) ? crypto.decrypt(enc) : null;
+                    s.preservedEncryptedUrl = enc;
                     if (plain == null) {
                         // 解不开（或不是本应用写的密文）：保住原文和缓存，等用户重填
                         s.urlDecryptFailed = true;
-                        s.preservedEncryptedUrl = enc;
                     } else {
                         s.url = plain;
+                        s.persistedPlainUrl = plain;
                     }
                 }
                 s.updatedAt = Math.max(0L, o.optLong("updated_at", 0L));

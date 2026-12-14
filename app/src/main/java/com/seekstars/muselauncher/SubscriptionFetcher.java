@@ -39,7 +39,10 @@ public final class SubscriptionFetcher {
      * 面板普遍按 UA 里的 clash/mihomo 字样返回 Clash YAML；返回 base64
      * 列表也能解析（见 SubscriptionParser），所以这里只需「像 Clash」。
      */
-    public static final String DEFAULT_USER_AGENT = "clash.meta/1.19.0";
+    // 与内置 mihomo v1.19.35 对齐；保留小写 clash 字样供面板按 UA 选 Clash YAML。
+    // 注：同一 UA 曾 403 后又成功，说明 403 不由 UA 单独决定（面板/WAF/IP 状态也会变），
+    // 这里只是不再报一个与内置核心不符的旧版本，不伪装浏览器。
+    public static final String DEFAULT_USER_AGENT = "clash.meta/1.19.35";
 
     /** 带规则的 Clash YAML 可以到几 MB，16 MiB 足够且挡得住异常响应。 */
     public static final int DEFAULT_MAX_BYTES = 16 * 1024 * 1024;
@@ -135,6 +138,25 @@ public final class SubscriptionFetcher {
         throw new FetchException("订阅服务器重定向次数过多");
     }
 
+    /**
+     * 清洗粘贴进来的订阅地址：去掉全部空白（面板/聊天里复制长链接常被折行，
+     * 中间混进换行或空格）与零宽字符。URL 本身不含裸空白（应已百分号编码），
+     * 所以全删不会改变合法地址的含义；其余字符原样保留，不做任何解码。
+     */
+    public static String normalizeUrl(String url) {
+        if (url == null) return "";
+        StringBuilder out = new StringBuilder(url.length());
+        for (int i = 0; i < url.length(); i++) {
+            char c = url.charAt(i);
+            if (Character.isWhitespace(c) || c == '\u00A0' || c == '\u200B'
+                    || c == '\u200C' || c == '\u200D' || c == '\uFEFF') {
+                continue;
+            }
+            out.append(c);
+        }
+        return out.toString();
+    }
+
     /** URL 是否为可拉取的 http/https（保存订阅前校验用，不发网络请求）。 */
     public static boolean isHttpUrl(String url) {
         try {
@@ -146,12 +168,13 @@ public final class SubscriptionFetcher {
     }
 
     private static URL parseHttpUrl(String url) throws FetchException {
-        if (url == null || url.trim().isEmpty()) {
+        String cleaned = normalizeUrl(url);
+        if (cleaned.isEmpty()) {
             throw new FetchException("订阅地址为空");
         }
         URL u;
         try {
-            u = new URL(url.trim());
+            u = new URL(cleaned);
         } catch (Exception e) {
             throw new FetchException("订阅地址无效");
         }

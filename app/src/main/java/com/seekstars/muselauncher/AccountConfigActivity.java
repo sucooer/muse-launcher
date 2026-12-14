@@ -46,7 +46,7 @@ public class AccountConfigActivity extends AppCompatActivity {
     private MergedPoolStore poolStore;
     private MergedPoolStore.MergedAccountPool pool;
     private boolean isPoolMode;
-    private String initialPoolProxy = "";
+    private ProxySources initialPoolProxy = ProxySources.empty();
     private String initialPoolAvatar = "";
 
     private android.widget.FrameLayout tileFrame;
@@ -59,7 +59,7 @@ public class AccountConfigActivity extends AppCompatActivity {
     private TextView detectBtn;
     private TextView testBtn;
     private TextView testStatus;
-    /** 订阅数据层 + 代理输入框状态：订阅节点显示人话，手改输入框即按单链接 */
+    /** 订阅数据层 + 代理输入区：输入框只装手动链接，订阅选择单独持有、按钮切当前来源 */
     private SubscriptionStore subscriptions;
     private SubscriptionUi.ProxyField proxyField;
 
@@ -130,12 +130,16 @@ public class AccountConfigActivity extends AppCompatActivity {
         testStatus = findViewById(R.id.cfgProxyStatus);
         subscriptions = new SubscriptionStore(this);
         proxyField = new SubscriptionUi.ProxyField(this, proxyInput, subscriptions);
+        proxyField.bindSourceControls(findViewById(R.id.cfgProxySourceStatus),
+                findViewById(R.id.cfgProxySourceManual),
+                findViewById(R.id.cfgProxySourceSubscription),
+                findViewById(R.id.cfgProxySourceNone));
         View pickNodeBtn = findViewById(R.id.cfgProxyPickNode);
         if (pickNodeBtn != null) {
             pickNodeBtn.setOnClickListener(v -> SubscriptionUi.showPickNode(
-                    this, this, subscriptions, store, proxyField.value(),
+                    this, this, subscriptions, store, proxyField.subscriptionRef(),
                     ref -> {
-                        proxyField.setValue(ref);
+                        proxyField.pickSubscription(ref);
                         testStatus.setText(getString(R.string.sub_selected_fmt,
                                 subscriptions.describeRef(ref)));
                     }, proxyField::refreshDisplay));
@@ -165,18 +169,20 @@ public class AccountConfigActivity extends AppCompatActivity {
             Account activeMember = store.findById(pool.activeAccountId);
             String initAvatar = pool.avatar != null && !pool.avatar.isEmpty()
                     ? pool.avatar : (activeMember != null ? activeMember.avatar : "m");
-            String initProxy = pool.proxy != null && !pool.proxy.isEmpty()
-                    ? pool.proxy : (activeMember != null && activeMember.proxy != null ? activeMember.proxy : "");
+            // 组自己配过（哪怕当前选「不使用」）就用组的；从没配过才借 active 成员的显示
+            ProxySources initProxy = pool.proxySources().isConfigured()
+                    ? pool.proxySources()
+                    : (activeMember != null ? activeMember.proxySources() : ProxySources.empty());
             initialPoolAvatar = AvatarTile.normalize(initAvatar);
             initialPoolProxy = initProxy;
             avatarInput.setText(initAvatar);
             nameInput.setText(pool.name);
-            proxyField.setValue(initProxy);
+            proxyField.setSources(initProxy);
             tagsInput.setText(TextUtils.join(", ", pool.tags));
         } else {
             avatarInput.setText(account.avatar);
             nameInput.setText(account.name);
-            proxyField.setValue(account.proxy);
+            proxyField.setSources(account.proxySources());
             tagsInput.setText(TextUtils.join(", ", account.tags));
         }
         if (savedInstanceState != null) {
@@ -212,7 +218,7 @@ public class AccountConfigActivity extends AppCompatActivity {
         // 调试入口：预填代理 + 自动测活/自动保存（真机无法 adb 触摸，用于验证与配置代理）
         String preset = getIntent().getStringExtra("proxy_preset");
         if (preset != null) {
-            proxyField.setValue(preset);
+            proxyField.setManual(preset);
             if (getIntent().getBooleanExtra("proxy_save", false)) {
                 pendingSave = true;
                 proxyInput.post(this::testProxy);
@@ -227,16 +233,23 @@ public class AccountConfigActivity extends AppCompatActivity {
         state.putByteArray("avatar_png", pendingPng);
         state.putBoolean("avatar_clear", pendingClear);
         if (importingUri != null) state.putString("avatar_import_uri", importingUri.toString());
-        // EditText 自带恢复的只是显示文本；订阅引用单独存（见 onRestoreInstanceState）
-        if (proxyField != null) state.putString("proxy_field", proxyField.value());
+        // EditText 自带恢复的只是手动文本；订阅引用与当前来源单独存
+        if (proxyField != null) {
+            ProxySources v = proxyField.sources();
+            state.putString("proxy_manual", v.manual);
+            state.putString("proxy_subscription", v.subscription);
+            state.putString("proxy_source", v.active);
+        }
         super.onSaveInstanceState(state);
     }
 
     @Override
     protected void onRestoreInstanceState(Bundle state) {
         super.onRestoreInstanceState(state);
-        String proxy = state.getString("proxy_field");
-        if (proxy != null && proxyField != null) proxyField.setValue(proxy);
+        if (proxyField != null && state.containsKey("proxy_source")) {
+            proxyField.setSources(ProxySources.of(state.getString("proxy_manual"),
+                    state.getString("proxy_subscription"), state.getString("proxy_source")));
+        }
     }
 
     @Override
@@ -249,7 +262,7 @@ public class AccountConfigActivity extends AppCompatActivity {
         handler.removeCallbacksAndMessages(null);
         // 恢复当前账号的代理（测活时临时改过全局代理）
         Account cur = store.findById(store.getCurrentId());
-        if (cur != null) ProxyHelper.applyForAccount(cur.id, cur.proxy);
+        if (cur != null) ProxyHelper.applyForAccount(cur.id, cur.currentProxy());
         else ProxyHelper.apply("");
         super.onDestroy();
     }
@@ -335,7 +348,7 @@ public class AccountConfigActivity extends AppCompatActivity {
             if (pool.shortcutToken == null || pool.shortcutToken.isEmpty()) {
                 pool.shortcutToken = UUID.randomUUID().toString();
                 if (!poolStore.updatePoolConfig(pool.id, pool.name, pool.avatar, pool.hasImage,
-                        pool.proxy, pool.forceProxy, pool.tags, pool.shortcutToken)) {
+                        pool.proxySources(), pool.forceProxy, pool.tags, pool.shortcutToken)) {
                     Toast.makeText(this, R.string.toast_config_save_failed, Toast.LENGTH_SHORT).show();
                     refreshTarget();
                     return;
@@ -373,8 +386,7 @@ public class AccountConfigActivity extends AppCompatActivity {
                 String clipped = name.length() > 24 ? name.substring(0, 24) : name;
                 if (!TextUtils.equals(clipped, pool.name)) return true;
             }
-            String proxy = proxyField.value();
-            if (!TextUtils.equals(proxy, initialPoolProxy)) return true;
+            if (!proxyField.sources().equals(initialPoolProxy)) return true;
             String tags = TextUtils.join(", ", pool.tags);
             return !TextUtils.equals(tagsInput.getText().toString().trim(), tags);
         }
@@ -386,8 +398,7 @@ public class AccountConfigActivity extends AppCompatActivity {
             String clipped = name.length() > 16 ? name.substring(0, 16) : name;
             if (!TextUtils.equals(clipped, account.name)) return true;
         }
-        String proxy = proxyField.value();
-        if (!TextUtils.equals(proxy, account.proxy != null ? account.proxy : "")) return true;
+        if (!proxyField.sources().equals(account.proxySources())) return true;
         String tags = TextUtils.join(", ", account.tags);
         return !TextUtils.equals(tagsInput.getText().toString().trim(), tags);
     }
@@ -433,7 +444,7 @@ public class AccountConfigActivity extends AppCompatActivity {
             String tag = t.trim();
             if (!tag.isEmpty()) tags.add(tag.length() > 8 ? tag.substring(0, 8) : tag);
         }
-        String proxy = proxyField.value();
+        ProxySources proxy = proxyField.sources();
         String avatar = AvatarTile.normalize(avatarInput.getText().toString());
         String name = nameInput.getText().toString().trim();
 
@@ -452,8 +463,8 @@ public class AccountConfigActivity extends AppCompatActivity {
                 nextHasImage = false;
             }
             String nextName = name.isEmpty() ? pool.name : (name.length() > 24 ? name.substring(0, 24) : name);
-            boolean proxyChanged = !TextUtils.equals(proxy, initialPoolProxy);
-            String savedPoolProxy = proxyChanged ? proxy : (pool.proxy != null ? pool.proxy : "");
+            boolean proxyChanged = !proxy.equals(initialPoolProxy);
+            ProxySources savedPoolProxy = proxyChanged ? proxy : pool.proxySources();
             String savedPoolAvatar = TextUtils.equals(avatar, initialPoolAvatar) && (pool.avatar == null || pool.avatar.isEmpty())
                     ? "" : avatar;
             if (!poolStore.updatePoolConfig(pool.id, nextName, savedPoolAvatar, nextHasImage, savedPoolProxy, pool.forceProxy, tags, pool.shortcutToken)) {
@@ -465,13 +476,14 @@ public class AccountConfigActivity extends AppCompatActivity {
                 refreshTarget();
                 return false;
             }
-            // 仅当用户主动修改了代理输入时，才同步写入组内全部子账号，避免仅改头像/标签时覆盖不同成员的独立代理
+            // 仅当用户主动修改了组代理（手动/订阅/当前来源任一）时，才同步写入组内全部子账号，
+            // 避免仅改头像/标签时覆盖不同成员的独立代理；同步的是整份两套+来源
             if (proxyChanged) {
                 boolean anyMemberChanged = false;
                 for (Long mid : pool.memberAccountIds) {
                     Account member = store.findById(mid);
-                    if (member != null && !TextUtils.equals(proxy, member.proxy != null ? member.proxy : "")) {
-                        member.proxy = proxy;
+                    if (member != null && !proxy.equals(member.proxySources())) {
+                        member.setProxySources(proxy);
                         anyMemberChanged = true;
                     }
                 }
@@ -505,7 +517,7 @@ public class AccountConfigActivity extends AppCompatActivity {
         }
         account.avatar = avatar;
         if (!name.isEmpty()) account.name = name.length() > 16 ? name.substring(0, 16) : name;
-        account.proxy = proxy;
+        account.setProxySources(proxy);
         account.tags = tags;
         if (!store.save()) {
             if (pendingPng != null) {
@@ -699,7 +711,7 @@ public class AccountConfigActivity extends AppCompatActivity {
                 detecting = false;
                 detectBtn.setEnabled(true);
                 if (found != null) {
-                    proxyField.setValue(found.proxyUrl());
+                    proxyField.setManual(found.proxyUrl());
                     testStatus.setText(getString(R.string.config_proxy_detect_found,
                             found.port, ProxyProbe.protocolLabel(found.proxyUrl())));
                 } else {

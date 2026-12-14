@@ -8,7 +8,9 @@ import java.util.Set;
 /**
  * 账号备份导出 / 导入（纯 Java，可单元测试）。
  *
- * 导出内容只有账号列表：名称、代理、顺序、标签、文字头像。
+ * 导出内容只有账号列表：名称、代理（手动链接 + 订阅引用 + 当前来源）、
+ * 顺序、标签、文字头像。订阅本身（URL 与节点缓存）从不导出，引用只有
+ * 订阅 id 与节点名、不含其背后的任何凭据。
  * 不导出登录态、Cookie、WebView Profile 数据（那些留在本机），
  * 也不导出图片头像文件和桌面快捷方式令牌（令牌是本机防冒开用的，
  * 导入后需重新创建快捷方式）。
@@ -39,7 +41,13 @@ public final class AccountBackup {
             a.avatar = src.avatar;
             a.hasImage = false; // 图片文件不导出，导入后用文字头像
             a.shortcutToken = null;
-            a.proxy = includeCredentials ? src.proxy : stripProxyCredentials(src.proxy);
+            // 手动链接按凭据开关脱敏；订阅引用不含凭据、两种模式都原样保留
+            // （含凭据导出也不会带订阅 URL/缓存），当前来源一并保留，
+            // 恢复后切来源不丢另一份。
+            ProxySources v = src.proxySources();
+            a.proxy = includeCredentials ? v.manual : stripProxyCredentials(v.manual);
+            a.proxySubscription = v.subscription;
+            a.proxySource = v.active;
             a.tags = src.tags != null ? new ArrayList<>(src.tags) : new ArrayList<>();
             copies.add(a);
         }

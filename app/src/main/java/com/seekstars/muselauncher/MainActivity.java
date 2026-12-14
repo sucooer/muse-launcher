@@ -461,7 +461,7 @@ public class MainActivity extends AppCompatActivity {
         store = new AccountsStore(this);
         if (startupPlan == null) {
             boolean hasState = !store.all().isEmpty() || store.isFullscreen()
-                    || !store.getGlobalProxy().isEmpty();
+                    || store.getGlobalProxySources().isConfigured();
             startupPlan = StartupGuard.decide(store.getLastSeenVersionCode(),
                     BuildConfig.VERSION_CODE, store.getIncompleteStartupStreak(),
                     store.isFullscreen(), hasState);
@@ -912,7 +912,7 @@ public class MainActivity extends AppCompatActivity {
      */
     private void autostartInitialProxy(boolean allowShortcut) {
         Account initial = resolveInitialAccount(allowShortcut);
-        String accountProxy = initial == null ? "" : initial.proxy;
+        String accountProxy = initial == null ? "" : initial.currentProxy();
         String link = effectiveProxyLinkTrimmed(accountProxy);
         String source = ProxyHelper.effectiveProxySource(accountProxy == null ? "" : accountProxy);
         long id = initial == null ? -1L : initial.id;
@@ -961,7 +961,7 @@ public class MainActivity extends AppCompatActivity {
      */
     private void restoreEffectiveCoreAfterExplicitProxy(String explicitLink, String why) {
         Account cur = store.findById(store.getCurrentId());
-        String accountProxy = cur == null ? "" : cur.proxy;
+        String accountProxy = cur == null ? "" : cur.currentProxy();
         String link = effectiveProxyLinkTrimmed(accountProxy);
         String source = ProxyHelper.effectiveProxySource(accountProxy == null ? "" : accountProxy);
         long id = cur == null ? -1L : cur.id;
@@ -988,14 +988,14 @@ public class MainActivity extends AppCompatActivity {
         if (store == null || explicitCoreSwitchInProgress || !ProxyCore.isRunning()
                 || isFinishing() || isDestroyed()) return;
         Account current = store.findById(store.getCurrentId());
-        if (current == null || !effectiveProxyNeedsCore(current.proxy)) return;
-        String currentLink = effectiveProxyLinkTrimmed(current.proxy);
+        if (current == null || !effectiveProxyNeedsCore(current.currentProxy())) return;
+        String currentLink = effectiveProxyLinkTrimmed(current.currentProxy());
         for (Map.Entry<Long, WebView> en : webViews.snapshot().entrySet()) {
             long id = en.getKey();
             WebView wv = en.getValue();
             Account a = store.findById(id);
             if (wv == null || a == null
-                    || !currentLink.equals(effectiveProxyLinkTrimmed(a.proxy))) continue;
+                    || !currentLink.equals(effectiveProxyLinkTrimmed(a.currentProxy()))) continue;
             StartupReloadPolicy policy = startupReloadPolicies.get(wv);
             // 先一次性消费状态机，再 stopLoading，避免 stop 的回调干扰
             String target = policy == null ? null : policy.consumeReloadOnCoreReady();
@@ -1552,12 +1552,16 @@ public class MainActivity extends AppCompatActivity {
         TextView subscriptionsBtn = content.findViewById(R.id.gsProxySubscriptions);
         TextView pickNodeBtn = content.findViewById(R.id.gsProxyPickNode);
         if (input == null || scope == null || save == null || test == null) return;
-        // 订阅节点在输入框里只显示人话（订阅名 · 节点名），sub:// 引用由
-        // ProxyField 持有；用户手改输入框即按单链接处理，绝不把人话存成链接。
+        // 输入框只装手动链接，订阅引用由 ProxyField 单独持有，三个按钮切
+        // 当前来源（手动/订阅/不使用），切换不丢另一份。
         SubscriptionStore subscriptions = new SubscriptionStore(this);
         SubscriptionUi.ProxyField proxyField =
                 new SubscriptionUi.ProxyField(themedContext(), input, subscriptions);
-        proxyField.setValue(store.getGlobalProxy());
+        proxyField.bindSourceControls(content.findViewById(R.id.gsProxySourceStatus),
+                content.findViewById(R.id.gsProxySourceManual),
+                content.findViewById(R.id.gsProxySourceSubscription),
+                content.findViewById(R.id.gsProxySourceNone));
+        proxyField.setSources(store.getGlobalProxySources());
         final boolean[] vpn = {store.isGlobalProxyVpn()};
         Runnable refreshScope = () -> scope.setText(
                 vpn[0] ? R.string.gs_proxy_scope_vpn : R.string.gs_proxy_scope_app);
@@ -1578,22 +1582,25 @@ public class MainActivity extends AppCompatActivity {
         }
         if (pickNodeBtn != null) {
             pickNodeBtn.setOnClickListener(v -> SubscriptionUi.showPickNode(
-                    this, themedContext(), subscriptions, store, proxyField.value(),
+                    this, themedContext(), subscriptions, store, proxyField.subscriptionRef(),
                     ref -> {
-                        proxyField.setValue(ref);
+                        proxyField.pickSubscription(ref);
                         show.accept(getString(R.string.sub_selected_fmt,
                                 subscriptions.describeRef(ref)));
                     }, proxyField::refreshDisplay));
         }
         save.setOnClickListener(v -> {
-            String link = proxyField.value();
+            ProxySources sources = proxyField.sources();
+            String link = sources.current();
             if (link.isEmpty()) {
-                store.setGlobalProxy("");
+                // 当前来源为空/不使用：整份照存（另一份不丢），只是不起全局核心
+                store.setGlobalProxySources(sources);
                 store.setGlobalProxyVpn(vpn[0]);
                 GlobalProxyVpnService.stop(this);
                 ProxyCore.stop();
                 reapplyCurrentProxy();
-                show.accept(getString(R.string.gs_proxy_cleared));
+                show.accept(getString(sources.manual.isEmpty() && sources.subscription.isEmpty()
+                        ? R.string.gs_proxy_cleared : R.string.gs_proxy_disabled_kept));
                 return;
             }
             // 订阅引用不走 ProxyLink（节点在订阅缓存里）：先查引用还可不可用，
@@ -1611,7 +1618,8 @@ public class MainActivity extends AppCompatActivity {
                     return;
                 }
             }
-            store.setGlobalProxy(link);
+            // 只校验当前选中这一条（上面）；另一份原样保留，切过去保存时再校验
+            store.setGlobalProxySources(sources);
             store.setGlobalProxyVpn(vpn[0]);
             show.accept(getString(R.string.gs_proxy_testing));
             downloadExecutor.execute(() -> {
@@ -1649,7 +1657,7 @@ public class MainActivity extends AppCompatActivity {
                     // 当前账号走自己的代理时全局变更与它无关，不刷新用户页面
                     Account cur = store.findById(store.getCurrentId());
                     if (currentWebView != null && "global".equals(
-                            ProxyHelper.effectiveProxySource(cur == null || cur.proxy == null ? "" : cur.proxy))) {
+                            ProxyHelper.effectiveProxySource(cur == null ? "" : cur.currentProxy()))) {
                         currentWebView.reload();
                     }
                 });
@@ -1688,7 +1696,7 @@ public class MainActivity extends AppCompatActivity {
         proxyAutoStartSuppressed = false;
         clearNativeProxyCache();
         Account cur = store.findById(store.getCurrentId());
-        if (cur != null) ProxyHelper.applyForAccount(cur.id, cur.proxy);
+        if (cur != null) ProxyHelper.applyForAccount(cur.id, cur.currentProxy());
         else ProxyHelper.apply("");
     }
 
@@ -2433,12 +2441,12 @@ public class MainActivity extends AppCompatActivity {
         }
         syncThemeCookie(a.id);
 
-        applyProxyForAccount(a.id, a.proxy);
+        applyProxyForAccount(a.id, a.currentProxy());
         // apply 只 ensureAsync 后台起核心就立即返回本机口：记下这次首次
         // 加载开始时核心是否就绪，未就绪且没成功加载的在核心就绪时自动
         // 重载一次（reloadStartupPendingWebViews），不再白屏等用户重试。
         startupReloadPolicies.put(wv, new StartupReloadPolicy(START_URL,
-                !proxyAutoStartSuppressed && effectiveProxyNeedsCore(a.proxy),
+                !proxyAutoStartSuppressed && effectiveProxyNeedsCore(a.currentProxy()),
                 ProxyCore.isRunning()));
         loadStartAt.put((int) a.id, SystemClock.uptimeMillis());
         Log.i("MusePerf", "load start id=" + a.id);
@@ -2808,7 +2816,7 @@ public class MainActivity extends AppCompatActivity {
             proxyAutoStartSuppressed = false; // 用户刚改完账号配置，解除安全阀抑制
             clearNativeProxyCache();
             Account cur = store.findById(store.getCurrentId());
-            if (cur != null) ProxyHelper.applyForAccount(cur.id, cur.proxy);
+            if (cur != null) ProxyHelper.applyForAccount(cur.id, cur.currentProxy());
             // 头像图片可能已更新，失效对应账号/工作组的内存缓存再重渲染
             long changedId = data != null ? data.getLongExtra("account_id", -1) : -1;
             if (changedId >= 0) AvatarStore.evict(changedId);
@@ -2857,7 +2865,7 @@ public class MainActivity extends AppCompatActivity {
         renderAccounts();
         refreshLogged(false);
         Account cur = store.findById(store.getCurrentId());
-        if (cur != null) applyProxyForAccount(cur.id, cur.proxy);
+        if (cur != null) applyProxyForAccount(cur.id, cur.currentProxy());
         else if (!proxyAutoStartSuppressed) ProxyHelper.apply("");
     }
 
@@ -3337,7 +3345,7 @@ public class MainActivity extends AppCompatActivity {
             Profile p = profileStore != null ? profileStore.getProfile(profileName(accountId)) : null;
             if (p != null) accountCookies = p.getCookieManager();
             Account acct = store != null ? store.findById(accountId) : null;
-            if (acct != null && acct.proxy != null) accountProxy = acct.proxy;
+            if (acct != null) accountProxy = acct.currentProxy();
         } catch (Exception ignored) {
         }
 
@@ -4157,7 +4165,7 @@ public class MainActivity extends AppCompatActivity {
                 && now - cachedNativeProxyAtMs < 60_000L) {
             return cached;
         }
-        String account = (cur != null && cur.proxy != null) ? cur.proxy.trim() : "";
+        String account = cur != null ? cur.currentProxy().trim() : "";
         // 全局优先；认证/https/vless/vmess 统一变成本机 mixed 口，原生下载也能用
         String resolved = ProxyHelper.effectiveNativeProxy(account);
         cachedNativeProxy = resolved;
@@ -4498,7 +4506,7 @@ public class MainActivity extends AppCompatActivity {
     private void addAccount() {
         // 新环境继承当前账号的代理：国内直连 muse.ai 不通，空代理的新环境必然卡在加载（问题 2）
         Account prev = store.findById(store.getCurrentId());
-        Account a = store.addDefault(prev != null ? prev.proxy : null);
+        Account a = store.addDefaultInheriting(prev != null ? prev.proxySources() : null);
         editId = -1;
         confirmDelId = -1;
         switchTo(a.id, true);
@@ -4509,10 +4517,10 @@ public class MainActivity extends AppCompatActivity {
         Account a = store.findById(id);
         if (a == null) return false;
         Account previous = store.findById(store.getCurrentId());
-        applyProxyForAccount(a.id, a.proxy);
+        applyProxyForAccount(a.id, a.currentProxy());
         WebView target = getOrCreateWebView(a);
         if (target == null) {
-            if (previous != null) applyProxyForAccount(previous.id, previous.proxy);
+            if (previous != null) applyProxyForAccount(previous.id, previous.currentProxy());
             else if (!proxyAutoStartSuppressed) ProxyHelper.apply("");
             return false;
         }
@@ -9822,8 +9830,8 @@ public class MainActivity extends AppCompatActivity {
     private WebView prepareOffscreenPoolWebView(Account targetAcct) {
         if (targetAcct == null) return null;
         Account curAcct = store.findById(store.getCurrentId());
-        String curProxy = curAcct != null && curAcct.proxy != null ? curAcct.proxy : "";
-        String tgtProxy = targetAcct.proxy != null ? targetAcct.proxy : "";
+        String curProxy = curAcct != null ? curAcct.currentProxy() : "";
+        String tgtProxy = targetAcct.currentProxy();
         if (!tgtProxy.equals(curProxy)) {
             applyProxyForAccount(targetAcct.id, tgtProxy);
         }

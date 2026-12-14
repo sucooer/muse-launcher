@@ -14,8 +14,33 @@ public class Account {
 
     /** 桌面快捷方式令牌：创建 pinned shortcut 时生成，启动时校验（防第三方 intent 冒开账号） */
     public String shortcutToken;
-    /** 代理地址，空 = 跟随系统网络 */
+    /**
+     * 手动填写的代理链接（旧字段名 proxy，旧数据/备份兼容）。与订阅选择
+     * 分开存，见 {@link ProxySources}；消费方一律用 {@link #currentProxy()}，
+     * 不要直接读本字段当「当前代理」。
+     */
     public String proxy = "";
+    /** 订阅节点引用 sub://&lt;id&gt;/&lt;节点名&gt;（不含凭据），空 = 没选过订阅节点 */
+    public String proxySubscription = "";
+    /** 当前启用来源：manual / subscription / none / ""（未设置，按有值的一份推断） */
+    public String proxySource = "";
+
+    /** 三份合起来的规范化视图（旧单字段 sub:// 会在这里归到订阅引用）。 */
+    public ProxySources proxySources() {
+        return ProxySources.of(proxy, proxySubscription, proxySource);
+    }
+
+    public void setProxySources(ProxySources sources) {
+        ProxySources v = sources == null ? ProxySources.empty() : sources;
+        proxy = v.manual;
+        proxySubscription = v.subscription;
+        proxySource = v.active;
+    }
+
+    /** 账号当前选中的代理（手动或订阅引用）；空 = 账号不设代理，走全局/直连。 */
+    public String currentProxy() {
+        return proxySources().current();
+    }
     /** 标签（侧栏可按标签搜索） */
     public List<String> tags = new ArrayList<>();
     /** 登录态：运行时从 CookieManager 探测，不持久化 */

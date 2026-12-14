@@ -33,6 +33,8 @@ public class AccountsStore {
     private static final String KEY_PLUGIN_FUEL_DEMO = "plugin_fuel_demo";
     private static final String KEY_PLUGIN_CATALOG_URL = "plugin_catalog_url";
     private static final String KEY_GLOBAL_PROXY = "global_proxy";
+    private static final String KEY_GLOBAL_PROXY_SUBSCRIPTION = "global_proxy_subscription";
+    private static final String KEY_GLOBAL_PROXY_SOURCE = "global_proxy_source";
     private static final String KEY_GLOBAL_PROXY_VPN = "global_proxy_vpn";
     private static final String KEY_LAST_SEEN_VERSION = "last_seen_version_code";
     private static final String KEY_INCOMPLETE_STARTUPS = "incomplete_startup_streak";
@@ -132,6 +134,9 @@ public class AccountsStore {
             } else if (ProxyCrypto.hasCredentials(a.proxy)) {
                 needsMigration = true;
             }
+            // 解密后才看得见真容：旧单字段若是 sub://（或降级时被引用覆盖）
+            // 归到订阅引用；手动解密失败时订阅选择与来源原样保留。
+            a.setProxySources(a.proxySources());
         }
         return needsMigration;
     }
@@ -144,6 +149,8 @@ public class AccountsStore {
             c.hasImage = a.hasImage;
             c.shortcutToken = a.shortcutToken;
             c.proxy = toPersistedProxy(a.proxy);
+            c.proxySubscription = a.proxySubscription;
+            c.proxySource = a.proxySource;
             c.tags = a.tags != null ? new ArrayList<>(a.tags) : new ArrayList<>();
             copies.add(c);
         }
@@ -215,9 +222,15 @@ public class AccountsStore {
 
     /** 新建账号并继承指定代理（国内直连 muse.ai 不通，新环境沿用可用网络路径），返回新账号。 */
     public synchronized Account addDefault(String inheritProxy) {
+        return addDefaultInheriting(inheritProxy == null || inheritProxy.isEmpty()
+                ? null : ProxySources.legacy(inheritProxy));
+    }
+
+    /** 同上，继承手动+订阅两份与当前来源（新账号切来源不丢另一份）。 */
+    public synchronized Account addDefaultInheriting(ProxySources inherit) {
         Account a = addDefault();
-        if (inheritProxy != null && !inheritProxy.isEmpty()) {
-            a.proxy = inheritProxy;
+        if (inherit != null && inherit.isConfigured()) {
+            a.setProxySources(inherit);
             save();
         }
         return a;
@@ -294,7 +307,7 @@ public class AccountsStore {
                 existing.avatar = src.avatar == null || src.avatar.isEmpty() ? "m" : src.avatar;
                 existing.hasImage = false;
                 existing.shortcutToken = null;
-                existing.proxy = src.proxy == null ? "" : src.proxy;
+                existing.setProxySources(src.proxySources());
                 existing.tags = src.tags != null ? new ArrayList<>(src.tags) : new ArrayList<>();
                 count++;
                 continue;
@@ -309,7 +322,7 @@ public class AccountsStore {
             a.avatar = src.avatar == null || src.avatar.isEmpty() ? "m" : src.avatar;
             a.hasImage = false;
             a.shortcutToken = null;
-            a.proxy = src.proxy == null ? "" : src.proxy;
+            a.setProxySources(src.proxySources());
             a.tags = src.tags != null ? new ArrayList<>(src.tags) : new ArrayList<>();
             accounts.add(a);
             count++;
@@ -462,9 +475,19 @@ public class AccountsStore {
 
     // ---------- 全局代理（所有账号共用，留空不运行） ----------
 
-    /** 全局代理链接明文（落盘整条加密，vmess 没有 @ 也照样加密）；解密失败返回空串。 */
-    public synchronized String getGlobalProxy() {
-        String v = prefs.getString(KEY_GLOBAL_PROXY, "");
+    /**
+     * 全局代理的手动+订阅两份与当前来源。旧数据只有 global_proxy 一键
+     * （整条加密，含 sub://）：解密后按内容迁移，sub:// 进订阅引用并启用、
+     * 其余进手动；降级到旧版后单字段被引用覆盖时引用优先（见 ProxySources）。
+     */
+    public synchronized ProxySources getGlobalProxySources() {
+        return ProxySources.of(readEncrypted(KEY_GLOBAL_PROXY),
+                readEncrypted(KEY_GLOBAL_PROXY_SUBSCRIPTION),
+                prefs.getString(KEY_GLOBAL_PROXY_SOURCE, ""));
+    }
+
+    private String readEncrypted(String key) {
+        String v = prefs.getString(key, "");
         if (v == null || v.isEmpty()) return "";
         if (ProxyCrypto.isEncrypted(v)) {
             String plain = proxyCrypto.decrypt(v);
@@ -473,14 +496,30 @@ public class AccountsStore {
         return v;
     }
 
-    public synchronized void setGlobalProxy(String proxy) {
-        String v = proxy == null ? "" : proxy.trim();
-        if (v.isEmpty()) {
-            prefs.putString(KEY_GLOBAL_PROXY, "");
-            return;
-        }
+    private String encryptWhole(String v) {
+        if (v == null || v.isEmpty()) return "";
         String enc = proxyCrypto.encrypt(v);
-        prefs.putString(KEY_GLOBAL_PROXY, enc != null ? enc : v);
+        return enc != null ? enc : v;
+    }
+
+    /** 三键一次提交：手动整条加密（vmess 没有 @ 也照样），引用也加密（节点名不落明文）。 */
+    public synchronized boolean setGlobalProxySources(ProxySources sources) {
+        ProxySources v = sources == null ? ProxySources.empty() : sources;
+        Map<String, Object> vals = new HashMap<>();
+        vals.put(KEY_GLOBAL_PROXY, encryptWhole(v.manual));
+        vals.put(KEY_GLOBAL_PROXY_SUBSCRIPTION, encryptWhole(v.subscription));
+        vals.put(KEY_GLOBAL_PROXY_SOURCE, v.active);
+        return prefs.commitAll(vals);
+    }
+
+    /** 全局当前选中的代理明文（手动或订阅引用）；未启用/解密失败返回空串。消费方入口。 */
+    public synchronized String getGlobalProxy() {
+        return getGlobalProxySources().current();
+    }
+
+    /** 旧单字段写入口：整份替换（UI 已改走 {@link #setGlobalProxySources}）。 */
+    public synchronized void setGlobalProxy(String proxy) {
+        setGlobalProxySources(ProxySources.legacy(proxy));
     }
 
     /** 代理范围：true=全手机 VPN/TUN，false=仅本应用。 */
