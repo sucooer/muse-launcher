@@ -39,6 +39,8 @@ jobs:
             echo "::error::Tag $GITHUB_REF_NAME does not match app versionName $VERSION_NAME"
             exit 1
           fi
+          # Fail before building if this version has no changelog section.
+          bash scripts/extract-changelog.sh "$TAG_VERSION" > /dev/null
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -134,8 +136,6 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Download signed APK artifact
         uses: actions/download-artifact@v4
@@ -155,15 +155,9 @@ jobs:
           cp artifact/app-release.apk "release-assets/$APK_NAME"
           (cd release-assets && sha256sum "$APK_NAME" > "$APK_NAME.sha256")
           cat "release-assets/$APK_NAME.sha256"
-          if [ "$(git cat-file -t "refs/tags/$TAG")" != "tag" ]; then
-            echo "::error::$TAG must be an annotated tag; its message becomes the Release notes."
-            exit 1
-          fi
-          git tag -l "$TAG" --format='%(contents)' > release-notes.md
-          if [ ! -s release-notes.md ]; then
-            echo "::error::Annotated tag $TAG has no Release notes."
-            exit 1
-          fi
+          # Release body is this version's CHANGELOG.md section; the
+          # extractor fails on a missing or empty section.
+          bash scripts/extract-changelog.sh "$VERSION" > release-notes.md
           cat release-notes.md
 
       - name: Create GitHub Release
