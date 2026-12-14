@@ -3,8 +3,12 @@ name: Build APK
 on:
   push:
     branches: [main, master]
+    tags: ["v*.*.*"]
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   # This fork is a separate app from upstream and is always signed with the
@@ -17,6 +21,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      # A version tag must describe the app actually being built. The in-app
+      # updater strips the leading v from tag_name and compares it with
+      # versionName, so refuse to publish a mismatched pair.
+      - name: Verify tag matches app version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          VERSION_NAME=$(sed -nE 's/.*versionName[[:space:]]+"([^"]+)".*/\1/p' app/build.gradle | head -n 1)
+          TAG_VERSION=${GITHUB_REF_NAME#v}
+          echo "Tag: $GITHUB_REF_NAME, app versionName: $VERSION_NAME"
+          if ! [[ "$TAG_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Release tag must look like v1.8.2, got $GITHUB_REF_NAME"
+            exit 1
+          fi
+          if [ "$TAG_VERSION" != "$VERSION_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match app versionName $VERSION_NAME"
+            exit 1
+          fi
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -102,3 +124,59 @@ jobs:
             app/build/outputs/apk/release/*.apk
             app/build/outputs/apk/release/*.sha256
           retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download signed APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: muse-launcher-apk
+          path: artifact
+
+      # Asset names follow AppUpdateHelper: a *release*.apk plus the exact
+      # "<apk>.sha256" companion, with the checksum line naming that APK.
+      - name: Prepare Release assets and notes
+        run: |
+          TAG=$GITHUB_REF_NAME
+          VERSION=${TAG#v}
+          APK_NAME="muse-launcher-plus-${VERSION}-release.apk"
+          test -f artifact/app-release.apk
+          mkdir -p release-assets
+          cp artifact/app-release.apk "release-assets/$APK_NAME"
+          (cd release-assets && sha256sum "$APK_NAME" > "$APK_NAME.sha256")
+          cat "release-assets/$APK_NAME.sha256"
+          if [ "$(git cat-file -t "refs/tags/$TAG")" != "tag" ]; then
+            echo "::error::$TAG must be an annotated tag; its message becomes the Release notes."
+            exit 1
+          fi
+          git tag -l "$TAG" --format='%(contents)' > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "::error::Annotated tag $TAG has no Release notes."
+            exit 1
+          fi
+          cat release-notes.md
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG=$GITHUB_REF_NAME
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::Release $TAG already exists; refusing to overwrite it."
+            exit 1
+          fi
+          gh release create "$TAG" release-assets/* \
+            --verify-tag \
+            --title "Muse Launcher Plus $TAG" \
+            --notes-file release-notes.md
