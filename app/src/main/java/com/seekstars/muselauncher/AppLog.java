@@ -541,7 +541,7 @@ public final class AppLog {
                     + "|api[_-]?key|session|sess|uuid|private[_-]?key|public[_-]?key"
                     + "|pbk|sid|credential)[A-Za-z0-9_-]*";
     private static final Pattern PROXY_LINK =
-            Pattern.compile("(?i)\\b(vless|vmess)://[^\\s\"'<>]+");
+            Pattern.compile("(?i)\\b(vless|vmess|ss|ssr|trojan|hysteria2?|hy2|tuic|anytls)://[^\\s\"'<>]+");
     private static final Pattern USERINFO =
             Pattern.compile("(?i)\\b([a-z][a-z0-9+.-]*)://[^/\\s@\"']+@");
     private static final Pattern BEARER =

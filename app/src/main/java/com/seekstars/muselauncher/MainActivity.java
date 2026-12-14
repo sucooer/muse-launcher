@@ -1521,6 +1521,11 @@ public class MainActivity extends AppCompatActivity {
         }
 
         setupGlobalProxyCard(content);
+        TextView gsBtnLicenses = content.findViewById(R.id.gsBtnLicenses);
+        if (gsBtnLicenses != null) {
+            gsBtnLicenses.setOnClickListener(v ->
+                    SubscriptionUi.showOpenSourceLicenses(this, tc));
+        }
         // 日志目录（公共 Download 下，Android 16 文件管理器可直接打开）
         View gsCardUpdate = content.findViewById(R.id.gsCardUpdate);
         if (gsCardUpdate != null && gsCardUpdate.getParent() instanceof LinearLayout) {
@@ -1544,8 +1549,15 @@ public class MainActivity extends AppCompatActivity {
         TextView save = content.findViewById(R.id.gsProxySave);
         TextView test = content.findViewById(R.id.gsProxyTest);
         TextView status = content.findViewById(R.id.gsProxyStatus);
+        TextView subscriptionsBtn = content.findViewById(R.id.gsProxySubscriptions);
+        TextView pickNodeBtn = content.findViewById(R.id.gsProxyPickNode);
         if (input == null || scope == null || save == null || test == null) return;
-        input.setText(store.getGlobalProxy());
+        // 订阅节点在输入框里只显示人话（订阅名 · 节点名），sub:// 引用由
+        // ProxyField 持有；用户手改输入框即按单链接处理，绝不把人话存成链接。
+        SubscriptionStore subscriptions = new SubscriptionStore(this);
+        SubscriptionUi.ProxyField proxyField =
+                new SubscriptionUi.ProxyField(themedContext(), input, subscriptions);
+        proxyField.setValue(store.getGlobalProxy());
         final boolean[] vpn = {store.isGlobalProxyVpn()};
         Runnable refreshScope = () -> scope.setText(
                 vpn[0] ? R.string.gs_proxy_scope_vpn : R.string.gs_proxy_scope_app);
@@ -1560,8 +1572,21 @@ public class MainActivity extends AppCompatActivity {
                 status.setVisibility(View.VISIBLE);
             }
         };
+        if (subscriptionsBtn != null) {
+            subscriptionsBtn.setOnClickListener(v -> SubscriptionUi.showManage(
+                    this, themedContext(), subscriptions, store, proxyField::refreshDisplay));
+        }
+        if (pickNodeBtn != null) {
+            pickNodeBtn.setOnClickListener(v -> SubscriptionUi.showPickNode(
+                    this, themedContext(), subscriptions, store, proxyField.value(),
+                    ref -> {
+                        proxyField.setValue(ref);
+                        show.accept(getString(R.string.sub_selected_fmt,
+                                subscriptions.describeRef(ref)));
+                    }, proxyField::refreshDisplay));
+        }
         save.setOnClickListener(v -> {
-            String link = input.getText().toString().trim();
+            String link = proxyField.value();
             if (link.isEmpty()) {
                 store.setGlobalProxy("");
                 store.setGlobalProxyVpn(vpn[0]);
@@ -1571,11 +1596,20 @@ public class MainActivity extends AppCompatActivity {
                 show.accept(getString(R.string.gs_proxy_cleared));
                 return;
             }
-            try {
-                ProxyLink.parse(link);
-            } catch (IllegalArgumentException e) {
-                show.accept(getString(R.string.gs_proxy_failed, e.getMessage()));
+            // 订阅引用不走 ProxyLink（节点在订阅缓存里）：先查引用还可不可用，
+            // 单链接照旧本地解析校验。ProxyCore.ensure 两种都吃。
+            String refError = SubscriptionUi.refError(this, subscriptions, link);
+            if (refError != null) {
+                show.accept(getString(R.string.gs_proxy_failed, refError));
                 return;
+            }
+            if (!SubscriptionRef.isSubscriptionRef(link)) {
+                try {
+                    ProxyLink.parse(link);
+                } catch (IllegalArgumentException e) {
+                    show.accept(getString(R.string.gs_proxy_failed, e.getMessage()));
+                    return;
+                }
             }
             store.setGlobalProxy(link);
             store.setGlobalProxyVpn(vpn[0]);
@@ -1598,6 +1632,8 @@ public class MainActivity extends AppCompatActivity {
                         return;
                     }
                     reapplyCurrentProxy();
+                    String shown = SubscriptionRef.isSubscriptionRef(link)
+                            ? subscriptions.describeRef(link) : ProxyLink.redacted(link);
                     if (vpn[0]) {
                         Intent prep = VpnService.prepare(this);
                         if (prep != null) {
@@ -1605,12 +1641,10 @@ public class MainActivity extends AppCompatActivity {
                         } else {
                             GlobalProxyVpnService.start(this);
                         }
-                        show.accept(getString(R.string.gs_proxy_running_vpn,
-                                ProxyLink.redacted(link)));
+                        show.accept(getString(R.string.gs_proxy_running_vpn, shown));
                     } else {
                         GlobalProxyVpnService.stop(this);
-                        show.accept(getString(R.string.gs_proxy_running_app,
-                                ProxyLink.redacted(link)));
+                        show.accept(getString(R.string.gs_proxy_running_app, shown));
                     }
                     // 当前账号走自己的代理时全局变更与它无关，不刷新用户页面
                     Account cur = store.findById(store.getCurrentId());
@@ -1622,9 +1656,14 @@ public class MainActivity extends AppCompatActivity {
             });
         });
         test.setOnClickListener(v -> {
-            String link = input.getText().toString().trim();
+            String link = proxyField.value();
             if (link.isEmpty()) {
                 show.accept(getString(R.string.gs_proxy_empty));
+                return;
+            }
+            String refError = SubscriptionUi.refError(this, subscriptions, link);
+            if (refError != null) {
+                show.accept(refError);
                 return;
             }
             show.accept(getString(R.string.gs_proxy_testing));

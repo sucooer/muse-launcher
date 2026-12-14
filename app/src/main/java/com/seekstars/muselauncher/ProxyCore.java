@@ -4,11 +4,15 @@ import android.content.Context;
 import android.os.Build;
 import android.os.Looper;
 
+import org.json.JSONObject;
+
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
 import java.net.Proxy;
@@ -17,6 +21,8 @@ import java.net.Socket;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.security.SecureRandom;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -31,41 +37,40 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * 内置代理核心运行时：官方 Xray-core 二进制（jniLibs 里的 libxray.so，
- * 实际是可执行文件）+ 本机 mixed 入口 127.0.0.1:1081。
+ * 内置代理核心运行时：官方 mihomo 二进制（jniLibs 里的 libmihomo.so，
+ * 实际是可执行文件），mixed 口 127.0.0.1:1081 同时收 SOCKS5/HTTP，
+ * 控制器 API 127.0.0.1:19090（回环 + 每次随机 secret）只用于就绪判定
+ * 与选节点。
  *
- * WebView 的 ProxyController 不支持带认证的代理，也不支持 vless/vmess，
+ * WebView 的 ProxyController 不支持带认证的代理，也不支持 vless 等协议，
  * 所以这些都先桥接到本机无认证 mixed 口，再由核心出站。
  *
- * 1.7.2 真机“无法启动”修复（旧代码查实的问题）：
- * 1. 旧 ensure() 是 class 级 synchronized 且整个启动过程持锁，输出线程写
- *    lastError 也要同一把锁——错误行在 ensure 返回前永远写不进去，用户
- *    只能看到无原因的“核心启动失败”。现在实际工作用独立 LOCK 串行化，
- *    状态走 volatile，日志/输出线程绝不拿 LOCK。
- * 2. UI 路径同步等核心（最长 4 秒阻塞主线程）。现在 ensureAsync() 立即
- *    返回、后台单线程启动；阻塞版 ensure() 只给后台路径用，超时放宽到
- *    15 秒（冷启动 33MB Go 二进制 4 秒不稳），进程提前退出立即报错。
- * 3. 应用被系统杀掉后 Xray 子进程可能残留占 1082/1083：新核心 bind
- *    失败退出，旧 waitPort 却连上残留核心。现在启动前按 /proc 杀自有
- *    残留核心、等端口释放，被其他应用占则明确报端口号；stop 后等进程
- *    真正退出再重启，消除端口竞态。
- * 4. 补 TMPDIR/HOME 环境、关闭子进程 stdin、先起 mixed 再起核心。
+ * 1.8.0 从 Xray 换 mihomo：单链接与订阅统一走 file provider（核心自己
+ * 认 Clash YAML / 明文 URI / Base64），应用只生成配置骨架
+ * （MihomoConfig）。订阅 YAML 复制缓存进核心工作目录再 PUT 选节点；
+ * URI 列表抽该节点单链接（订阅解析层会给无名/重名节点合成名字，整份
+ * 缓存喂核心名字对不上）。节点缺失/无缓存/核心不接受节点一律停核心
+ * 报错，调用方 fail-closed 到本机口，绝不直连、也不留旧核心顶替。
+ * mihomo 端口被占时进程不退出，所以启动前先查端口，就绪必须
+ * /version + mixed 口 + provider 节点非空三样齐。
  *
- * 1.7.3 真机「已被新的代理请求取代」修复：阻塞 ensure 不登记 pending、
- * 每请求无条件递增代次，autostart 与 apply 同一链接相隔几十毫秒就互相
- * 取代。现在启动仲裁抽到 ProxyStartSingleflight（与核心实现无关）：
- * 同配置并发合并共享结果，只有不同配置/stop 才取代。
+ * 沿用 1.7.2/1.7.3 的运行时纪律：实际工作独立 LOCK 串行化、状态走
+ * volatile、日志/输出线程不拿 LOCK；UI 路径 ensureAsync 后台启动，
+ * 阻塞 ensure 15 秒超时；启动前杀自有残留核心（旧 Xray 残留一并清）；
+ * 启动仲裁在 ProxyStartSingleflight（同配置合并，只有不同配置/stop
+ * 才取代）。
  *
  * 纪律：日志走 AppLog（公共 Download 目录，其他应用可能看到），脱敏极严：
- * 只写协议/主机/端口、二进制与配置路径、退出码、端口状态和脱敏截断的
- * 核心输出，绝不写密码/UUID/完整链接/配置内容；配置文件在应用私有
- * 目录并收紧权限。
+ * 只写协议/主机/端口或订阅名/节点名、路径、退出码、端口状态和脱敏截断
+ * 的核心输出（mihomo 转换失败会把整条链接打进 warning，redactCoreLine
+ * 必须盖住全部核心协议），绝不写密码/UUID/完整链接/订阅 URL/控制器
+ * secret；配置与 provider 在应用私有目录并收紧权限。
  */
 public final class ProxyCore {
 
     public static final int MIXED_PORT = 1081;
-    public static final int SOCKS_PORT = 1082;
-    public static final int HTTP_PORT = 1083;
+    /** mihomo 控制器 API（仅回环，随机 secret，不对外提供）。 */
+    public static final int CONTROLLER_PORT = 19090;
     public static final String LOCAL_PROXY = "http://127.0.0.1:" + MIXED_PORT;
 
     private static final long START_TIMEOUT_MS = 15000;
@@ -99,13 +104,12 @@ public final class ProxyCore {
     public static void clearReadyListener(Runnable r) {
         READY_LISTENER.compareAndSet(r, null);
     }
-    private static final MixedProxyServer mixed =
-            new MixedProxyServer(MIXED_PORT, SOCKS_PORT, HTTP_PORT);
-
     private static volatile Context appCtx;
     private static volatile Process process;
     private static volatile String runningLink;
     private static volatile String lastError;
+    /** 当前选中节点的 udp 字段（控制器 API 报告；未知为 null）。 */
+    private static volatile Boolean selectedUdp;
 
     private ProxyCore() {
     }
@@ -119,11 +123,16 @@ public final class ProxyCore {
 
     public static boolean isRunning() {
         Process p = process;
-        return p != null && p.isAlive() && mixed.isRunning();
+        return p != null && p.isAlive();
     }
 
     public static String lastError() {
         return lastError;
+    }
+
+    /** 当前节点是否支持 UDP（VPN 日志/提示用；http 节点为 false，未知 null）。 */
+    public static Boolean selectedNodeUdp() {
+        return selectedUdp;
     }
 
     static boolean isMainThread() {
@@ -219,6 +228,62 @@ public final class ProxyCore {
         return result;
     }
 
+    /** 一次启动的计划：provider 内容（或要复制的订阅缓存）+ 要选的节点。 */
+    private static final class Plan {
+        final String desc;
+        final byte[] provider;    // 与 copyFrom 二选一
+        final File copyFrom;
+        final String wantedNode;  // null = 单链接，选唯一/NODE 节点
+
+        Plan(String desc, byte[] provider, File copyFrom, String wantedNode) {
+            this.desc = desc;
+            this.provider = provider;
+            this.copyFrom = copyFrom;
+            this.wantedNode = wantedNode;
+        }
+    }
+
+    /**
+     * target -> 启动计划。单链接规范化成 provider 内容；订阅引用先
+     * checkRef 给可读原因，YAML 复制缓存文件（节点定义在里面，核心
+     * 自己读）、URI 列表抽该节点单链接（解析层给无名/重名节点合成的
+     * 名字与核心不一致，整份缓存喂核心会选不到）。
+     *
+     * @throws IllegalArgumentException 可直接给用户看的失败原因（脱敏）
+     */
+    private static Plan prepare(String target) {
+        if (!SubscriptionRef.isSubscriptionRef(target)) {
+            ProxyLink.Parsed parsed = ProxyLink.parse(target);
+            return new Plan(parsed.describe(),
+                    ProxyLink.mihomoProviderContent(target)
+                            .getBytes(StandardCharsets.UTF_8), null, null);
+        }
+        SubscriptionStore store = new SubscriptionStore(appCtx);
+        String err = subscriptionError(store.checkRef(target));
+        if (err != null) throw new IllegalArgumentException(err);
+        SubscriptionStore.Resolved r = store.resolve(target);
+        if (r == null) {
+            // 缓存文件被删/损坏，与元数据不一致
+            throw new IllegalArgumentException("订阅缓存不可用，请更新订阅后重新选择节点");
+        }
+        String desc = store.describeRef(target);
+        if (r.format == SubscriptionParser.Format.YAML) {
+            if (!r.cacheFile.isFile()) {
+                throw new IllegalArgumentException("订阅缓存不可用，请更新订阅后重新选择节点");
+            }
+            return new Plan(desc, null, r.cacheFile, r.nodeName);
+        }
+        if (r.link == null) {
+            throw new IllegalArgumentException("订阅缓存不可用，请更新订阅后重新选择节点");
+        }
+        try {
+            return new Plan(desc, ProxyLink.mihomoProviderContent(r.link)
+                    .getBytes(StandardCharsets.UTF_8), null, null);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("订阅节点不可用：" + e.getMessage());
+        }
+    }
+
     /** 持 LOCK 调用。flight 决定 target 与是否已被取代；成功新启动时标记 freshStart。 */
     private static String ensureLocked(ProxyStartSingleflight.Flight flight) {
         String target = flight.target;
@@ -232,20 +297,24 @@ public final class ProxyCore {
             return lastError;
         }
         if (target.equals(runningLink) && isRunning()) return null;
-        ProxyLink.Parsed parsed;
+        // 先停旧核心再校验新配置：新配置坏掉时本机口必须没人应答
+        // （fail-closed），不能让旧节点继续顶替出流量
+        stopLocked();
+        Plan plan;
         try {
-            parsed = ProxyLink.parse(target);
+            plan = prepare(target);
         } catch (IllegalArgumentException e) {
             lastError = e.getMessage();
-            diag("parse failed: " + lastError);
+            diag("core prepare failed: " + lastError);
             return lastError;
         }
-        stopLocked();
 
-        File bin = new File(appCtx.getApplicationInfo().nativeLibraryDir, "libxray.so");
-        File dir = new File(appCtx.getFilesDir(), "proxy");
-        File cfg = new File(dir, "xray.json");
-        diag("core start " + parsed.describe()
+        String nativeDir = appCtx.getApplicationInfo().nativeLibraryDir;
+        File bin = new File(nativeDir, "libmihomo.so");
+        File proxyDir = new File(appCtx.getFilesDir(), "proxy");
+        File dir = new File(proxyDir, "mihomo");
+        File cfg = new File(dir, "config.yaml");
+        diag("core start " + plan.desc
                 + " abi=" + (Build.SUPPORTED_ABIS.length > 0 ? Build.SUPPORTED_ABIS[0] : "?")
                 + " bin=" + bin.getAbsolutePath()
                 + " exists=" + bin.exists() + " canExecute=" + bin.canExecute()
@@ -262,56 +331,62 @@ public final class ProxyCore {
             return lastError;
         }
 
-        // 应用被杀后残留的自有核心会占 1082/1083，先清掉再等端口释放
-        killStaleCores(bin.getAbsolutePath());
+        // 应用被杀后残留的自有核心会占 1081/19090（覆盖安装后旧 Xray
+        // 残留同理），先清掉再等端口释放；mihomo 端口被占不退出，
+        // 不查这步会假就绪/白等超时
+        killStaleCores(bin.getAbsolutePath(),
+                new File(nativeDir, "libxray.so").getAbsolutePath());
         List<Integer> busy = waitPortsFree(PORT_FREE_WAIT_MS);
         if (!busy.isEmpty()) {
             lastError = failureSummary(null, false, busy);
-            diag("core start failed: ports busy " + busy + " " + parsed.describe());
+            diag("core start failed: ports busy " + busy + " " + plan.desc);
             return lastError;
         }
 
         try {
+            // 工作目录每次重建：核心的 cache.db/旧 provider 不跨配置残留；
+            // Xray 时代的配置含凭据，一并删掉
+            deleteTree(dir);
+            //noinspection ResultOfMethodCallIgnored
+            new File(proxyDir, "xray.json").delete();
             //noinspection ResultOfMethodCallIgnored
             dir.mkdirs();
             File tmp = new File(dir, "tmp");
             //noinspection ResultOfMethodCallIgnored
             tmp.mkdirs();
-            String json = ProxyLink.xrayConfig(parsed, SOCKS_PORT, HTTP_PORT).toString();
-            try (FileOutputStream out = new FileOutputStream(cfg)) {
-                out.write(json.getBytes(StandardCharsets.UTF_8));
-            }
-            // 配置含凭据：私有目录之外再收紧文件权限
-            //noinspection ResultOfMethodCallIgnored
-            cfg.setReadable(false, false);
-            //noinspection ResultOfMethodCallIgnored
-            cfg.setReadable(true, true);
-            //noinspection ResultOfMethodCallIgnored
-            cfg.setWritable(false, false);
-            //noinspection ResultOfMethodCallIgnored
-            cfg.setWritable(true, true);
 
-            // 先起 mixed：1081 被占在这里明确报错，不会留下一个没入口的核心
-            try {
-                mixed.start();
-            } catch (IOException e) {
-                lastError = "本机入口端口 " + MIXED_PORT + " 启动失败（"
-                        + e.getClass().getSimpleName() + "，可能被其他应用占用）";
-                diag("mixed start failed port=" + MIXED_PORT + " "
-                        + e.getClass().getSimpleName() + " " + redactCoreLine(e.getMessage()));
-                return lastError;
+            // provider 路径固定在工作目录内（配置里写 ./provider.data），
+            // 订阅缓存是复制进来而不是引用原路径：核心对工作目录外的
+            // provider 路径有安全检查，且原缓存不该被核心改动
+            File provider = new File(dir, MihomoConfig.PROVIDER_FILE);
+            if (!provider.getCanonicalPath()
+                    .startsWith(dir.getCanonicalPath() + File.separator)) {
+                throw new IOException("provider path escapes work dir");
             }
+            if (plan.copyFrom != null) {
+                Files.copy(plan.copyFrom.toPath(), provider.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING);
+            } else {
+                try (FileOutputStream out = new FileOutputStream(provider)) {
+                    out.write(plan.provider);
+                }
+            }
+            String secret = randomSecret();
+            try (FileOutputStream out = new FileOutputStream(cfg)) {
+                out.write(MihomoConfig.configYaml(secret, MIXED_PORT, CONTROLLER_PORT)
+                        .getBytes(StandardCharsets.UTF_8));
+            }
+            // 配置含控制器 secret、provider 含节点凭据：私有目录外再收紧
+            restrict(cfg);
+            restrict(provider);
 
             if (!SINGLEFLIGHT.isCurrent(flight)) {
-                // 清残留/等端口期间被取代：别再 spawn，mixed 一并清掉
-                stopLocked();
-                diag("core start superseded " + parsed.describe());
+                diag("core start superseded " + plan.desc);
                 return SUPERSEDED_ERROR;
             }
-            ProcessBuilder pb = new ProcessBuilder(
-                    bin.getAbsolutePath(), "run", "-c", cfg.getAbsolutePath());
+            ProcessBuilder pb = new ProcessBuilder(bin.getAbsolutePath(),
+                    "-d", dir.getAbsolutePath(), "-f", cfg.getAbsolutePath());
             pb.directory(dir);
-            pb.environment().put("XRAY_LOCATION_ASSET", dir.getAbsolutePath());
             // Android 应用进程环境没有 TMPDIR/HOME，Go 运行时需要可写目录
             pb.environment().put("TMPDIR", tmp.getAbsolutePath());
             pb.environment().put("HOME", appCtx.getFilesDir().getAbsolutePath());
@@ -326,47 +401,198 @@ public final class ProxyCore {
             drainOutput(p, tail);
 
             long start = System.currentTimeMillis();
-            boolean ready = waitUntil(START_TIMEOUT_MS, 100,
-                    () -> portOpen(SOCKS_PORT) && portOpen(HTTP_PORT),
-                    () -> !SINGLEFLIGHT.isCurrent(flight) || !p.isAlive());
+            String providerJson = null;
+            List<String> nodes = new ArrayList<>();
+            long controllerUpAt = 0;
+            String fatal = null;
+            while (System.currentTimeMillis() - start < START_TIMEOUT_MS) {
+                if (!SINGLEFLIGHT.isCurrent(flight) || !p.isAlive()) break;
+                String version = api(secret, "GET", "/version", null);
+                if (version != null) {
+                    if (controllerUpAt == 0) controllerUpAt = System.currentTimeMillis();
+                    String json = api(secret, "GET",
+                            "/providers/proxies/" + MihomoConfig.PROVIDER, null);
+                    List<String> found = MihomoConfig.nodeNames(json);
+                    if (!found.isEmpty() && portOpen(MIXED_PORT)) {
+                        providerJson = json;
+                        nodes = found;
+                        break;
+                    }
+                    // file provider 启动时同步加载：控制器起来几秒还没
+                    // 节点 = 核心不接受这份节点（协议/参数问题），别等满
+                    if (found.isEmpty()
+                            && System.currentTimeMillis() - controllerUpAt > 3000) {
+                        fatal = "核心没有接受任何节点（链接协议或参数不被支持）";
+                        break;
+                    }
+                }
+                sleepQuietly(100);
+            }
             long ms = System.currentTimeMillis() - start;
 
             if (!SINGLEFLIGHT.isCurrent(flight)) {
                 if (process == p) stopLocked();
-                diag("core start superseded " + parsed.describe());
+                diag("core start superseded " + plan.desc);
                 return SUPERSEDED_ERROR; // 不设 lastError：取代不是失败
             }
-            if (ready && p.isAlive()) {
-                runningLink = target;
-                lastError = null;
-                flight.freshStart = true;
-                diag("core up " + parsed.describe() + " ms=" + ms
-                        + " ports " + portHealth());
-                return null;
+            if (fatal == null && !nodes.isEmpty() && p.isAlive()) {
+                String selected = plan.wantedNode != null ? plan.wantedNode
+                        : nodes.contains(ProxyLink.NODE_NAME)
+                                ? ProxyLink.NODE_NAME : nodes.get(0);
+                if (!nodes.contains(selected)) {
+                    // 订阅 YAML 里解析层看得到、核心却没收下这个节点
+                    fatal = "订阅节点未被核心接受，请更新订阅后重新选择节点";
+                } else {
+                    String put = api(secret, "PUT",
+                            "/proxies/" + MihomoConfig.GROUP,
+                            MihomoConfig.selectBody(selected));
+                    String now = null;
+                    String group = api(secret, "GET",
+                            "/proxies/" + MihomoConfig.GROUP, null);
+                    if (group != null) {
+                        try {
+                            now = new JSONObject(group).optString("now", null);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    if (put == null || !selected.equals(now)) {
+                        fatal = "核心选节点失败，请重试";
+                    } else if (!SINGLEFLIGHT.isCurrent(flight)) {
+                        if (process == p) stopLocked();
+                        diag("core start superseded " + plan.desc);
+                        return SUPERSEDED_ERROR;
+                    } else {
+                        selectedUdp = MihomoConfig.nodeUdp(providerJson, selected);
+                        runningLink = target;
+                        lastError = null;
+                        flight.freshStart = true;
+                        diag("core up " + plan.desc + " ms=" + ms
+                                + " nodes=" + nodes.size() + " udp=" + selectedUdp
+                                + " ports " + portHealth());
+                        return null;
+                    }
+                }
             }
 
             Integer exit = p.isAlive() ? null : p.exitValue();
-            boolean timedOut = p.isAlive();
             if (exit != null) sleepQuietly(300); // 等输出线程把尾部收完
-            String summary = failureSummary(exit, timedOut, new ArrayList<>());
-            diag("core start failed " + parsed.describe() + " ms=" + ms
+            diag("core start failed " + plan.desc + " ms=" + ms
                     + " exit=" + (exit == null ? "alive" : exit)
-                    + " timedOut=" + timedOut + " ports " + portHealth());
+                    + " nodes=" + nodes.size() + " ports " + portHealth());
             for (String line : tail.snapshot()) {
                 diag("core out: " + line);
             }
-            // 优先最后一行真正的 Failed 原因，别被版本横幅占掉预算
-            String tailText = tail.failure(600);
-            lastError = summary + (tailText.isEmpty() ? "" : "：" + tailText);
+            if (fatal != null) {
+                lastError = fatal;
+            } else {
+                String summary = failureSummary(exit, p.isAlive(), new ArrayList<>());
+                String tailText = tail.failure(600);
+                lastError = summary + (tailText.isEmpty() ? "" : "：" + tailText);
+            }
             stopLocked();
             return lastError;
         } catch (Exception e) {
             stopLocked();
             lastError = "核心启动异常：" + e.getClass().getSimpleName()
                     + (e.getMessage() == null ? "" : " " + redactCoreLine(e.getMessage()));
-            diag("start exception " + parsed.describe() + " " + lastError);
+            diag("start exception " + plan.desc + " " + lastError);
             return lastError;
         }
+    }
+
+    /**
+     * 控制器 API 一次请求（回环、Bearer secret、短超时、明确不走代理）。
+     * 成功（2xx）返回响应体（204 为空串），其余/异常返回 null；
+     * secret 与请求体绝不打日志。
+     */
+    private static String api(String secret, String method, String path, String body) {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(
+                    "http://127.0.0.1:" + CONTROLLER_PORT + path)
+                    .openConnection(Proxy.NO_PROXY);
+            c.setRequestMethod(method);
+            c.setConnectTimeout(800);
+            c.setReadTimeout(1500);
+            c.setRequestProperty("Authorization", "Bearer " + secret);
+            if (body != null) {
+                c.setDoOutput(true);
+                c.setRequestProperty("Content-Type", "application/json");
+                try (OutputStream out = c.getOutputStream()) {
+                    out.write(body.getBytes(StandardCharsets.UTF_8));
+                }
+            }
+            int code = c.getResponseCode();
+            if (code < 200 || code >= 300) return null;
+            try (InputStream in = c.getInputStream()) {
+                // InputStream.readAllBytes 是 API 33，本应用 minSdk 29
+                java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+                byte[] chunk = new byte[8192];
+                int n;
+                while ((n = in.read(chunk)) >= 0) buf.write(chunk, 0, n);
+                return new String(buf.toByteArray(), StandardCharsets.UTF_8);
+            }
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    private static String randomSecret() {
+        byte[] bytes = new byte[24];
+        new SecureRandom().nextBytes(bytes);
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) sb.append(String.format(Locale.ROOT, "%02x", b));
+        return sb.toString();
+    }
+
+    private static void restrict(File f) {
+        //noinspection ResultOfMethodCallIgnored
+        f.setReadable(false, false);
+        //noinspection ResultOfMethodCallIgnored
+        f.setReadable(true, true);
+        //noinspection ResultOfMethodCallIgnored
+        f.setWritable(false, false);
+        //noinspection ResultOfMethodCallIgnored
+        f.setWritable(true, true);
+    }
+
+    /** 删核心工作目录（只删自己建的固定目录，符号链接不跟随深入）。 */
+    private static void deleteTree(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory() && !Files.isSymbolicLink(f.toPath())) {
+            File[] children = f.listFiles();
+            if (children != null) {
+                for (File child : children) deleteTree(child);
+            }
+        }
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
+    }
+
+    /** target 是否是这个订阅的节点引用（畸形引用/单链接都不是）。 */
+    static boolean isSubscriptionTarget(String target, long subscriptionId) {
+        SubscriptionRef ref = SubscriptionRef.parse(target);
+        return ref != null && ref.subscriptionId == subscriptionId;
+    }
+
+    /**
+     * 订阅更新成功后调用（后台线程）：核心正跑、或正在启动这个订阅的
+     * 节点时必须真重启——引用字符串没变，ensure 的「已在运行/同配置
+     * 合并」快捷会让核心继续吃旧缓存。先 stop（取代 in-flight、等旧
+     * 进程退出）再 ensureAsync 同一引用重读新缓存；节点已消失时
+     * prepare 报错且核心保持停止（fail-closed，不拿旧节点顶替）。
+     * 正在启动的是别的配置时不插手，它本来就会换掉旧核心。
+     */
+    public static void restartIfSubscriptionRefreshed(long subscriptionId) {
+        String inFlight = SINGLEFLIGHT.currentTarget();
+        String target = inFlight != null ? inFlight
+                : isRunning() ? runningLink : null;
+        if (!isSubscriptionTarget(target, subscriptionId)) return;
+        diag("core restart after subscription refresh id=" + subscriptionId);
+        stop();
+        ensureAsync(target);
     }
 
     public static void stop() {
@@ -397,10 +623,10 @@ public final class ProxyCore {
 
     /** 持 LOCK 调用；不碰单飞状态（ensure 内部重启也走这里）。 */
     private static void stopLocked() {
-        mixed.stop();
         Process p = process;
         process = null;
         runningLink = null;
+        selectedUdp = null;
         if (p != null) {
             p.destroy();
             try {
@@ -416,11 +642,11 @@ public final class ProxyCore {
     }
 
     /**
-     * 杀残留的自有核心进程：应用进程被系统杀掉时 Xray 子进程可能活着
-     * 继续占 1082/1083。Android 上 /proc 同 uid 可见，按 cmdline 里的
-     * 二进制完整路径认，只动自己的核心。
+     * 杀残留的自有核心进程：应用进程被系统杀掉时核心子进程可能活着
+     * 继续占 1081/19090，覆盖安装后旧 Xray 残留也一样。Android 上
+     * /proc 同 uid 可见，按 cmdline 里的二进制完整路径认，只动自己的。
      */
-    private static void killStaleCores(String binPath) {
+    private static void killStaleCores(String... binPaths) {
         List<Integer> pids = new ArrayList<>();
         try {
             File[] entries = new File("/proc").listFiles();
@@ -436,7 +662,12 @@ public final class ProxyCore {
                 try {
                     String cmd = new String(Files.readAllBytes(
                             new File(e, "cmdline").toPath()), StandardCharsets.UTF_8);
-                    if (cmd.contains(binPath)) pids.add(pid);
+                    for (String binPath : binPaths) {
+                        if (cmd.contains(binPath)) {
+                            pids.add(pid);
+                            break;
+                        }
+                    }
                 } catch (Exception ignored) {
                     // 别的进程读不到/刚退出，跳过
                 }
@@ -464,9 +695,10 @@ public final class ProxyCore {
         sleepQuietly(200);
     }
 
-    /** 等三端口都可 bind，返回超时后仍被占的端口（空 = 全空闲）。 */
+    /** 等 mixed/控制器端口都可 bind，返回超时后仍被占的（空 = 全空闲）。
+     *  mihomo 端口被占不退出、只打日志，所以这步不能省。 */
     private static List<Integer> waitPortsFree(long timeoutMs) {
-        int[] ports = {MIXED_PORT, SOCKS_PORT, HTTP_PORT};
+        int[] ports = {MIXED_PORT, CONTROLLER_PORT};
         long deadline = System.currentTimeMillis() + timeoutMs;
         while (true) {
             List<Integer> busy = new ArrayList<>();
@@ -499,8 +731,7 @@ public final class ProxyCore {
 
     private static String portHealth() {
         return MIXED_PORT + "=" + (portOpen(MIXED_PORT) ? "ok" : "fail")
-                + " " + SOCKS_PORT + "=" + (portOpen(SOCKS_PORT) ? "ok" : "fail")
-                + " " + HTTP_PORT + "=" + (portOpen(HTTP_PORT) ? "ok" : "fail");
+                + " " + CONTROLLER_PORT + "=" + (portOpen(CONTROLLER_PORT) ? "ok" : "fail");
     }
 
     /** 核心输出脱敏后进尾部缓冲；不拿 LOCK，ensure 等待期间也能写。 */
@@ -514,7 +745,7 @@ public final class ProxyCore {
                 }
             } catch (Exception ignored) {
             }
-        }, "xray-out");
+        }, "mihomo-out");
         t.setDaemon(true);
         t.start();
     }
@@ -531,9 +762,11 @@ public final class ProxyCore {
 
     private static final String SECRET_KEYS =
             "id|pass|password|user|username|publicKey|privateKey|shortId|pbk|sid"
-                    + "|uuid|token|secret|auth|spiderX";
+                    + "|uuid|token|secret|auth|spiderX|obfs-password|private-key"
+                    + "|public-key|short-id|psk|pre-shared-key";
     private static final Pattern P_LINK =
-            Pattern.compile("(?i)(vless|vmess)://\\S+");
+            Pattern.compile("(?i)(vless|vmess|ss|ssr|trojan|hysteria2?|hy2|tuic|anytls)://\\S+");
+    private static final Pattern P_BEARER = Pattern.compile("(?i)bearer\\s+\\S+");
     private static final Pattern P_QUERY = Pattern.compile("\\?\\S+");
     private static final Pattern P_USERINFO =
             Pattern.compile("(?i)([a-z][a-z0-9+.-]*://)[^\\s/@]+@");
@@ -547,15 +780,17 @@ public final class ProxyCore {
             Pattern.compile("[A-Za-z0-9+/=_-]{24,}");
 
     /**
-     * 核心输出一行脱敏：Xray 错误可能回显配置字段，所以 UUID、userinfo、
-     * vless/vmess 整段、query、敏感键值、长 base64/hex 串全去掉；
-     * 时间戳、127.0.0.1:1082、address already in use 这类排查信息保留。
+     * 核心输出一行脱敏：mihomo 转换失败会把整条链接打进 warning，错误
+     * 也可能回显配置字段，所以 UUID、userinfo、全部核心协议链接整段、
+     * Bearer、query、敏感键值、长 base64/hex 串全去掉；
+     * 时间戳、127.0.0.1:1081、address already in use 这类排查信息保留。
      * 日志在公共目录，宁可多删。
      */
     static String redactCoreLine(String line) {
         if (line == null) return "";
         String s = line;
         s = P_LINK.matcher(s).replaceAll("$1://***");
+        s = P_BEARER.matcher(s).replaceAll("Bearer ***");
         s = P_QUERY.matcher(s).replaceAll("?***");
         s = P_USERINFO.matcher(s).replaceAll("$1***@");
         s = P_UUID.matcher(s).replaceAll("***");
@@ -673,6 +908,26 @@ public final class ProxyCore {
                     START_TIMEOUT_MS / 1000);
         }
         return "核心启动失败";
+    }
+
+    /** 订阅引用不可用时的可读原因；OK/非订阅返回 null。 */
+    static String subscriptionError(SubscriptionStore.RefStatus status) {
+        if (status == null) return "订阅引用无效，请重新选择节点";
+        switch (status) {
+            case OK:
+            case NOT_SUBSCRIPTION:
+                return null;
+            case MALFORMED:
+                return "订阅引用无效，请重新选择节点";
+            case SUBSCRIPTION_MISSING:
+                return "订阅已删除，请重新选择节点";
+            case NO_CACHE:
+                return "订阅还没有缓存，请先更新订阅";
+            case NODE_MISSING:
+                return "订阅节点已不存在，请更新订阅后重新选择节点";
+            default:
+                return "订阅不可用，请重新选择节点";
+        }
     }
 
     /**

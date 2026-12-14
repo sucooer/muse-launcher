@@ -2,6 +2,7 @@ package com.seekstars.muselauncher;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -9,260 +10,139 @@ import org.json.JSONObject;
 import org.junit.Test;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Base64;
 
+/** ProxyLink + MihomoConfig 纯逻辑：校验、脱敏、规范化与配置骨架。协议本体由 mihomo 解析。 */
 public class ProxyLinkTest {
+    private static final String UUID = "11111111-2222-4333-8444-555555555555";
+    private static String b64(String s) { return Base64.getEncoder().encodeToString(s.getBytes(StandardCharsets.UTF_8)); }
+    private static String b64u(String s) { return Base64.getUrlEncoder().withoutPadding().encodeToString(s.getBytes(StandardCharsets.UTF_8)); }
 
-    private static final String UUID = "11111111-2222-3333-4444-555555555555";
-
-    private static JSONObject server(ProxyLink.Parsed p) throws Exception {
-        return p.outbound.getJSONObject("settings").getJSONArray("servers").getJSONObject(0);
-    }
-
-    private static JSONObject vnextUser(ProxyLink.Parsed p) throws Exception {
-        return p.outbound.getJSONObject("settings").getJSONArray("vnext")
-                .getJSONObject(0).getJSONArray("users").getJSONObject(0);
-    }
-
-    @Test
-    public void plainAndAuthHttp() throws Exception {
-        ProxyLink.Parsed plain = ProxyLink.parse("http://127.0.0.1:7890");
-        assertEquals("http", plain.outbound.getString("protocol"));
-        assertFalse(plain.hasAuth);
-        assertFalse(server(plain).has("users"));
-
-        // 密码里有百分号编码的 @ 与 :
-        ProxyLink.Parsed auth = ProxyLink.parse("http://user:p%40ss%3A1@proxy.example.com:8080");
-        assertTrue(auth.hasAuth);
-        JSONObject u = server(auth).getJSONArray("users").getJSONObject(0);
-        assertEquals("user", u.getString("user"));
-        assertEquals("p@ss:1", u.getString("pass"));
-        assertEquals("http://proxy.example.com:8080", auth.describe());
-    }
-
-    @Test
-    public void httpsAndSocks5Auth() throws Exception {
-        ProxyLink.Parsed https = ProxyLink.parse("https://u:p@secure.example.com:8443");
-        assertEquals("tls", https.outbound.getJSONObject("streamSettings").getString("security"));
-        assertEquals("secure.example.com", https.outbound.getJSONObject("streamSettings")
-                .getJSONObject("tlsSettings").getString("serverName"));
-
-        ProxyLink.Parsed s5 = ProxyLink.parse("socks5://u:p@10.0.0.2:1080");
-        assertEquals("socks", s5.outbound.getString("protocol"));
-        assertEquals("u", server(s5).getJSONArray("users").getJSONObject(0).getString("user"));
-    }
-
-    @Test
-    public void noSchemeAndIpv6() throws Exception {
+    @Test public void plainAuthAndDefaults() {
+        assertFalse(ProxyLink.parse("http://127.0.0.1:7890").hasAuth);
+        assertTrue(ProxyLink.parse("http://user:p%40ss%3A1@proxy.example.com:8080").hasAuth);
+        assertEquals(443, ProxyLink.parse("https://secure.example.com").port);
+        assertEquals(80, ProxyLink.parse("http://proxy.example.com").port);
         assertEquals("http", ProxyLink.parse("127.0.0.1:7890").scheme);
+        assertEquals("socks5", ProxyLink.parse("socks://u:p@10.0.0.2:1080").scheme);
         ProxyLink.Parsed v6 = ProxyLink.parse("socks5://u:p@[2001:db8::1]:1080");
         assertEquals("2001:db8::1", v6.host);
         assertEquals("socks5://[2001:db8::1]:1080", v6.describe());
+        assertEquals("http://h.example.com:8080", ProxyLink.parse("http://u:p@h.example.com:8080#香港 节点").describe());
     }
 
-    @Test
-    public void vlessReality() throws Exception {
-        ProxyLink.Parsed p = ProxyLink.parse("vless://" + UUID
-                + "@reality.example.com:443?encryption=none&flow=xtls-rprx-vision"
-                + "&security=reality&sni=www.microsoft.com&fp=chrome&pbk=FAKE_PUBLIC_KEY"
-                + "&sid=abcd&spx=%2F&type=tcp#node");
-        assertEquals("vless", p.outbound.getString("protocol"));
-        assertEquals("xtls-rprx-vision", vnextUser(p).getString("flow"));
-        JSONObject r = p.outbound.getJSONObject("streamSettings").getJSONObject("realitySettings");
-        assertEquals("FAKE_PUBLIC_KEY", r.getString("publicKey"));
-        assertEquals("www.microsoft.com", r.getString("serverName"));
-        assertEquals("abcd", r.getString("shortId"));
-        assertFalse(p.describe().contains(UUID));
-    }
-
-    @Test
-    public void vlessWsGrpcHttpupgrade() throws Exception {
-        ProxyLink.Parsed ws = ProxyLink.parse("vless://" + UUID
-                + "@ws.example.com:443?type=ws&security=tls&host=cdn.example.com&path=%2Fws%3Fed%3D2048&sni=ws.example.com");
-        JSONObject ss = ws.outbound.getJSONObject("streamSettings");
-        assertEquals("ws", ss.getString("network"));
-        assertEquals("/ws?ed=2048", ss.getJSONObject("wsSettings").getString("path"));
-        assertEquals("cdn.example.com", ss.getJSONObject("wsSettings").getString("host"));
-
-        ProxyLink.Parsed grpc = ProxyLink.parse("vless://" + UUID
-                + "@g.example.com:443?type=grpc&security=tls&serviceName=gun&mode=multi");
-        JSONObject g = grpc.outbound.getJSONObject("streamSettings").getJSONObject("grpcSettings");
-        assertEquals("gun", g.getString("serviceName"));
-        assertTrue(g.getBoolean("multiMode"));
-
-        ProxyLink.Parsed hu = ProxyLink.parse("vless://" + UUID
-                + "@h.example.com:443?type=httpupgrade&security=tls&host=h.example.com&path=%2Fup");
-        assertEquals("/up", hu.outbound.getJSONObject("streamSettings")
-                .getJSONObject("httpupgradeSettings").getString("path"));
-    }
-
-    @Test
-    public void vmessWsTls() throws Exception {
-        String json = "{\"v\":\"2\",\"ps\":\"n\",\"add\":\"vm.example.com\",\"port\":\"443\","
-                + "\"id\":\"" + UUID + "\",\"aid\":\"0\",\"scy\":\"auto\",\"net\":\"ws\","
-                + "\"type\":\"none\",\"host\":\"cdn.example.com\",\"path\":\"/vm\","
-                + "\"tls\":\"tls\",\"sni\":\"vm.example.com\"}";
-        String link = "vmess://" + Base64.getEncoder()
-                .encodeToString(json.getBytes(StandardCharsets.UTF_8));
-        ProxyLink.Parsed p = ProxyLink.parse(link);
-        assertEquals("vmess", p.outbound.getString("protocol"));
-        assertEquals(443, p.port);
-        JSONObject ss = p.outbound.getJSONObject("streamSettings");
-        assertEquals("tls", ss.getString("security"));
-        assertEquals("/vm", ss.getJSONObject("wsSettings").getString("path"));
-        assertFalse(ProxyLink.redacted(link).contains(UUID));
-    }
-
-    @Test
-    public void badLinks() {
-        String[] bad = {"", "socks5://host", "http://host:99999", "socks4://h:1080",
-                "trojan://p@h:443", "vless://@h:443?type=tcp",
-                "vless://" + UUID + "@h:443?security=reality&type=tcp",
-                "vless://" + UUID + "@h:443?type=kcp",
-                "vmess://!!!notbase64json"};
-        for (String b : bad) {
-            try {
-                ProxyLink.parse(b);
-                fail("should reject: " + ProxyLink.redacted(b));
-            } catch (IllegalArgumentException expected) {
-                assertFalse(expected.getMessage().contains(UUID));
-            }
+    @Test public void coreSchemesParseAndRedact() {
+        String[] links = {
+            "vless://" + UUID + "@a.example.com:443?security=reality&pbk=FAKEKEY&sid=ab#n",
+            "trojan://synthpass@a.example.com:443?sni=a.example.com#n",
+            "hysteria2://synthpass@a.example.com:443?sni=a.example.com&insecure=1#n",
+            "hy2://synthpass@a.example.com:443#n",
+            "hysteria://a.example.com:443?auth=synthpass&peer=a.example.com&up=10&down=50#n",
+            "tuic://" + UUID + ":synthpass@a.example.com:443?sni=a.example.com#n",
+            "anytls://synthpass@a.example.com:443?sni=a.example.com#n",
+            "ss://" + b64u("aes-128-gcm:synthpass") + "@a.example.com:8388#n",
+            "ss://" + b64("aes-128-gcm:synthpass@a.example.com:8388") + "#n",
+            "ssr://" + b64u("a.example.com:8388:origin:aes-128-cfb:plain:" + b64u("synthpass") + "/?remarks=" + b64u("N")),
+        };
+        for (String link : links) {
+            assertTrue(ProxyLink.needsCore(link));
+            ProxyLink.Parsed p = ProxyLink.parse(link);
+            assertEquals("a.example.com", p.host);
+            assertFalse(p.describe().contains("synthpass"));
+            assertFalse(p.describe().contains(UUID));
+            assertFalse(ProxyLink.redacted(link).contains("synthpass"));
         }
     }
 
-    @Test
-    public void needsCoreAndRedaction() {
-        assertFalse(ProxyLink.needsCore(""));
+    @Test public void vmessBothForms() throws Exception {
+        String json = "{\"v\":\"2\",\"ps\":\"香港 01\",\"add\":\"vm.example.com\",\"port\":\"443\",\"id\":\"" + UUID + "\",\"aid\":\"0\",\"net\":\"ws\",\"tls\":\"tls\"}";
+        String link = "vmess://" + b64(json);
+        assertEquals("vmess://vm.example.com:443", ProxyLink.parse(link).describe());
+        String out = ProxyLink.mihomoProviderContent(link).trim();
+        JSONObject d = new JSONObject(new String(Base64.getDecoder().decode(out.substring(8)), StandardCharsets.UTF_8));
+        assertEquals("NODE", d.getString("ps"));
+        assertEquals(UUID, d.getString("id"));
+        String aead = "vmess://" + UUID + "@vm.example.com:443?security=tls&type=ws#备注";
+        assertEquals(443, ProxyLink.parse(aead).port);
+        assertTrue(ProxyLink.mihomoProviderContent(aead).trim().endsWith("#NODE"));
+    }
+
+    @Test public void badLinks() {
+        String[] bad = {"", "socks5://host", "http://host:99999", "socks4://h:1080",
+            "unknownscheme://p@h:443", "vless://@h:443?type=tcp", "vless://" + UUID + "@h?type=tcp",
+            "vmess://!!!notbase64json", "ss://" + b64("no-at-sign-here"), "sub://abc", "sub://0/x"};
+        for (String b : bad) {
+            try { ProxyLink.parse(b); fail("should reject: " + ProxyLink.redacted(b)); }
+            catch (IllegalArgumentException e) { assertFalse(e.getMessage().contains(UUID)); }
+        }
+    }
+
+    @Test public void needsCoreAndRedaction() {
+        assertFalse(ProxyLink.needsCore("")); assertFalse(ProxyLink.needsCore(null));
         assertFalse(ProxyLink.needsCore("http://127.0.0.1:7890"));
         assertFalse(ProxyLink.needsCore("socks5://127.0.0.1:7891"));
+        assertFalse(ProxyLink.needsCore("socks4://h:1080"));
+        assertFalse(ProxyLink.needsCore("unknownscheme://u:p@h:1"));
         assertTrue(ProxyLink.needsCore("http://u:p@h:8080"));
         assertTrue(ProxyLink.needsCore("u:p@h:8080"));
-        assertTrue(ProxyLink.needsCore("socks5://u:p@h:1080"));
         assertTrue(ProxyLink.needsCore("https://h:8443"));
-        assertTrue(ProxyLink.needsCore("vless://" + UUID + "@h:443"));
+        assertTrue(ProxyLink.needsCore(SubscriptionRef.encode(3, "香港 01")));
+        assertTrue(ProxyLink.needsCore("sub://broken"));
         assertEquals("(direct)", ProxyLink.redacted(""));
+        assertEquals("(invalid)", ProxyLink.redacted("sub://broken"));
+        assertEquals("订阅节点 · 香港 01", ProxyLink.redacted(SubscriptionRef.encode(3, "香港 01")));
         assertFalse(ProxyLink.redacted("http://u:secretpw@h.example.com:8080").contains("secretpw"));
     }
 
-    @Test
-    public void xrayConfigInbounds() throws Exception {
-        JSONObject cfg = ProxyLink.xrayConfig(
-                ProxyLink.parse("socks5://u:p@h.example.com:1080"), 1082, 1083);
-        assertEquals(2, cfg.getJSONArray("inbounds").length());
-        assertEquals(1082, cfg.getJSONArray("inbounds").getJSONObject(0).getInt("port"));
-        assertEquals(1083, cfg.getJSONArray("inbounds").getJSONObject(1).getInt("port"));
-        assertEquals("proxy", cfg.getJSONArray("outbounds").getJSONObject(0).getString("tag"));
-    }
-    @Test
-    public void vlessQueryKeysCaseInsensitive() throws Exception {
-        String link = "vless://" + UUID + "@a.example.com:443?Security=Reality&SNI=sni.example.com&PBK=FAKE_PUBLIC_KEY&Type=TCP#node";
-        ProxyLink.Parsed p = ProxyLink.parse(link);
-        JSONObject ss = p.outbound.getJSONObject("streamSettings");
-        assertEquals("reality", ss.getString("security"));
-        JSONObject rs = ss.getJSONObject("realitySettings");
-        assertEquals("sni.example.com", rs.getString("serverName"));
-        assertEquals("FAKE_PUBLIC_KEY", rs.getString("publicKey"));
-        assertEquals("tcp", ss.getString("network"));
+    @Test public void simpleProxyYamlKeepsCredentialsExact() {
+        String yaml = ProxyLink.mihomoProviderContent("socks5://user:p%40ss%3A1@10.0.0.2:1080#备注");
+        assertTrue(yaml.contains("type: socks5")); assertTrue(yaml.contains("name: NODE"));
+        assertTrue(yaml.contains("username: \"user\""));
+        assertTrue(yaml.contains("password: \"p@ss:1\"")); // URI 转换会丢含 ':' 密码，YAML 保真
+        assertTrue(yaml.contains("udp: true"));
+        String legacy = ProxyLink.mihomoProviderContent("user:pass@proxy.example.com:8080");
+        assertTrue(legacy.contains("type: http")); assertTrue(legacy.contains("server: \"proxy.example.com\""));
+        String https = ProxyLink.mihomoProviderContent("https://u:p@secure.example.com:8443");
+        assertTrue(https.contains("tls: true")); assertTrue(https.contains("sni: \"secure.example.com\""));
+        assertFalse(https.contains("skip-cert-verify"));
+        assertFalse(ProxyLink.mihomoProviderContent("https://u:p@10.0.0.2:8443").contains("sni:"));
+        assertFalse(ProxyLink.mihomoProviderContent("http://127.0.0.1:7890").contains("username:"));
     }
 
-    @Test
-    public void vlessPbkImpliesRealityUnlessNone() throws Exception {
-        String withPbk = "vless://" + UUID + "@a.example.com:443?pbk=FAKE_PUBLIC_KEY&sni=sni.example.com#node";
-        ProxyLink.Parsed p1 = ProxyLink.parse(withPbk);
-        JSONObject ss1 = p1.outbound.getJSONObject("streamSettings");
-        assertEquals("reality", ss1.getString("security"));
-        assertTrue(ss1.has("realitySettings"));
-
-        String noneWithPbk = "vless://" + UUID + "@a.example.com:443?security=none&pbk=FAKE_PUBLIC_KEY#node";
-        ProxyLink.Parsed p2 = ProxyLink.parse(noneWithPbk);
-        JSONObject ss2 = p2.outbound.getJSONObject("streamSettings");
-        assertEquals("none", ss2.getString("security"));
-        assertFalse(ss2.has("realitySettings"));
+    @Test public void uriNormalizationRenamesNodeOnly() {
+        String v = "vless://" + UUID + "@a.example.com:443?security=none&type=tcp";
+        assertEquals(v + "#NODE\n", ProxyLink.mihomoProviderContent(v));
+        assertEquals(v + "#NODE\n", ProxyLink.mihomoProviderContent(v + "#香港 节点"));
+        String ssr = "ssr://" + b64u("a.example.com:8388:origin:aes-128-cfb:plain:c3ludGg/?remarks=QQ");
+        assertEquals(ssr + "\n", ProxyLink.mihomoProviderContent(ssr + "#x"));
+        // ss 旧式整串 base64（带 padding）重拼 SIP002，mihomo 才收
+        String legacy = ProxyLink.mihomoProviderContent("ss://" + b64("aes-128-gcm:synthpass@a.example.com:8388") + "#old");
+        assertEquals("ss://" + b64u("aes-128-gcm:synthpass") + "@a.example.com:8388#NODE\n", legacy);
+        try { ProxyLink.mihomoProviderContent(SubscriptionRef.encode(1, "n")); fail("sub must not normalize"); }
+        catch (IllegalArgumentException expected) { }
     }
 
-    @Test
-    public void vlessTlsAliasAndServerName() throws Exception {
-        String link = "vless://" + UUID + "@a.example.com:443?tls=1&serverName=cdn.example.com#node";
-        ProxyLink.Parsed p = ProxyLink.parse(link);
-        JSONObject ss = p.outbound.getJSONObject("streamSettings");
-        assertEquals("tls", ss.getString("security"));
-        JSONObject ts = ss.getJSONObject("tlsSettings");
-        assertEquals("cdn.example.com", ts.getString("serverName"));
+    @Test public void configYamlSkeleton() {
+        String y = MihomoConfig.configYaml("deadbeef", 1081, 19090);
+        for (String s : new String[]{"mixed-port: 1081\n","bind-address: 127.0.0.1\n","allow-lan: false\n",
+            "mode: rule\n","ipv6: false\n","external-controller: 127.0.0.1:19090\n","secret: \"deadbeef\"\n",
+            "dns:\n  enable: false\n","path: ./provider.data\n","health-check:\n      enable: false\n",
+            "override:\n      udp: true\n","use: [sub]\n","empty-fallback: REJECT\n",
+            "rules: [\"MATCH,SELECT\"]\n","store-selected: false\n"}) assertTrue(s, y.contains(s));
     }
 
-    @Test
-    public void vlessSplitHttpExtraAndPathOverride() throws Exception {
-        String extra = "%7B%22scMaxEachPostBytes%22%3A1000000%2C%22path%22%3A%22%2Ffromextra%22%7D";
-        String link = "vless://" + UUID + "@a.example.com:443?security=tls&type=splithttp&path=%2Fx&mode=auto&extra=" + extra + "#node";
-        ProxyLink.Parsed p = ProxyLink.parse(link);
-        JSONObject ss = p.outbound.getJSONObject("streamSettings");
-        assertEquals("xhttp", ss.getString("network"));
-        JSONObject xs = ss.getJSONObject("xhttpSettings");
-        assertEquals("/x", xs.getString("path"));
-        assertEquals("auto", xs.getString("mode"));
-        // extra 的字段直接并入 xhttpSettings，显式 path 覆盖 extra 里的 path
-        assertEquals(1000000, xs.getInt("scMaxEachPostBytes"));
-    }
-
-    @Test
-    public void vlessAllowInsecureAndPinnedCert() throws Exception {
-        String hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        String link = "vless://" + UUID + "@a.example.com:443?security=tls&allowInsecure=1&pcs=" + hex + "&vcn=name.example.com#node";
-        ProxyLink.Parsed p = ProxyLink.parse(link);
-        JSONObject ss = p.outbound.getJSONObject("streamSettings");
-        JSONObject ts = ss.getJSONObject("tlsSettings");
-        assertFalse(ts.has("allowInsecure"));
-        assertEquals(hex, ts.getString("pinnedPeerCertSha256"));
-        assertEquals("name.example.com", ts.getString("verifyPeerCertByName"));
-    }
-
-    @Test
-    public void vlessFragmentAndEncryption() throws Exception {
-        String link = "vless://" + UUID + "@a.example.com:443?security=tls&encryption=#我的 节点";
-        ProxyLink.Parsed p = ProxyLink.parse(link);
-        assertEquals("none", vnextUser(p).getString("encryption"));
-
-        String mlkem = "mlkem768x25519plus.native.0rtt.AbC123";
-        String link2 = "vless://" + UUID + "@a.example.com:443?security=tls&encryption=" + mlkem + "#node";
-        ProxyLink.Parsed p2 = ProxyLink.parse(link2);
-        assertEquals(mlkem, vnextUser(p2).getString("encryption"));
-    }
-
-    @Test
-    public void vlessGrpcAuthorityAndServiceName() throws Exception {
-        String link = "vless://" + UUID + "@a.example.com:443?security=tls&type=grpc&authority=grpc.example.com&serviceName=svc#node";
-        ProxyLink.Parsed p = ProxyLink.parse(link);
-        JSONObject ss = p.outbound.getJSONObject("streamSettings");
-        assertEquals("grpc", ss.getString("network"));
-        JSONObject gs = ss.getJSONObject("grpcSettings");
-        assertEquals("grpc.example.com", gs.getString("authority"));
-        assertEquals("svc", gs.getString("serviceName"));
-    }
-
-    @Test
-    public void vlessTcpHeaderHostList() throws Exception {
-        String link = "vless://" + UUID + "@a.example.com:443?security=tls&type=tcp&headerType=http&host=a.example.com,b.example.com#node";
-        ProxyLink.Parsed p = ProxyLink.parse(link);
-        JSONObject ss = p.outbound.getJSONObject("streamSettings");
-        assertEquals("tcp", ss.getString("network"));
-        JSONObject ts = ss.getJSONObject("tcpSettings");
-        JSONObject header = ts.getJSONObject("header");
-        assertEquals("http", header.getString("type"));
-        JSONObject request = header.getJSONObject("request");
-        org.json.JSONArray hosts = request.getJSONObject("headers").getJSONArray("Host");
-        assertEquals(2, hosts.length());
-        assertEquals("a.example.com", hosts.getString(0));
-        assertEquals("b.example.com", hosts.getString(1));
-    }
-
-    @Test
-    public void vlessWsPlain() throws Exception {
-        String link = "vless://" + UUID + "@a.example.com:80?security=none&type=ws&path=%2Fws#node";
-        ProxyLink.Parsed p = ProxyLink.parse(link);
-        JSONObject ss = p.outbound.getJSONObject("streamSettings");
-        assertEquals("none", ss.getString("security"));
-        assertEquals("ws", ss.getString("network"));
-        JSONObject ws = ss.getJSONObject("wsSettings");
-        assertEquals("/ws", ws.getString("path"));
+    @Test public void yamlQuoteAndApiJson() throws Exception {
+        assertEquals("\"a\\\"b\\\\c\\nd\"", MihomoConfig.yamlQuote("a\"b\\c\nd"));
+        assertEquals("\"香港\"", MihomoConfig.yamlQuote("香港"));
+        assertEquals("\"\"", MihomoConfig.yamlQuote(null));
+        String json = "{\"proxies\":[{\"name\":\"香港 01\",\"udp\":true},{\"name\":\"B\",\"udp\":false},{\"name\":\"\"},{}]}";
+        assertEquals(Arrays.asList("香港 01", "B"), MihomoConfig.nodeNames(json));
+        assertEquals(Boolean.TRUE, MihomoConfig.nodeUdp(json, "香港 01"));
+        assertEquals(Boolean.FALSE, MihomoConfig.nodeUdp(json, "B"));
+        assertNull(MihomoConfig.nodeUdp(json, "missing"));
+        assertTrue(MihomoConfig.nodeNames("not json").isEmpty());
+        assertTrue(MihomoConfig.nodeNames(null).isEmpty());
+        assertEquals("香港 01", new JSONObject(MihomoConfig.selectBody("香港 01")).getString("name"));
     }
 }

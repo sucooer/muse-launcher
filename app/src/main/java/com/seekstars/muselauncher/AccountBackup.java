@@ -47,8 +47,9 @@ public final class AccountBackup {
     }
 
     /**
-     * 去掉代理地址里的凭据，只留协议 + 主机 + 端口。vless/vmess 整条都算
-     * 凭据（vmess 的 base64 没有 @，旧判定会把完整链接漏进默认备份），
+     * 去掉代理地址里的凭据，只留协议 + 主机 + 端口。核心协议整条都算
+     * 凭据（vmess/ssr 的 base64、ss 旧式整串 base64 没有 @，旧判定会把
+     * 完整链接漏进默认备份），
      * 走 ProxyLink.redacted，解析不了就整条丢弃；其余去掉 user:pass@，
      * 并截掉 query/fragment（订阅 token 可能在里面）。
      */
@@ -56,10 +57,14 @@ public final class AccountBackup {
         if (proxy == null) return "";
         String s = proxy.trim();
         String lower = s.toLowerCase(java.util.Locale.ROOT);
-        if (lower.startsWith("vless://") || lower.startsWith("vmess://")) {
-            String redacted = ProxyLink.redacted(s);
-            return redacted.startsWith("(") ? "" : redacted;
+        for (String scheme : new String[]{"vless", "vmess", "ss", "ssr", "trojan",
+                "hysteria", "hysteria2", "hy2", "tuic", "anytls"}) {
+            if (lower.startsWith(scheme + "://")) {
+                String redacted = ProxyLink.redacted(s);
+                return redacted.startsWith("(") ? "" : redacted;
+            }
         }
+        // sub:// 引用不含凭据，原样保留（订阅本身不进备份，导入后会提示重选）
         int scheme = s.indexOf("://");
         int authorityStart = scheme >= 0 ? scheme + 3 : 0;
         int authorityEnd = s.length();

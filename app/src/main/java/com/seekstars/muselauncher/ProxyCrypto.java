@@ -141,8 +141,8 @@ public class ProxyCrypto {
     }
 
     /**
-     * 代理/订阅链接是否应按带凭据加密落盘：vless/vmess 一律算（vmess 的
-     * base64 通常没有 @，旧判定会漏掉明文落盘）；带非空 query 的 http(s)
+     * 代理/订阅链接是否应按带凭据加密落盘：核心协议一律算（vmess/ssr 的
+     * base64、ss 旧式整串 base64 都没有 @，只看 @ 会漏掉明文落盘）；带非空 query 的 http(s)
      * 也算（订阅 URL 的 token 常在 query 里，普通无认证代理没有 query，
      * 即使误加密也无害）；其余看 user:pass@ / user@。
      * 注意 token 在路径里的订阅 URL 这里认不出，订阅字段集成时应整条无条件加密。
@@ -152,7 +152,11 @@ public class ProxyCrypto {
         String s = proxy.trim();
         if (s.isEmpty()) return false;
         String lower = s.toLowerCase(Locale.ROOT);
-        if (lower.startsWith("vless://") || lower.startsWith("vmess://")) return true;
+        for (String scheme : new String[]{"vless", "vmess", "ss", "ssr", "trojan",
+                "hysteria", "hysteria2", "hy2", "tuic", "anytls"}) {
+            if (lower.startsWith(scheme + "://")) return true;
+        }
+        // sub:// 引用不含凭据（节点名已百分号编码、无 @），不加密
         int scheme = s.indexOf("://");
         if (scheme >= 0) {
             String name = lower.substring(0, scheme);

@@ -283,6 +283,20 @@
                     android:textSize="14sp" />
 
                 <TextView
+                    android:id="@+id/cfgProxyPickNode"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:background="@drawable/bg_editbtn"
+                    android:gravity="center"
+                    android:paddingTop="9dp"
+                    android:paddingBottom="9dp"
+                    android:text="@string/sub_pick_node"
+                    android:textColor="@color/btn_gray_text"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"

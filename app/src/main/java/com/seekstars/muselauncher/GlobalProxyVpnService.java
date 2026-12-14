@@ -18,7 +18,7 @@ import java.nio.charset.StandardCharsets;
 import hev.htproxy.TProxyService;
 
 /**
- * 全手机 VPN/TUN：VpnService 收包 -> hev-socks5-tunnel -> 核心 SOCKS5 口。
+ * 全手机 VPN/TUN：VpnService 收包 -> hev-socks5-tunnel -> 核心 mixed 口（mihomo mixed 同时收 SOCKS5/HTTP，SOCKS5 UDP 亦然）。
  * 本应用自身排除在 VPN 外（核心出站不能回环），应用内 WebView 仍走本机 mixed 口。
  * DNS 指向 1.1.1.1，查询包同样进 TUN 经代理出去，不走运营商 DNS。
  */
@@ -113,7 +113,9 @@ public class GlobalProxyVpnService extends VpnService {
             }
             if (!up) throw new IllegalStateException("hev not running");
             running = true;
-            ProxyCore.diag("vpn up " + ProxyLink.redacted(link));
+            // UDP 能否真走取决于节点（http 节点无 UDP）：记一条，排障时别猜
+            ProxyCore.diag("vpn up " + ProxyLink.redacted(link)
+                    + " nodeUdp=" + ProxyCore.selectedNodeUdp());
         } catch (Exception e) {
             ProxyCore.diag("vpn failed " + e.getClass().getSimpleName());
             shutdown();
@@ -133,7 +135,7 @@ public class GlobalProxyVpnService extends VpnService {
                 + "  ipv6: 'fc00::1'\n"
                 + "  icmp: 'off'\n"
                 + "socks5:\n"
-                + "  port: " + ProxyCore.SOCKS_PORT + "\n"
+                + "  port: " + ProxyCore.MIXED_PORT + "\n"
                 + "  address: 127.0.0.1\n"
                 + "  udp: 'udp'\n"
                 + "misc:\n"

@@ -59,6 +59,9 @@ public class AccountConfigActivity extends AppCompatActivity {
     private TextView detectBtn;
     private TextView testBtn;
     private TextView testStatus;
+    /** 订阅数据层 + 代理输入框状态：订阅节点显示人话，手改输入框即按单链接 */
+    private SubscriptionStore subscriptions;
+    private SubscriptionUi.ProxyField proxyField;
 
     /** 头像图片草稿：选择后仅驻内存预览，点保存才写盘（失败/取消不污染正在使用的配置） */
     private byte[] pendingPng;
@@ -125,6 +128,18 @@ public class AccountConfigActivity extends AppCompatActivity {
         detectBtn = findViewById(R.id.cfgProxyDetect);
         testBtn = findViewById(R.id.cfgProxyTest);
         testStatus = findViewById(R.id.cfgProxyStatus);
+        subscriptions = new SubscriptionStore(this);
+        proxyField = new SubscriptionUi.ProxyField(this, proxyInput, subscriptions);
+        View pickNodeBtn = findViewById(R.id.cfgProxyPickNode);
+        if (pickNodeBtn != null) {
+            pickNodeBtn.setOnClickListener(v -> SubscriptionUi.showPickNode(
+                    this, this, subscriptions, store, proxyField.value(),
+                    ref -> {
+                        proxyField.setValue(ref);
+                        testStatus.setText(getString(R.string.sub_selected_fmt,
+                                subscriptions.describeRef(ref)));
+                    }, proxyField::refreshDisplay));
+        }
 
         findViewById(R.id.cfgBack).setOnClickListener(v -> finish());
         findViewById(R.id.cfgSave).setOnClickListener(v -> save());
@@ -156,12 +171,12 @@ public class AccountConfigActivity extends AppCompatActivity {
             initialPoolProxy = initProxy;
             avatarInput.setText(initAvatar);
             nameInput.setText(pool.name);
-            proxyInput.setText(initProxy);
+            proxyField.setValue(initProxy);
             tagsInput.setText(TextUtils.join(", ", pool.tags));
         } else {
             avatarInput.setText(account.avatar);
             nameInput.setText(account.name);
-            proxyInput.setText(account.proxy);
+            proxyField.setValue(account.proxy);
             tagsInput.setText(TextUtils.join(", ", account.tags));
         }
         if (savedInstanceState != null) {
@@ -197,7 +212,7 @@ public class AccountConfigActivity extends AppCompatActivity {
         // 调试入口：预填代理 + 自动测活/自动保存（真机无法 adb 触摸，用于验证与配置代理）
         String preset = getIntent().getStringExtra("proxy_preset");
         if (preset != null) {
-            proxyInput.setText(preset);
+            proxyField.setValue(preset);
             if (getIntent().getBooleanExtra("proxy_save", false)) {
                 pendingSave = true;
                 proxyInput.post(this::testProxy);
@@ -212,7 +227,16 @@ public class AccountConfigActivity extends AppCompatActivity {
         state.putByteArray("avatar_png", pendingPng);
         state.putBoolean("avatar_clear", pendingClear);
         if (importingUri != null) state.putString("avatar_import_uri", importingUri.toString());
+        // EditText 自带恢复的只是显示文本；订阅引用单独存（见 onRestoreInstanceState）
+        if (proxyField != null) state.putString("proxy_field", proxyField.value());
         super.onSaveInstanceState(state);
+    }
+
+    @Override
+    protected void onRestoreInstanceState(Bundle state) {
+        super.onRestoreInstanceState(state);
+        String proxy = state.getString("proxy_field");
+        if (proxy != null && proxyField != null) proxyField.setValue(proxy);
     }
 
     @Override
@@ -349,7 +373,7 @@ public class AccountConfigActivity extends AppCompatActivity {
                 String clipped = name.length() > 24 ? name.substring(0, 24) : name;
                 if (!TextUtils.equals(clipped, pool.name)) return true;
             }
-            String proxy = proxyInput.getText().toString().trim();
+            String proxy = proxyField.value();
             if (!TextUtils.equals(proxy, initialPoolProxy)) return true;
             String tags = TextUtils.join(", ", pool.tags);
             return !TextUtils.equals(tagsInput.getText().toString().trim(), tags);
@@ -362,7 +386,7 @@ public class AccountConfigActivity extends AppCompatActivity {
             String clipped = name.length() > 16 ? name.substring(0, 16) : name;
             if (!TextUtils.equals(clipped, account.name)) return true;
         }
-        String proxy = proxyInput.getText().toString().trim();
+        String proxy = proxyField.value();
         if (!TextUtils.equals(proxy, account.proxy != null ? account.proxy : "")) return true;
         String tags = TextUtils.join(", ", account.tags);
         return !TextUtils.equals(tagsInput.getText().toString().trim(), tags);
@@ -409,7 +433,7 @@ public class AccountConfigActivity extends AppCompatActivity {
             String tag = t.trim();
             if (!tag.isEmpty()) tags.add(tag.length() > 8 ? tag.substring(0, 8) : tag);
         }
-        String proxy = proxyInput.getText().toString().trim();
+        String proxy = proxyField.value();
         String avatar = AvatarTile.normalize(avatarInput.getText().toString());
         String name = nameInput.getText().toString().trim();
 
@@ -506,9 +530,14 @@ public class AccountConfigActivity extends AppCompatActivity {
 
     private void testProxy() {
         if (testing) return;
-        final String proxy = proxyInput.getText().toString().trim();
+        final String proxy = proxyField.value();
         if (proxy.isEmpty()) {
             testStatus.setText(R.string.config_proxy_empty);
+            return;
+        }
+        String refError = SubscriptionUi.refError(this, subscriptions, proxy);
+        if (refError != null) {
+            testStatus.setText(refError);
             return;
         }
         testing = true;
@@ -518,7 +547,7 @@ public class AccountConfigActivity extends AppCompatActivity {
         timeoutRunnable = null;
         testingProxy = proxy;
 
-        if (ProxyLink.needsCore(proxy)) {
+        if (ProxyLink.needsCore(proxy) || SubscriptionRef.isSubscriptionRef(proxy)) {
             // applyExplicit 只会异步启动核心，立刻 loadUrl 会撞上核心未就绪，
             // vless/vmess 等首测可能假报错。先在后台等核心就绪（ensure 内部
             // 有界超时，null=成功，否则是脱敏的可读原因），成功才回 UI 线程
@@ -628,7 +657,9 @@ public class AccountConfigActivity extends AppCompatActivity {
         }
         testBtn.setEnabled(true);
         testBtn.setText(R.string.config_proxy_test);
-        String protocol = ProxyProbe.protocolLabel(testingProxy);
+        String protocol = SubscriptionRef.isSubscriptionRef(testingProxy)
+                ? subscriptions.describeRef(testingProxy)
+                : ProxyProbe.protocolLabel(testingProxy);
         String base = getString(R.string.config_proxy_ok) + "（" + ms + " ms）· " + protocol + " · "
                 + (info != null
                 ? getString(R.string.config_proxy_exit_ip_fmt, info.display())
@@ -668,7 +699,7 @@ public class AccountConfigActivity extends AppCompatActivity {
                 detecting = false;
                 detectBtn.setEnabled(true);
                 if (found != null) {
-                    proxyInput.setText(found.proxyUrl());
+                    proxyField.setValue(found.proxyUrl());
                     testStatus.setText(getString(R.string.config_proxy_detect_found,
                             found.port, ProxyProbe.protocolLabel(found.proxyUrl())));
                 } else {

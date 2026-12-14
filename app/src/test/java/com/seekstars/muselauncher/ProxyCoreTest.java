@@ -21,10 +21,10 @@ public class ProxyCoreTest {
 
     @Test
     public void redactKeepsDiagnosticInfo() {
-        String line = "Failed to start: app/proxyman/inbound: failed to listen TCP on 1082"
-                + " > listen tcp 127.0.0.1:1082: bind: address already in use";
+        String line = "Failed to start: app/proxyman/inbound: failed to listen TCP on 1081"
+                + " > listen tcp 127.0.0.1:1081: bind: address already in use";
         String out = ProxyCore.redactCoreLine(line);
-        assertTrue(out.contains("127.0.0.1:1082"));
+        assertTrue(out.contains("127.0.0.1:1081"));
         assertTrue(out.contains("address already in use"));
         assertTrue(out.contains("failed to listen"));
         String ok = ProxyCore.redactCoreLine(
@@ -65,6 +65,26 @@ public class ProxyCoreTest {
         assertFalse(ProxyCore.redactCoreLine("GET https://example.com/x?key=fakesecret99")
                 .contains("fakesecret99"));
         assertEquals("", ProxyCore.redactCoreLine(null));
+        // mihomo 转换失败会整条回显链接；全部核心协议 + 控制器 Bearer 都要盖住
+        for (String scheme : new String[]{"ss", "ssr", "trojan", "hysteria", "hysteria2",
+                "hy2", "tuic", "anytls", "vmess"}) {
+            String out = ProxyCore.redactCoreLine(
+                    "level=warning msg=\"error:bad line:" + scheme + "://fakepass123@h:443?x=1\"");
+            assertFalse(scheme, out.contains("fakepass123"));
+        }
+        assertFalse(ProxyCore.redactCoreLine("Authorization: Bearer fakesecret99")
+                .contains("fakesecret99"));
+        assertFalse(ProxyCore.redactCoreLine("secret: fakesecret99").contains("fakesecret99"));
+    }
+
+    @Test
+    public void subscriptionErrorsReadable() {
+        assertNull(ProxyCore.subscriptionError(SubscriptionStore.RefStatus.OK));
+        assertNull(ProxyCore.subscriptionError(SubscriptionStore.RefStatus.NOT_SUBSCRIPTION));
+        assertTrue(ProxyCore.subscriptionError(SubscriptionStore.RefStatus.MALFORMED).contains("重新选择"));
+        assertTrue(ProxyCore.subscriptionError(SubscriptionStore.RefStatus.SUBSCRIPTION_MISSING).contains("已删除"));
+        assertTrue(ProxyCore.subscriptionError(SubscriptionStore.RefStatus.NO_CACHE).contains("更新订阅"));
+        assertTrue(ProxyCore.subscriptionError(SubscriptionStore.RefStatus.NODE_MISSING).contains("已不存在"));
     }
 
     @Test
@@ -108,9 +128,9 @@ public class ProxyCoreTest {
 
     @Test
     public void failureSummaryReadable() {
-        assertTrue(ProxyCore.failureSummary(null, false, Arrays.asList(1082, 1083))
-                .contains("1082/1083"));
-        assertTrue(ProxyCore.failureSummary(null, false, Arrays.asList(1082))
+        assertTrue(ProxyCore.failureSummary(null, false, Arrays.asList(1081, 19090))
+                .contains("1081/19090"));
+        assertTrue(ProxyCore.failureSummary(null, false, Arrays.asList(1081))
                 .contains("被其他应用占用"));
         assertTrue(ProxyCore.failureSummary(255, false, new ArrayList<>())
                 .contains("exit=255"));
@@ -329,5 +349,21 @@ public class ProxyCoreTest {
         sf.complete(a.flight, "first");
         sf.complete(a.flight, "second");
         assertEquals("first", a.flight.awaitResult());
+    }
+
+    @Test
+    public void subscriptionRefreshTargetMatching() {
+        String ref = SubscriptionRef.encode(7, "香港 01");
+        assertTrue(ProxyCore.isSubscriptionTarget(ref, 7));
+        assertFalse(ProxyCore.isSubscriptionTarget(ref, 8));
+        assertFalse(ProxyCore.isSubscriptionTarget("sub://broken", 7));
+        assertFalse(ProxyCore.isSubscriptionTarget("vless://x@example.com:443", 7));
+        assertFalse(ProxyCore.isSubscriptionTarget(null, 7));
+        ProxyStartSingleflight sf = new ProxyStartSingleflight();
+        assertNull(sf.currentTarget());
+        ProxyStartSingleflight.Claim a = sf.claim(ref, () -> false);
+        assertEquals(ref, sf.currentTarget());
+        sf.complete(a.flight, null);
+        assertNull(sf.currentTarget());
     }
 }

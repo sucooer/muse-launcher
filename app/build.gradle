@@ -10,16 +10,16 @@ android {
         applicationId "io.muselauncher.plus"
         minSdk 29
         targetSdk 34
-        versionCode 15
-        versionName "1.7.3"
+        versionCode 16
+        versionName "1.8.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
-        // 内置 Xray 核心只有官方 Android arm64 / amd64 构建
+        // 内置 mihomo 核心只有官方 Android arm64 / amd64 构建
         ndk { abiFilters 'arm64-v8a', 'x86_64' }
     }
 
     packaging {
         jniLibs {
-            // libxray.so 实际是可执行文件，必须解压到 nativeLibraryDir 才能运行
+            // libmihomo.so 实际是可执行文件，必须解压到 nativeLibraryDir 才能运行
             useLegacyPackaging true
         }
     }
@@ -92,13 +92,16 @@ dependencies {
 // 核心二进制不进 git：缺失时构建前自动按固定版本+校验和拉取
 tasks.register('fetchProxyCores', Exec) {
     // 标记与 scripts/fetch-proxy-cores.sh 的 CORE_VERSION 保持一致；只看文件
-    // 存在会把旧版 libxray.so 直接打包（v26.11.9 禁止公网明文 VLESS，见脚本注释）
+    // 存在会把旧核心直接打包。旧 libxray.so 还在也触发重拉（脚本负责删它），
+    // 否则 APK 会同时带两个核心
     onlyIf {
         def marker = file("${rootDir}/.proxy-core-version")
         !file('libs/hev-socks5-tunnel.aar').exists() ||
-            !file('src/main/jniLibs/arm64-v8a/libxray.so').exists() ||
-            !file('src/main/jniLibs/x86_64/libxray.so').exists() ||
-            !marker.exists() || marker.text.trim() != 'xray-v26.6.27+hev-2.21.0'
+            !file('src/main/jniLibs/arm64-v8a/libmihomo.so').exists() ||
+            !file('src/main/jniLibs/x86_64/libmihomo.so').exists() ||
+            file('src/main/jniLibs/arm64-v8a/libxray.so').exists() ||
+            file('src/main/jniLibs/x86_64/libxray.so').exists() ||
+            !marker.exists() || marker.text.trim() != 'mihomo-v1.19.35+hev-2.21.0'
     }
     commandLine 'bash', "${rootDir}/scripts/fetch-proxy-cores.sh"
 }

@@ -23,7 +23,7 @@ local.properties
 .proxy-cores/
 .proxy-core-version
 app/libs/hev-socks5-tunnel.aar
-app/src/main/jniLibs/*/libxray.so
+app/src/main/jniLibs/*/libmihomo.so
 
 # Signing keys (never commit)
 *.keystore

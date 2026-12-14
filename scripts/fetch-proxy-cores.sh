@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
 # 下载内置代理核心（官方 release + SHA-256 核对），产物不进 git。
-# - XTLS/Xray-core v26.6.27（MPL-2.0）：Android arm64 / amd64 可执行文件，
-#   放 jniLibs/<abi>/libxray.so（Android 只允许从 nativeLibraryDir 执行）。
-#   版本是故意固定的，不要随手升级：上游自 v26.7.11 起在配置校验里直接
-#   禁止公网明文 VLESS（"vless without TLS or other encryption is
-#   prohibited unless the server address is a private IP or domain"，
-#   infra/conf/xray.go），无配置逃生口，security=none 的公网节点核心
-#   直接 exit=23 起不来（2026-12-14 真机 v26.11.9 复现）。v26.6.27 是
-#   禁止之前的最后一版官方 release（GitHub 标 prerelease，上游常规节奏），
-#   源码核实无此校验，且 Reality / ws / grpc / httpupgrade / xhttp /
-#   VLESS Encryption (mlkem768) 都在。升级前必须先确认明文 VLESS 还能起。
+# - MetaCubeX/mihomo v1.19.35（GPL-3.0，全文见 docs/licenses/mihomo-GPL-3.0.txt，
+#   源码 https://github.com/MetaCubeX/mihomo/tree/v1.19.35 ）：官方 Android
+#   arm64-v8 / amd64 PIE 可执行文件，放 jniLibs/<abi>/libmihomo.so
+#   （Android 只允许从 nativeLibraryDir 执行，legacy packaging 解压）。
+#   1.8.0 起替代 Xray：file provider 通吃 Clash YAML / 明文 URI 列表 /
+#   Base64 订阅，ss/trojan/hysteria2/tuic/anytls 等协议与订阅选节点都
+#   交给核心，应用只生成配置骨架 + 调本机控制器 API。
+#   注意：官方 Android 构建是 API 34 目标（ELF .note.android.ident），
+#   本应用 minSdk 29——API 29..33 设备上能否运行未验证（Go 静态二进制
+#   通常不依赖高版本 libc 符号，但没有真机证据）；用户机 sdk37 无此问题。
 # - heiher/hev-socks5-tunnel 2.21.0（MIT）：官方 AAR，TUN -> SOCKS5
 set -euo pipefail
 cd "$(dirname "$0")/.."
 CACHE="${PROXY_CORE_CACHE:-.proxy-cores}"
-# 与 app/build.gradle 里 fetchProxyCores 的 onlyIf 标记保持一致：
-# 标记不符就重新拉取，防止旧版 libxray.so 残留在 jniLibs 里被直接打包。
-CORE_VERSION="xray-v26.6.27+hev-2.21.0"
+# 与 app/build.gradle 里 fetchProxyCores 的 onlyIf 标记保持一致：标记不符
+# 就重新拉取，防止旧核心（Xray 时代的 libxray.so）残留在 jniLibs 里被打包。
+CORE_VERSION="mihomo-v1.19.35+hev-2.21.0"
 mkdir -p "$CACHE" app/libs app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/x86_64
 
 fetch() { # url file sha256
@@ -27,25 +27,19 @@ fetch() { # url file sha256
   echo "$3  $CACHE/$2" | sha256sum -c -
 }
 
-# SHA-256 取自官方 release 的 .dgst 文件，并与 GitHub API asset digest 核对一致
-fetch https://github.com/XTLS/Xray-core/releases/download/v26.6.27/Xray-android-arm64-v8a.zip \
-  Xray-android-arm64-v8a.zip 9621d72c2f706f47d7bc3c79b5326c12aa29d29013beada1c60df84ff8fe3a0f
-fetch https://github.com/XTLS/Xray-core/releases/download/v26.6.27/Xray-android-amd64.zip \
-  Xray-android-amd64.zip 7dbbab7e39042840ad8fd0ca07914fa333dfbeb6dfd11c5b36fc7c83896faebd
+# SHA-256 为 2026-12-14 调研时对官方 release 资产实测（.gz 本体）
+fetch https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-android-arm64-v8-v1.19.35.gz \
+  mihomo-android-arm64-v8-v1.19.35.gz e4392f29e9f9858772570c5bac5e5e21d64e8cd7794759c2fdffad17a3201824
+fetch https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-android-amd64-v1.19.35.gz \
+  mihomo-android-amd64-v1.19.35.gz b1ebbd021eef483d04395cd51178ac2e875f31aeabb6325fbcc9bed852f21692
 fetch https://github.com/heiher/hev-socks5-tunnel/releases/download/2.21.0/hev-socks5-tunnel.aar \
   hev-socks5-tunnel.aar 1bbdf035cf1185bcff63a3c8396b4949cff8cf385023d3f4d16dff786902ad34
 
-python3 - "$CACHE" <<'PY'
-import sys, zipfile, pathlib
-cache = pathlib.Path(sys.argv[1])
-for z, abi in [("Xray-android-arm64-v8a.zip", "arm64-v8a"),
-               ("Xray-android-amd64.zip", "x86_64")]:
-    with zipfile.ZipFile(cache / z) as f:
-        data = f.read("xray")
-    out = pathlib.Path(f"app/src/main/jniLibs/{abi}/libxray.so")
-    out.write_bytes(data)
-    out.chmod(0o755)
-PY
+# APK 去 Xray：旧 jniLibs 残留必须删，标记校验挡不住多出来的文件
+rm -f app/src/main/jniLibs/arm64-v8a/libxray.so app/src/main/jniLibs/x86_64/libxray.so
+gzip -dc "$CACHE/mihomo-android-arm64-v8-v1.19.35.gz" > app/src/main/jniLibs/arm64-v8a/libmihomo.so
+gzip -dc "$CACHE/mihomo-android-amd64-v1.19.35.gz" > app/src/main/jniLibs/x86_64/libmihomo.so
+chmod 755 app/src/main/jniLibs/arm64-v8a/libmihomo.so app/src/main/jniLibs/x86_64/libmihomo.so
 cp "$CACHE/hev-socks5-tunnel.aar" app/libs/hev-socks5-tunnel.aar
 echo "$CORE_VERSION" > .proxy-core-version
 echo "proxy cores ready ($CORE_VERSION)"

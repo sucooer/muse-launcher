@@ -117,6 +117,11 @@ final class ProxyStartSingleflight {
         return new Claim(Claim.Kind.OWNER, current);
     }
 
+    /** 正在启动的 target（无 in-flight 为 null）；订阅更新后判断是否要重启。 */
+    synchronized String currentTarget() {
+        return current == null ? null : current.target;
+    }
+
     synchronized boolean isCurrent(Flight f) {
         return current == f;
     }
