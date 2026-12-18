@@ -13,7 +13,7 @@ import java.util.Map;
  */
 public class LruAccountRegistry<T> {
 
-    private final int maxAlive;
+    private int maxAlive;
     /** accessOrder=true：get/put 都会刷新访问顺序， eldest 是最久未用 */
     private final LinkedHashMap<Long, T> map = new LinkedHashMap<>(16, 0.75f, true);
 
@@ -39,6 +39,15 @@ public class LruAccountRegistry<T> {
 
     public int size() {
         return map.size();
+    }
+
+    public int capacity() {
+        return maxAlive;
+    }
+
+    /** 账号增减后动态调整上限；只改上限不立即驱逐，驱逐仍由 touchAndEvict 决策。 */
+    public void setMaxAlive(int maxAlive) {
+        this.maxAlive = Math.max(1, maxAlive);
     }
 
     /** 副本，供遍历时安全使用（例如在 Android 侧做可见性切换 / 崩溃匹配） */

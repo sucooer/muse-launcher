@@ -23,7 +23,15 @@ public class ResourcePolicyTest {
         assertEquals(2, ResourcePolicy.recommendedWebViewCapacity(8L * GB, true));
         assertEquals(2, ResourcePolicy.recommendedWebViewCapacity(0L, false));
         assertEquals(3, ResourcePolicy.recommendedWebViewCapacity(6L * GB, false));
-        assertEquals(3, ResourcePolicy.recommendedWebViewCapacity(16L * GB, false));
+        assertEquals(6, ResourcePolicy.recommendedWebViewCapacity(8L * GB, false));
+        assertEquals(6, ResourcePolicy.recommendedWebViewCapacity(16L * GB, false));
+        // 标称 12GB 机 totalMem 约 11GiB：6 账号必须全部保活，不淘汰重载
+        assertEquals(6, ResourcePolicy.recommendedWebViewCapacity(11L * GB, false, 6));
+        assertEquals(8, ResourcePolicy.recommendedWebViewCapacity(11L * GB, false, 12));
+        // 账号少时按账号数封顶；低内存仍只保 2 个
+        assertEquals(3, ResourcePolicy.recommendedWebViewCapacity(11L * GB, false, 3));
+        assertEquals(2, ResourcePolicy.recommendedWebViewCapacity(11L * GB, true, 6));
+        assertEquals(6, ResourcePolicy.recommendedWebViewCapacity(15L * GB, false, 6));
     }
 
     @Test

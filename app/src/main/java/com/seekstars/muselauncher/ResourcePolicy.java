@@ -7,7 +7,7 @@ import java.io.File;
 /**
  * 资源占用策略（纯 Java，便于 JVM 单元测试）：
  * - 按设备物理内存动态决定常驻 WebView 上限，避免多账号场景吃爆内存与 GPU 表面；
- * - 退到后台后采用延迟回收（默认 3 分钟），短时切去其他应用再返回依然多账号秒切；
+ * - 退到后台后采用延迟回收（默认 30 分钟），短时切去其他应用再返回依然多账号秒切；
  * - 若系统提前报内存紧张，则立即回收非当前 WebView 与可重建缓存，当前正在使用的页面始终保留；
  * - 定期清理拍照上传残留的临时文件，防止缓存目录无上限膨胀。
  */
@@ -16,8 +16,8 @@ public final class ResourcePolicy {
     private static final long GB = 1024L * 1024L * 1024L;
     /** 连续登录态探测最小间隔（毫秒），避免短时间内 onResume + onPageFinished 重复扫 ProfileStore */
     public static final long LOGGED_PROBE_THROTTLE_MS = 2000L;
-    /** 退到后台后延迟回收非当前 WebView 的等待时长（3 分钟） */
-    public static final long BACKGROUND_EVICT_DELAY_MS = 3L * 60L * 1000L;
+    /** 退到后台后延迟回收非当前 WebView 的等待时长（30 分钟；系统内存紧张时 trim 立即回收兜底） */
+    public static final long BACKGROUND_EVICT_DELAY_MS = 30L * 60L * 1000L;
     /** 拍照上传临时文件最大保留时长（1 小时） */
     public static final long CAPTURE_CACHE_MAX_AGE_MS = 60L * 60L * 1000L;
 
@@ -25,15 +25,32 @@ public final class ResourcePolicy {
     }
 
     /**
-     * 按设备内存决定同时驻留的 WebView 实例上限（含当前前台账号）：
-     * - 低内存设备或总内存 < 6 GB：最多保留 2 个（当前 + 1 个热切换）
-     * - 6 GB 及以上设备：最多保留 3 个（当前 + 2 个热切换，较固定 4 个少占约 150–300 MB 渲染内存）
+     * 按设备内存与账号数决定同时驻留的 WebView 实例上限（含当前前台账号）。
+     * 注意 totalMem 是可用物理内存，明显小于标称值（12GB 机约 11GiB、8GB 机约 7.4GiB），
+     * 阈值按标称档位下沿取，否则 12GB 机只给 4 个、6 账号轮切必然淘汰重载。
+     * 上限同时不超过账号数：账号少时不预留无用名额。每个已加载 WebView
+     * （onPause 冻结）约占 80–200MB 渲染内存，8 个约 0.6–1.6GB；
+     * 内存紧张时 onTrimMemory 立即回收非当前实例兜底。
      */
     public static int recommendedWebViewCapacity(long totalMemBytes, boolean lowRamDevice) {
-        if (lowRamDevice || totalMemBytes <= 0 || totalMemBytes < 6L * GB) {
-            return 2;
+        return recommendedWebViewCapacity(totalMemBytes, lowRamDevice, 6);
+    }
+
+    public static int recommendedWebViewCapacity(long totalMemBytes, boolean lowRamDevice,
+                                                 int accountCount) {
+        int ceiling;
+        if (lowRamDevice || totalMemBytes <= 0 || totalMemBytes < 5L * GB) {
+            ceiling = 2;
+        } else if (totalMemBytes < 7L * GB) {
+            ceiling = 3;
+        } else if (totalMemBytes < 10L * GB) {
+            ceiling = 6;
+        } else if (totalMemBytes < 14L * GB) {
+            ceiling = 8;
+        } else {
+            ceiling = 10;
         }
-        return 3;
+        return Math.max(1, Math.min(ceiling, Math.max(1, accountCount)));
     }
 
     /**

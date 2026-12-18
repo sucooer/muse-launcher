@@ -149,7 +149,9 @@ public class ProxyHelper {
         } else {
             target = normalize(d.link);
         }
-        if (target.equals(lastApplied) && accountId == lastAppliedAccountId) return;
+        // 同一代理目标切账号不重复下发：setProxyOverride 会重置网络栈，
+        // 8 个账号共用同一代理时每次切号都重设是切号慢的主因之一。
+        if (target.equals(lastApplied)) { lastAppliedAccountId = accountId; return; }
         try {
             if (controller == null) controller = ProxyController.getInstance();
             if (target.isEmpty()) {
