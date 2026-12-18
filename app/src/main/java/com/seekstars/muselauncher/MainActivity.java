@@ -182,6 +182,8 @@ public class MainActivity extends AppCompatActivity {
     private ImageButton btnDrawerThemeToggle;
     private ImageButton btnCollapse;
     private LinearLayout railAvatars;
+    private View bottomAccountBar;
+    private LinearLayout bottomAccountItems;
     private LinearLayout accountList;
     private long draggingAccountId = -1;
     private boolean dragDropHandled;
@@ -526,6 +528,8 @@ public class MainActivity extends AppCompatActivity {
         btnDrawerThemeToggle = findViewById(R.id.btnDrawerThemeToggle);
         btnCollapse = findViewById(R.id.btnCollapse);
         railAvatars = findViewById(R.id.railAvatars);
+        bottomAccountBar = findViewById(R.id.bottomAccountBar);
+        bottomAccountItems = findViewById(R.id.bottomAccountItems);
         accountList = findViewById(R.id.accountList);
         accountList.setOnDragListener(this::onAccountListDrag);
         searchBox = findViewById(R.id.searchBox);
@@ -2347,6 +2351,7 @@ public class MainActivity extends AppCompatActivity {
         fullscreen = true;
         store.setFullscreen(true);
         rail.setVisibility(View.GONE);
+        if (bottomAccountBar != null) bottomAccountBar.setVisibility(View.GONE);
         edgeSwipe.setVisibility(View.VISIBLE);
         // 锁定抽屉，避免左缘手势先被抽屉拦截
         drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_LOCKED_CLOSED);
@@ -2358,6 +2363,7 @@ public class MainActivity extends AppCompatActivity {
         fullscreen = false;
         store.setFullscreen(false);
         rail.setVisibility(View.VISIBLE);
+        if (bottomAccountBar != null) bottomAccountBar.setVisibility(View.VISIBLE);
         edgeSwipe.setVisibility(View.GONE);
         drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_UNLOCKED);
     }
@@ -4940,10 +4946,164 @@ public class MainActivity extends AppCompatActivity {
             railAvatars.addView(makeRailAvatar(tc, a));
             accountList.addView(makeDrawerRow(tc, a));
         }
+        renderBottomAccountBar(tc);
         accCount.setText(getString(R.string.accounts_count_fmt, store.all().size()));
         emptyState.setVisibility(store.all().isEmpty() ? View.VISIBLE : View.GONE);
         drawerEmpty.setVisibility(!q.isEmpty() && shown == 0 ? View.VISIBLE : View.GONE);
         updateBackToMuseButton();
+    }
+
+
+    // ---------- 底部账号栏（头像 + 名称 + 免费额度剩余，末尾添加） ----------
+
+    /**
+     * 底部横向账号栏，与侧栏同序：合并池作为一个条目（总虚拟形象头像 +
+     * 成员剩余平均，口径见 BottomAccountQuota），池成员不重复出现；
+     * 非池账号额度无现成数据源，显示「剩 --」。额度随 renderAccounts
+     * 刷新（池桥接 QUOTA_STATUS 到达时已调用 renderAccounts）。
+     */
+    private void renderBottomAccountBar(Context tc) {
+        if (bottomAccountBar == null || bottomAccountItems == null || store == null) return;
+        bottomAccountBar.setBackgroundColor(ContextCompat.getColor(tc, R.color.chat_bg));
+        bottomAccountItems.removeAllViews();
+        long now = System.currentTimeMillis();
+        long curId = store.getCurrentId();
+        List<MergedPoolStore.MergedAccountPool> pools =
+                mergedPools != null ? mergedPools.listPools() : new ArrayList<>();
+        Set<Long> pooledIds = new HashSet<>();
+        Map<Long, Account> acctMap = new HashMap<>();
+        for (Account a : store.all()) acctMap.put(a.id, a);
+
+        for (MergedPoolStore.MergedAccountPool pool : pools) {
+            List<Account> members = new ArrayList<>();
+            for (Long id : pool.memberAccountIds) {
+                Account a = acctMap.get(id);
+                if (a != null) members.add(a);
+            }
+            if (members.isEmpty()) continue;
+            for (Account m : members) pooledIds.add(m.id);
+            Account activeMember = members.get(0);
+            boolean active = false;
+            for (Account m : members) {
+                if (m.id == curId) { active = true; activeMember = m; break; }
+                if (m.id == pool.activeAccountId) activeMember = m;
+            }
+            View tile = AvatarTile.createCircularForPool(tc, dp(44), 20f, pool, activeMember);
+            int rem = BottomAccountQuota.poolRemainingPercent(pool, now);
+            bottomAccountItems.addView(makeBottomAccountItem(tc, tile, pool.name, rem, active,
+                    v -> activateMergedPool(pool.id)));
+        }
+        for (Account a : store.all()) {
+            if (pooledIds.contains(a.id)) continue;
+            View tile = AvatarTile.createCircular(tc, dp(44), 20f, a);
+            int rem = BottomAccountQuota.accountRemainingPercent(pools, a.id, now);
+            bottomAccountItems.addView(makeBottomAccountItem(tc, tile, a.name, rem,
+                    a.id == curId, v -> switchTo(a.id, true)));
+        }
+        bottomAccountItems.addView(makeBottomAddItem(tc));
+    }
+
+    private View makeBottomAccountItem(Context tc, View tile, String name, int remainingPercent,
+                                       boolean active, View.OnClickListener onClick) {
+        LinearLayout item = new LinearLayout(tc);
+        item.setOrientation(LinearLayout.VERTICAL);
+        item.setGravity(Gravity.CENTER_HORIZONTAL);
+        item.setPadding(dp(6), dp(2), dp(6), dp(2));
+        item.setLayoutParams(new LinearLayout.LayoutParams(dp(68), ViewGroup.LayoutParams.WRAP_CONTENT));
+        item.setContentDescription(name);
+
+        FrameLayout avatarWrap = new FrameLayout(tc);
+        avatarWrap.setLayoutParams(new LinearLayout.LayoutParams(dp(50), dp(50)));
+        if (active) {
+            View ring = new View(tc);
+            GradientDrawable ringBg = new GradientDrawable();
+            ringBg.setShape(GradientDrawable.OVAL);
+            ringBg.setColor(Color.TRANSPARENT);
+            ringBg.setStroke(dp(2), ContextCompat.getColor(tc, R.color.blue));
+            ring.setBackground(ringBg);
+            avatarWrap.addView(ring, new FrameLayout.LayoutParams(dp(50), dp(50), Gravity.CENTER));
+        }
+        tile.setLayoutParams(new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER));
+        if (!active) tile.setAlpha(darkTheme ? 0.75f : 0.88f);
+        avatarWrap.addView(tile);
+        item.addView(avatarWrap);
+
+        TextView tvName = new TextView(tc);
+        tvName.setText(name);
+        tvName.setTextColor(active
+                ? ContextCompat.getColor(tc, R.color.blue)
+                : ContextCompat.getColor(tc, R.color.text_primary));
+        tvName.setTextSize(12.5f);
+        tvName.setMaxLines(1);
+        tvName.setEllipsize(TextUtils.TruncateAt.END);
+        tvName.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        nlp.topMargin = dp(3);
+        tvName.setLayoutParams(nlp);
+        item.addView(tvName);
+
+        TextView tvRem = new TextView(tc);
+        tvRem.setText(remainingPercent >= 0
+                ? getString(R.string.bottom_account_remaining_fmt, remainingPercent)
+                : getString(R.string.bottom_account_remaining_unknown));
+        // 低额度橙色（截图 15% 橙），耗尽红色，其余灰色
+        tvRem.setTextColor(remainingPercent < 0
+                ? ContextCompat.getColor(tc, R.color.text_muted)
+                : remainingPercent <= 5 ? 0xFFF87171
+                : remainingPercent <= 20 ? 0xFFF59E0B
+                : ContextCompat.getColor(tc, R.color.text_muted));
+        tvRem.setTextSize(11.5f);
+        tvRem.setGravity(Gravity.CENTER);
+        item.addView(tvRem);
+
+        item.setOnClickListener(onClick);
+        return item;
+    }
+
+    private View makeBottomAddItem(Context tc) {
+        LinearLayout item = new LinearLayout(tc);
+        item.setOrientation(LinearLayout.VERTICAL);
+        item.setGravity(Gravity.CENTER_HORIZONTAL);
+        item.setPadding(dp(6), dp(2), dp(6), dp(2));
+        item.setLayoutParams(new LinearLayout.LayoutParams(dp(68), ViewGroup.LayoutParams.WRAP_CONTENT));
+        item.setContentDescription(getString(R.string.bottom_account_add));
+
+        FrameLayout wrap = new FrameLayout(tc);
+        wrap.setLayoutParams(new LinearLayout.LayoutParams(dp(50), dp(50)));
+        TextView plus = new TextView(tc);
+        plus.setText("+");
+        plus.setTextColor(ContextCompat.getColor(tc, R.color.blue));
+        plus.setTextSize(26f);
+        plus.setGravity(Gravity.CENTER);
+        plus.setIncludeFontPadding(false);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(Color.TRANSPARENT);
+        bg.setStroke(dp(2), ContextCompat.getColor(tc, R.color.blue));
+        plus.setBackground(bg);
+        wrap.addView(plus, new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER));
+        item.addView(wrap);
+
+        TextView tv = new TextView(tc);
+        tv.setText(R.string.bottom_account_add);
+        tv.setTextColor(ContextCompat.getColor(tc, R.color.blue));
+        tv.setTextSize(12.5f);
+        tv.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.topMargin = dp(3);
+        tv.setLayoutParams(tlp);
+        item.addView(tv);
+
+        // 与额度行等高占位，避免添加项与账号项高度不一致
+        TextView spacer = new TextView(tc);
+        spacer.setText(" ");
+        spacer.setTextSize(11.5f);
+        item.addView(spacer);
+
+        item.setOnClickListener(v -> addAccount());
+        return item;
     }
 
     private void refreshTaskBoardVisibility() {

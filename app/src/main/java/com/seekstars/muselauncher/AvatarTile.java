@@ -64,6 +64,47 @@ final class AvatarTile {
         return create(c, sizePx, maxTextSp, fallbackMember);
     }
 
+    /** 圆形头像（底部账号栏）：图片优先，否则文字；与 create 同数据源。 */
+    static View createCircular(Context c, int sizePx, float maxTextSp, Account a) {
+        Bitmap bmp = a != null && a.hasImage ? AvatarStore.load(c, a.id) : null;
+        if (bmp != null) return imageCircular(c, sizePx, bmp);
+        return textCircular(c, sizePx, maxTextSp, a == null ? null : a.avatar);
+    }
+
+    /** 合并池总虚拟形象圆形头像：池自定义图片/文字优先，未配置回退活跃成员。 */
+    static View createCircularForPool(Context c, int sizePx, float maxTextSp,
+                                      MergedPoolStore.MergedAccountPool pool, Account fallbackMember) {
+        if (pool != null) {
+            if (pool.hasImage) {
+                Bitmap bmp = AvatarStore.loadPool(c, pool.id);
+                if (bmp != null) return imageCircular(c, sizePx, bmp);
+            }
+            if (pool.avatar != null && !pool.avatar.trim().isEmpty()) {
+                return textCircular(c, sizePx, maxTextSp, pool.avatar);
+            }
+        }
+        return createCircular(c, sizePx, maxTextSp, fallbackMember);
+    }
+
+    static TextView textCircular(Context c, int sizePx, float maxTextSp, String raw) {
+        TextView t = text(c, sizePx, maxTextSp, raw);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(0xFFE8F1FE);
+        t.setBackground(bg);
+        return t;
+    }
+
+    static ImageView imageCircular(Context c, int sizePx, Bitmap bmp) {
+        ImageView iv = image(c, sizePx, bmp);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(0xFFFFFFFF);
+        iv.setBackground(bg);
+        iv.setClipToOutline(true);
+        return iv;
+    }
+
     static TextView text(Context c, int sizePx, float maxTextSp, String raw) {
         TextView t = new TextView(c);
         String s = normalize(raw);

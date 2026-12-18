@@ -599,4 +599,7 @@
     <string name="licenses_view">View</string>
     <string name="licenses_mihomo">This app includes the unmodified mihomo v1.19.35 proxy core as a separate built-in binary.\n\nmihomo is free software licensed under the GNU General Public License, version 3 (GPL-3.0). It is distributed without any warranty.\n\nCorresponding source code: https://github.com/MetaCubeX/mihomo/tree/v1.19.35\n\nThe full GPL-3.0 license text follows.</string>
     <string name="licenses_source">Source code</string>
+    <string name="bottom_account_add">Add</string>
+    <string name="bottom_account_remaining_fmt">%d%% left</string>
+    <string name="bottom_account_remaining_unknown">-- left</string>
 </resources>

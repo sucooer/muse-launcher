@@ -656,6 +656,27 @@
                     </LinearLayout>
                 </FrameLayout>
             </FrameLayout>
+
+                <!-- 底部账号栏：账号/合并池头像 + 名称 + 免费额度剩余，末尾添加 -->
+                <HorizontalScrollView
+                    android:id="@+id/bottomAccountBar"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:background="@color/chat_bg"
+                    android:overScrollMode="never"
+                    android:scrollbars="none">
+
+                    <LinearLayout
+                        android:id="@+id/bottomAccountItems"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal"
+                        android:paddingStart="10dp"
+                        android:paddingTop="7dp"
+                        android:paddingEnd="10dp"
+                        android:paddingBottom="7dp" />
+                </HorizontalScrollView>
             </LinearLayout>
         </LinearLayout>
 
