@@ -52,6 +52,7 @@ public final class MergedPoolBridgeHelper {
         public long topupBalance = -1L;
         public long topupTotal = -1L;
         public String usageLabel = "";
+        public String actionId = "";
         public String topupLabel = "";
         public final List<HistoryEntry> historyItems = new ArrayList<>();
         public final List<MergedPoolStore.HandoffTurn> turns = new ArrayList<>();
@@ -100,6 +101,460 @@ public final class MergedPoolBridgeHelper {
         return "(function(){try{if(window.__musePoolBridge&&window.__musePoolBridge.probeQuota){window.__musePoolBridge.probeQuota(" + (force ? "true" : "false") + ");return '1';}return '0';}catch(e){return '0';}})();";
     }
 
+    /** action id 格式：32-64 位小写 hex（部署级全局，非账号级）。 */
+    public static boolean isValidSubActionId(String id) {
+        if (id == null || id.length() < 32 || id.length() > 64) return false;
+        for (int i = 0; i < id.length(); i++) {
+            char c = id.charAt(i);
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+        }
+        return true;
+    }
+
+    /** 已发现种子是否可用：格式对、不是已知失效的默认 id、24h 内发现。 */
+    public static boolean isUsableSeed(String id, long savedAtMs, long nowMs) {
+        return isValidSubActionId(id)
+                && !DEFAULT_SUBSCRIPTION_ACTION_ID.equals(id)
+                && savedAtMs > 0L
+                && nowMs >= savedAtMs
+                && nowMs - savedAtMs < 24L * 60L * 60L * 1000L;
+    }
+
+    private static String jsSeedLiteral(String seedActionId) {
+        return JSONObject.quote(isValidSubActionId(seedActionId)
+                && !DEFAULT_SUBSCRIPTION_ACTION_ID.equals(seedActionId)
+                ? seedActionId : "");
+    }
+
+    /** 任一账号发现后，原生把种子注入其他 WebView（window + localStorage）。 */
+    public static String buildSeedQuotaActionScript(String seedActionId) {
+        String jsSeed = jsSeedLiteral(seedActionId);
+        return "(function(){try{window.__museSubActionId=" + jsSeed
+                + ";window.__museSaSeed=" + jsSeed
+                + ";try{localStorage.setItem('__museSubActionId'," + jsSeed
+                + ");}catch(e){}}catch(e){}})();";
+    }
+
+    /** 种子 409 失效：清掉各 WebView 里的旧种子并记住失效 id 防复活。 */
+    public static String buildClearQuotaActionScript(String staleActionId) {
+        String jsId = JSONObject.quote(isValidSubActionId(staleActionId) ? staleActionId : "");
+        return "(function(){try{var stale=" + jsId
+                + ";if(stale)window.__museSaStaleId=stale;"
+                + "if(!stale||window.__museSubActionId===stale)window.__museSubActionId=null;"
+                + "if(!stale||window.__museSaSeed===stale)window.__museSaSeed='';"
+                + "try{if(!stale||localStorage.getItem('__museSubActionId')===stale)"
+                + "localStorage.removeItem('__museSubActionId');}catch(e){}"
+                + "}catch(e){}})();";
+    }
+
+    /**
+     * 额度发现共用 JS（独立账号与池桥共用一份逻辑）：
+     * 种子优先直发 action；无种子先同源 fetch /subscriptions（percentUsed
+     * 直接 emit，其 chunk 引用排扫描队列最前）；仅原生单飞授权的账号
+     * （window.__museSaAllow）才扫 chunk（并发 12、单 fetch 8s 超时、
+     * 总上限 45s、每 100 个进度、含精确候选的批次后停）；chunks 0 /
+     * 非 muse.ai 不启动。Turbopack 实证格式（2026-12-18 公开 chunk）：
+     * (0,t.createServerReference)("<42hex>",t.callServer,void 0,
+     * t.findSourceMapURL,"fetchSubscriptionAction")——函数名后有右括号、
+     * id 为 42 位，旧正则 createServerReference\("40hex" 双双落空。
+     * 候选按精确名/Subscription 名/近邻排序去重，逐个 POST 验证，
+     * 返回 percentUsed 才记种子并上报 FOUND。
+     * 调用方须先定义 diag / emitPct / reportEvt / SEED_ACT / ALLOW_SCAN /
+     * DEFAULT_SUB_ACT。诊断行保持短、无长串。
+     */
+    private static String quotaDiscoveryJs() {
+        return ""
+                + "var SA_DEADLINE_MS=window.__museSaDeadlineMs||45000;"
+                + "var SA_FETCH_MS=window.__museSaFetchMs||8000;"
+                + "var SA_CONC=12,SA_CAP=700;"
+                + "function saFetchFn(){return (typeof origFetch!=='undefined'&&origFetch)?origFetch:window.fetch;}"
+                + "function saTimedFetch(url,opts,ms){"
+                + "  var ctl=null,timer=null;opts=opts||{};"
+                + "  try{ctl=new AbortController();opts.signal=ctl.signal;"
+                + "    timer=setTimeout(function(){try{ctl.abort();}catch(e){}},ms||SA_FETCH_MS);}catch(e){}"
+                + "  return saFetchFn()(url,opts).then(function(r){"
+                + "    return r.text().then(function(tx){if(timer)clearTimeout(timer);"
+                + "      return {status:r.status,ok:r.ok,text:tx};});"
+                + "  }).catch(function(e){if(timer)clearTimeout(timer);throw e;});"
+                + "}"
+                + "function saValidId(id){return typeof id==='string'&&/^[0-9a-f]{32,64}$/.test(id)&&id!==DEFAULT_SUB_ACT;}"
+                + "function saSeed(){"
+                + "  var stale=window.__museSaStaleId||'';"
+                + "  if(saValidId(window.__museSubActionId)&&window.__museSubActionId!==stale)return window.__museSubActionId;"
+                + "  var cand=window.__museSaSeed||SEED_ACT;"
+                + "  if(saValidId(cand)&&cand!==stale){window.__museSubActionId=cand;"
+                + "    try{localStorage.setItem('__museSubActionId',cand);}catch(e){}return cand;}"
+                + "  try{var v=localStorage.getItem('__museSubActionId');"
+                + "    if(saValidId(v)&&v!==stale){window.__museSubActionId=v;return v;}}catch(e){}"
+                + "  return null;"
+                + "}"
+                + "function saRemember(id){window.__museSubActionId=id;window.__museSaSeed=id;"
+                + "  try{localStorage.setItem('__museSubActionId',id);"
+                + "    localStorage.removeItem('__museSubDiscMissAt');}catch(e){}}"
+                + "function saForget(id){"
+                + "  if(window.__museSubActionId===id)window.__museSubActionId=null;"
+                + "  if(window.__museSaSeed===id)window.__museSaSeed='';"
+                + "  try{if(localStorage.getItem('__museSubActionId')===id)"
+                + "    localStorage.removeItem('__museSubActionId');}catch(e){}}"
+                + "function saParsePct(t){if(!t)return null;"
+                + "  var m=t.match(/\\\\?\"percentUsed\\\\?\"\\s*:\\s*(\\d+(?:\\.\\d+)?)/);if(!m)return null;"
+                + "  var v=parseFloat(m[1]);return (v>=0&&v<=100)?Math.round(v):null;}"
+                + "function saRichParse(txt){"
+                + "  try{var lines=txt.split('\\n');"
+                + "    for(var i=0;i<lines.length;i++){var ln=lines[i];var idx=ln.indexOf('{');"
+                + "      if(idx<0||ln.indexOf('\"subscription\"')===-1)continue;"
+                + "      try{var obj=JSON.parse(ln.slice(idx));"
+                + "        if(obj&&obj.subscription){var u=obj.subscription.usage||{};"
+                + "          var pct=(String(u.state||'')==='UNLIMITED')?0:"
+                + "            (typeof u.percentUsed==='number'?"
+                + "              Math.max(0,Math.min(100,Math.round(u.percentUsed))):-1);"
+                + "          if(pct<0)return null;"
+                + "          var rr=typeof u.resetsAt==='number'?u.resetsAt:0;"
+                + "          return {pct:pct,qs:String(u.quotaStatus||''),"
+                + "            resetMs:rr>0?(rr<100000000000?Math.round(rr*1000):Math.round(rr)):0,"
+                + "            topupBalance:typeof obj.subscription.topupBalance==='number'?"
+                + "              Math.max(0,Math.round(obj.subscription.topupBalance)):-1,"
+                + "            topupTotal:typeof obj.subscription.topupTotal==='number'?"
+                + "              Math.max(0,Math.round(obj.subscription.topupTotal)):-1,"
+                + "            usageLabel:String(obj.subscription.usageRowValueLabel||''),"
+                + "            topupLabel:String(obj.subscription.topupRowValueLabel||'')};}}"
+                + "      catch(e){}}}catch(e){}"
+                + "  return null;"
+                + "}"
+                + "function saExtractIds(t){"
+                + "  var out=[],seen={},csrs=[],m;"
+                + "  function push(id,tier){if(!saValidId(id)||seen[id])return;seen[id]=1;out.push({id:id,tier:tier});}"
+                + "  var re=/createServerReference\\)?\\s*\\(\\s*\\\\?[\"']([0-9a-f]{32,64})\\\\?[\"']([^)]{0,240})\\)/g;"
+                + "  while((m=re.exec(t))){"
+                + "    var names=m[2].match(/\\\\?[\"']([A-Za-z_$][A-Za-z0-9_$]*)\\\\?[\"']/g)||[];"
+                + "    var name=names.length?names[names.length-1].replace(/\\\\?[\"']/g,''):'';"
+                + "    csrs.push({id:m[1],name:name,at:m.index});"
+                + "    if(name==='fetchSubscriptionAction')push(m[1],1);"
+                + "  }"
+                + "  csrs.forEach(function(c){if(/Subscription/.test(c.name))push(c.id,2);});"
+                + "  var occ=[],oi=-1;"
+                + "  while((oi=t.indexOf('fetchSubscription',oi+1))>=0)occ.push(oi);"
+                + "  var near=[];"
+                + "  csrs.forEach(function(c){"
+                + "    if(c.name&&!/Subscription/.test(c.name))return;"
+                + "    var d=1e9;occ.forEach(function(o){d=Math.min(d,Math.abs(c.at-o));});"
+                + "    if(d<=600)near.push({id:c.id,d:d});"
+                + "  });"
+                + "  near.sort(function(a,b){return a.d-b.d;});"
+                + "  near.forEach(function(c){push(c.id,3);});"
+                + "  var hex=0,hexNear=[];"
+                + "  var re2=/\\\\?[\"']([0-9a-f]{32,64})\\\\?[\"']/g;"
+                + "  while((m=re2.exec(t))){"
+                + "    hex++;"
+                + "    if(out.length)continue;"
+                + "    var d2=1e9;occ.forEach(function(o){d2=Math.min(d2,Math.abs(m.index-o));});"
+                + "    if(d2<=1000)hexNear.push({id:m[1],d:d2});"
+                + "  }"
+                + "  hexNear.sort(function(a,b){return a.d-b.d;});"
+                + "  hexNear.slice(0,4).forEach(function(c){push(c.id,4);});"
+                + "  out.sort(function(a,b){return a.tier-b.tier;});"
+                + "  return {list:out.map(function(c){return c.id;}),csr:csrs.length,hex:hex,"
+                + "    exact:out.filter(function(c){return c.tier===1;}).length};"
+                + "}"
+                + "function saExtractId(t){var ex=saExtractIds(t);return ex.list.length?ex.list[0]:null;}"
+                + "function saChunkRefs(t,out){"
+                + "  var seen={};out.forEach(function(u){seen[u]=1;});"
+                + "  function push(u){if(!seen[u]){seen[u]=1;out.push(u);}}"
+                + "  var a=t.match(/_next\\/static\\/[A-Za-z0-9._\\/-]+\\.js/g)||[];"
+                + "  a.forEach(function(r){push('/'+r);});"
+                + "  var b=t.match(/static\\/immutable\\/chunks\\/[A-Za-z0-9_-]+\\.js/g)||[];"
+                + "  b.forEach(function(r){push('/_next/'+r);});"
+                + "  var c=t.match(/static\\/chunks\\/[A-Za-z0-9._\\/-]+\\.js/g)||[];"
+                + "  c.forEach(function(r){push('/_next/'+r);});"
+                + "}"
+                + "async function saPost(actId,tag){"
+                + "  var bodies=['[{\"includeAgreement\":false}]','[]'];"
+                + "  for(var i=0;i<bodies.length;i++){"
+                + "    var r;"
+                + "    try{r=await saTimedFetch('/',{method:'POST',credentials:'include',"
+                + "      headers:{'Accept':'text/x-component',"
+                + "        'Content-Type':'text/plain;charset=UTF-8','Next-Action':actId},"
+                + "      body:bodies[i]},SA_FETCH_MS);}"
+                + "    catch(e){diag('sa fetch err');return {ok:false,status:0};}"
+                + "    diag('sa st '+r.status+' act '+tag+(i?'2':''));"
+                + "    if(r.status===409&&i===0)continue;"
+                + "    if(!r.ok)return {ok:false,status:r.status};"
+                + "    var pct=saParsePct(r.text);"
+                + "    diag('sa sub '+(r.text.indexOf('\"subscription\"')>=0?1:0)+"
+                + "      ' pct '+(pct!==null?1:0)+' len '+r.text.length);"
+                + "    if(pct!==null){var rich=saRichParse(r.text);"
+                + "      if(rich)emitPct(rich.pct,rich.qs,rich.resetMs,rich);"
+                + "      else emitPct(pct,'',0,null);"
+                + "      return {ok:true,status:r.status};}"
+                + "    return {ok:false,status:r.status};"
+                + "  }"
+                + "  return {ok:false,status:409};"
+                + "}"
+                + "async function saExpand(addUrl,initial,deadline){"
+                + "  var bid=null;"
+                + "  for(var q=0;q<initial.length;q++){"
+                + "    var bm=initial[q].match(/\\/_next\\/static\\/([^\\/]+)\\//);"
+                + "    if(bm&&bm[1]!=='chunks'&&bm[1]!=='media'&&bm[1]!=='immutable'){"
+                + "      bid=bm[1];break;}}"
+                + "  if(bid){"
+                + "    var mans=['/_next/static/'+bid+'/_buildManifest.js',"
+                + "      '/_next/static/'+bid+'/_ssgManifest.js'];"
+                + "    for(var mi=0;mi<mans.length;mi++){"
+                + "      if(Date.now()>deadline)break;"
+                + "      try{var mr=await saTimedFetch(mans[mi],{cache:'force-cache'},SA_FETCH_MS);"
+                + "        if(!mr.ok)continue;"
+                + "        var mf=mr.text.match(/[A-Za-z0-9._\\/-]+\\.js/g)||[];"
+                + "        mf.forEach(function(f){"
+                + "          if(f.indexOf('static/')===0)addUrl('/_next/'+f);"
+                + "          else if(f.indexOf('/')===-1)addUrl('/_next/static/chunks/'+f);"
+                + "          else addUrl('/_next/static/'+f);});}catch(e){}}}"
+                + "  try{if(Date.now()<=deadline){"
+                + "    var hr=await saTimedFetch(location.pathname,"
+                + "      {credentials:'include'},SA_FETCH_MS);"
+                + "    var refs=[];saChunkRefs(hr.text,refs);refs.forEach(addUrl);}}catch(e){}"
+                + "}"
+                + "async function saScan(priority,initial,deadline){"
+                + "  var seen={},queue=[];"
+                + "  function addUrl(u){"
+                + "    try{var abs=new URL(u,location.href).href;}catch(e){return;}"
+                + "    if(abs.indexOf('/_next/static/')===-1||abs.indexOf('.js')===-1)return;"
+                + "    if(seen[abs])return;seen[abs]=1;queue.push(abs);}"
+                + "  priority.forEach(addUrl);initial.forEach(addUrl);"
+                + "  var scanned=0,nameHits=0,idx=0,expanded=false,lastProg=0;"
+                + "  var cand=[],candSeen={},exact=0;"
+                + "  function addCand(list){list.forEach(function(id){"
+                + "    if(saValidId(id)&&!candSeen[id]&&cand.length<8){candSeen[id]=1;cand.push(id);}});}"
+                + "  while(idx<queue.length&&scanned<SA_CAP){"
+                + "    if(Date.now()>deadline){"
+                + "      diag('sa scan timeout '+scanned+' cand '+cand.length);"
+                + "      return {list:cand,exact:exact,scanned:scanned,timeout:true};}"
+                + "    var batch=queue.slice(idx,idx+SA_CONC);idx+=batch.length;"
+                + "    var texts=await Promise.all(batch.map(async function(u){"
+                + "      try{var r=await saTimedFetch(u,{cache:'force-cache'},SA_FETCH_MS);"
+                + "        return r.ok?r.text:null;}catch(e){return null;}}));"
+                + "    var batchExact=0;"
+                + "    for(var j=0;j<texts.length;j++){"
+                + "      scanned++;var t=texts[j];if(!t)continue;"
+                + "      var refs=[];saChunkRefs(t,refs);refs.forEach(addUrl);"
+                + "      if(t.indexOf('fetchSubscription')!==-1){"
+                + "        nameHits++;var ex=saExtractIds(t);addCand(ex.list);"
+                + "        batchExact+=ex.exact;exact+=ex.exact;"
+                + "        diag('sa name len '+t.length+' cand '+ex.list.length+"
+                + "          ' csr '+ex.csr+' hex '+ex.hex+' exact '+ex.exact);}"
+                + "      if(scanned-lastProg>=100){lastProg=scanned;"
+                + "        diag('sa prog '+scanned+' name '+nameHits+' cand '+cand.length);}}"
+                + "    if(batchExact>0){"
+                + "      diag('sa scan '+scanned+' name '+nameHits+' cand '+cand.length);"
+                + "      return {list:cand,exact:exact,scanned:scanned,timeout:false};}"
+                + "    if(idx>=queue.length&&!expanded){"
+                + "      expanded=true;"
+                + "      await saExpand(addUrl,initial,deadline);"
+                + "      diag('sa expand q '+queue.length);}}"
+                + "  diag('sa scan '+scanned+' name '+nameHits+' cand '+cand.length);"
+                + "  return {list:cand,exact:exact,scanned:scanned,timeout:Date.now()>deadline};"
+                + "}"
+                + "async function saRun(){"
+                + "  diag('sa start');"
+                + "  if(!/(^|\\.)muse\\.ai$/.test(location.hostname||'')){"
+                + "    diag('sa skip host');reportEvt('QUOTA_ACTION_SKIP',{});return;}"
+                + "  var initial=[];"
+                + "  try{performance.getEntriesByType('resource').forEach(function(r){"
+                + "      if(r&&r.name&&r.name.indexOf('/_next/static/')!==-1&&"
+                + "        r.name.indexOf('.js')!==-1)initial.push(r.name);});"
+                + "    document.querySelectorAll('script[src],link[href]').forEach(function(el){"
+                + "      var u=el.src||el.href||'';"
+                + "      if(u.indexOf('/_next/static/')!==-1&&u.indexOf('.js')!==-1)"
+                + "        initial.push(u);});}catch(e){}"
+                + "  diag('sa chunks '+initial.length);"
+                + "  var seed=saSeed();"
+                + "  if(seed){"
+                + "    diag('sa seed 1');"
+                + "    var r0=await saPost(seed,'seed');"
+                + "    if(r0.ok)return;"
+                + "    if(r0.status===409){"
+                + "      diag('sa seed stale');saForget(seed);"
+                + "      reportEvt('QUOTA_ACTION_STALE',{actionId:seed});seed=null;}"
+                + "    else if(r0.status===0){diag('sa done no emit');return;}"
+                + "  }"
+                + "  if(!seed&&initial.length===0){"
+                + "    diag('sa skip 0');reportEvt('QUOTA_ACTION_SKIP',{});return;}"
+                + "  var priority=[],tried={},triedN=0,candExact=0,scanned=false,anyNet=false;"
+                + "  async function saTryList(list){"
+                + "    var fresh=list.filter(function(id){return saValidId(id)&&!tried[id];});"
+                + "    if(!fresh.length)return false;"
+                + "    diag('sa cand '+fresh.length+' exact '+candExact);"
+                + "    for(var ci=0;ci<fresh.length;ci++){"
+                + "      tried[fresh[ci]]=1;triedN++;"
+                + "      diag('sa try '+triedN);"
+                + "      var r1=await saPost(fresh[ci],'disc'+triedN);"
+                + "      diag('sa try '+triedN+' st '+r1.status+' ok '+(r1.ok?1:0));"
+                + "      if(r1.ok){"
+                + "        saRemember(fresh[ci]);"
+                + "        reportEvt('QUOTA_ACTION_FOUND',{actionId:fresh[ci]});"
+                + "        return true;}"
+                + "      if(r1.status===0)anyNet=true;}"
+                + "    return false;"
+                + "  }"
+                + "  var subCand=[];"
+                + "  try{"
+                + "    var sr=await saTimedFetch('/subscriptions',"
+                + "      {credentials:'include',headers:{'Accept':'text/html'}},SA_FETCH_MS);"
+                + "    var pct=saParsePct(sr.text);"
+                + "    var refs=[];saChunkRefs(sr.text,refs);priority=refs;"
+                + "    diag('sa subpage q '+priority.length+' pct '+(pct!==null?1:0));"
+                + "    if(pct!==null){"
+                + "      var rich=saRichParse(sr.text);"
+                + "      if(rich)emitPct(rich.pct,rich.qs,rich.resetMs,rich);"
+                + "      else emitPct(pct,'',0,null);"
+                + "      return;}"
+                + "    var ex0=saExtractIds(sr.text);subCand=ex0.list;candExact+=ex0.exact;"
+                + "    if(ex0.list.length||ex0.csr)"
+                + "      diag('sa subpage cand '+ex0.list.length+' csr '+ex0.csr+' exact '+ex0.exact);"
+                + "  }catch(e){diag('sa subpage q 0 pct 0');}"
+                + "  if(subCand.length&&await saTryList(subCand))return;"
+                + "  if(window.__museSaAllow){"
+                + "    var missAt=0;"
+                + "    try{missAt=parseInt("
+                + "      localStorage.getItem('__museSubDiscMissAt')||'0',10)||0;}catch(e){}"
+                + "    if(Date.now()-missAt<600000){diag('sa scan cooldown');}"
+                + "    else{"
+                + "      scanned=true;"
+                + "      var res=await saScan(priority,initial,Date.now()+SA_DEADLINE_MS);"
+                + "      candExact+=res.exact;"
+                + "      if(res.list.length&&await saTryList(res.list))return;}}"
+                + "  else if(!subCand.length){diag('sa wait seed');}"
+                + "  if(triedN>0||scanned){"
+                + "    if(anyNet){reportEvt('QUOTA_ACTION_SKIP',{});}"
+                + "    else if(scanned||candExact>0){"
+                + "      try{localStorage.setItem('__museSubDiscMissAt',"
+                + "        String(Date.now()));}catch(e){}"
+                + "      reportEvt('QUOTA_ACTION_MISS',{});}}"
+                + "  var r2=await saPost(DEFAULT_SUB_ACT,'def');"
+                + "  if(r2.ok)return;"
+                + "  diag('sa done no emit');"
+                + "}"
+                + "async function saRunGuarded(){"
+                + "  if(window.__museSaRunning){window.__museSaRerun=true;return;}"
+                + "  window.__museSaRunning=true;"
+                + "  try{await saRun();}catch(e){diag('sa err');}"
+                + "  window.__museSaRunning=false;"
+                + "  if(window.__museSaRerun){"
+                + "    window.__museSaRerun=false;saRunGuarded();}"
+                + "}"
+                ;
+    }
+
+    /** 非池账号额度探测：种子/单飞由原生决定，逻辑见 quotaDiscoveryJs。 */
+    public static String buildStandaloneQuotaProbeScript(long accountId) {
+        return buildStandaloneQuotaProbeScript(accountId, null, true, false);
+    }
+
+    public static String buildStandaloneQuotaProbeScript(
+            long accountId, String seedActionId, boolean allowScan, boolean force) {
+        return "(function(){try{"
+                + "var now=Date.now();if(!" + force
+                + "&&window.__museStandaloneQuotaAt"
+                + "&&(now-window.__museStandaloneQuotaAt)<20000)return;"
+                + "window.__museStandaloneQuotaAt=now;"
+                + "var DEFAULT_SUB_ACT='" + DEFAULT_SUBSCRIPTION_ACTION_ID + "';"
+                + "var SEED_ACT=" + jsSeedLiteral(seedActionId)
+                + ";var ALLOW_SCAN=" + allowScan + ";"
+                + "window.__museSaAllow=ALLOW_SCAN;window.__museSaSeed=SEED_ACT;"
+                + "function diag(d){try{var raw=JSON.stringify({__musePool:true,poolId:'',accountId:"
+                + accountId
+                + ",type:'QUOTA_DIAG',detail:String(d).slice(0,120)});"
+                + "if(window.MusePool&&window.MusePool.onPoolEvent)"
+                + "window.MusePool.onPoolEvent(raw);}catch(e){}}"
+                + "function emitPct(pct,qs,resetMs,rich){diag('sa emit '+pct);"
+                + "try{var raw=JSON.stringify({__musePool:true,poolId:'',accountId:"
+                + accountId
+                + ",type:'QUOTA_STATUS',weeklyPercentUsed:pct,"
+                + "weeklyQuotaStatus:qs||'',weeklyResetAtMs:resetMs||0,"
+                + "topupBalance:rich?rich.topupBalance:-1,"
+                + "topupTotal:rich?rich.topupTotal:-1,"
+                + "usageLabel:rich?rich.usageLabel:'',"
+                + "topupLabel:rich?rich.topupLabel:''});"
+                + "if(window.MusePool&&window.MusePool.onPoolEvent)"
+                + "window.MusePool.onPoolEvent(raw);}catch(e){}}"
+                + "function reportEvt(type,extra){try{var o={__musePool:true,poolId:'',accountId:"
+                + accountId
+                + ",type:type};if(extra&&extra.actionId)o.actionId=extra.actionId;"
+                + "if(window.MusePool&&window.MusePool.onPoolEvent)"
+                + "window.MusePool.onPoolEvent(JSON.stringify(o));}catch(e){}}"
+                + quotaDiscoveryJs()
+                + "saRunGuarded();"
+                + "}catch(e){}})();";
+    }
+
+    /**
+     * 额度探针（移植 iOS MuseLauncher 做法）：劫持 window.fetch 旁听同源
+     * POST / 或 usage|subscription|quota|billing 响应，正则提取 percentUsed；
+     * 学到带 next-action 的请求后存 localStorage，定时/可见/切账号时重放刷新。
+     * 结果经 MusePool 桥以 QUOTA_STATUS 回传（weeklyPercentUsed，剩余=100-已用）。
+     * 输入中推迟 30s，15s 节流；DOM 文本 % used 兜底。
+     */
+    public static String buildUsageProbeScript(long accountId) {
+        return "(function(){try{"
+                + "if(window.__museUsageProbe)return;window.__museUsageProbe=true;"
+                + "function diag(d){try{var raw=JSON.stringify({__musePool:true,poolId:'',accountId:" + accountId + ",type:'QUOTA_DIAG',detail:String(d).slice(0,120)});if(window.MusePool&&window.MusePool.onPoolEvent)window.MusePool.onPoolEvent(raw);}catch(e){}}"
+                + "diag('probe-installed');"
+                + "function send(v){diag('percentUsed-parsed');try{var pct=Math.max(0,Math.min(100,Math.round(v)));var raw=JSON.stringify({__musePool:true,poolId:'',accountId:" + accountId + ",type:'QUOTA_STATUS',weeklyPercentUsed:pct,weeklyQuotaStatus:'',weeklyResetAtMs:0,topupBalance:-1,topupTotal:-1});if(window.MusePool&&window.MusePool.onPoolEvent)window.MusePool.onPoolEvent(raw);}catch(e){}}"
+                + "function parsePercentUsed(t){if(!t)return null;var m=t.match(/\\\\?\"percentUsed\\\\?\"\\s*:\\s*(\\d+(?:\\.\\d+)?)/);if(!m)return null;var v=parseFloat(m[1]);return (v>=0&&v<=100)?v:null;}"
+                + "function scanText(t){if(!t)return false;var pv=parsePercentUsed(t);if(pv!==null){send(pv);return true;}"
+                + "var patterns=[/(\\d{1,3}(?:\\.\\d+)?)\\s*%\\s*(?:used|已使用|已用)/i,/(?:used|已使用|已用)[^%]{0,20}?(\\d{1,3}(?:\\.\\d+)?)\\s*%/i,/(?:额度|用量|使用量)[^%]{0,40}?(\\d{1,3}(?:\\.\\d+)?)\\s*%/];"
+                + "for(var i=0;i<patterns.length;i++){var m=t.match(patterns[i]);if(m){var v=parseFloat(m[1]);if(v>=0&&v<=100){send(v);return true;}}}return false;}"
+                + "var lastInputAt=0,editableFocused=false,refreshDeferred=false;"
+                + "function isEditable(el){return !!el&&(el.tagName==='TEXTAREA'||el.tagName==='INPUT'||el.isContentEditable);}"
+                + "document.addEventListener('input',function(){lastInputAt=Date.now();},true);"
+                + "document.addEventListener('focusin',function(e){editableFocused=isEditable(e.target);},true);"
+                + "document.addEventListener('focusout',function(){editableFocused=false;},true);"
+                + "function isTyping(){return Date.now()-lastInputAt<3000;}"
+                + "function scanAll(){if(isTyping())return;try{scanText(document.body?document.body.innerText:'');}catch(e){}}"
+                + "function headerVal(headers,name){if(!headers)return null;try{if(typeof headers.get==='function')return headers.get(name);}catch(e){}"
+                + "if(Array.isArray(headers)){for(var i=0;i<headers.length;i++){if(headers[i]&&String(headers[i][0]).toLowerCase()===name)return headers[i][1];}return null;}"
+                + "for(var k in headers){if(k.toLowerCase()===name)return headers[k];}return null;}"
+                + "window.__museSniffDiag=0;"
+                + "try{if(window.XMLHttpRequest&&!XMLHttpRequest.prototype.__museUsageWrapped){var xo=XMLHttpRequest.prototype.open,xs=XMLHttpRequest.prototype.send,xh=XMLHttpRequest.prototype.setRequestHeader;"
+                + "XMLHttpRequest.prototype.open=function(m,u){this.__museM=String(m||'GET').toUpperCase();this.__museU=u;this.__museAct=null;return xo.apply(this,arguments);};"
+                + "XMLHttpRequest.prototype.setRequestHeader=function(k,v){if(String(k).toLowerCase()==='next-action')this.__museAct=v;return xh.apply(this,arguments);};"
+                + "XMLHttpRequest.prototype.send=function(body){var xhr=this;try{xhr.addEventListener('load',function(){try{var u=new URL(xhr.__museU,location.href);if(u.origin!==location.origin)return;var t=(xhr.responseType===''||xhr.responseType==='text')?xhr.responseText:'';if(!t||t.length>=600000)return;var pv=parsePercentUsed(t);var pathT=u.pathname.split('/').map(function(seg){return seg.length>16?':id':seg;}).join('/').slice(0,48);if(window.__museSniffDiag<40&&(xhr.__museM==='POST'||xhr.__museAct||pv!==null)){window.__museSniffDiag++;diag('sniff xhr '+xhr.__museM+' '+pathT+' act '+(xhr.__museAct?1:0)+' st '+xhr.status+' pct '+(pv!==null?1:0));}if(pv!==null)send(pv);if(xhr.__museM==='POST'&&xhr.__museAct&&t.indexOf('percentUsed')>=0&&typeof body==='string'){try{localStorage.setItem('__museUsageAction',xhr.__museAct);localStorage.setItem('__museUsageBody',body);localStorage.setItem('__museUsagePath',u.pathname);diag('action-learned');}catch(e){}}}catch(e){}});}catch(e){}return xs.apply(this,arguments);};"
+                + "XMLHttpRequest.prototype.__museUsageWrapped=true;}}catch(e){}"
+                + "var ofetch=window.fetch;"
+                + "if(ofetch&&!ofetch.__museUsageWrapped){var wrapped=function(){var input=arguments[0];var init=arguments[1]||{};"
+                + "var reqUrl=(input&&input.url)?input.url:input;var method=String(init.method||(input&&input.method)||'GET').toUpperCase();"
+                + "var action=headerVal(init.headers,'next-action')||headerVal(input&&input.headers,'next-action');"
+                + "var bodyPromise;if(init.body!=null){bodyPromise=Promise.resolve(typeof init.body==='string'?init.body:null);}"
+                + "else if(input&&typeof input.clone==='function'){bodyPromise=input.clone().text().catch(function(){return null;});}"
+                + "else{bodyPromise=Promise.resolve(null);}"
+                + "var u0=null;try{u0=new URL(reqUrl,location.href);}catch(e){}"
+                + "if(!u0||u0.origin!==location.origin)return ofetch.apply(this,arguments);"
+                + "var pathT=u0.pathname.split('/').map(function(seg){return seg.length>16?':id':seg;}).join('/').slice(0,48);"
+                + "return ofetch.apply(this,arguments).then(function(resp){try{var ct=(resp.headers.get('content-type')||'');if(!/(text|json|x-component)/i.test(ct))return resp;var clen=parseInt(resp.headers.get('content-length')||'0',10);if(clen>600000)return resp;"
+                + "resp.clone().text().then(function(t){if(!t||t.length>=600000)return;var pv=parsePercentUsed(t);"
+                + "if(window.__museSniffDiag<40&&(method==='POST'||action||pv!==null)){window.__museSniffDiag++;diag('sniff '+method+' '+pathT+' act '+(action?1:0)+' st '+resp.status+' pct '+(pv!==null?1:0));}"
+                + "if(pv!==null)send(pv);"
+                + "if(method==='POST'&&action&&t.indexOf('percentUsed')>=0){bodyPromise.then(function(b){if(b!=null){try{localStorage.setItem('__museUsageAction',action);localStorage.setItem('__museUsageBody',b);localStorage.setItem('__museUsagePath',u0.pathname);diag('action-learned');}catch(e){}}});}"
+                + "if(pv===null&&(method==='POST'||/usage|subscription|quota|billing/i.test(u0.pathname)))scanText(t);});}catch(e){}return resp;});};"
+                + "wrapped.__museUsageWrapped=true;window.fetch=wrapped;}"
+                + "var lastRefresh=0;"
+                + "window.__museRefreshUsage=function(force){"
+                + "if(isTyping()){if(!refreshDeferred){refreshDeferred=true;setTimeout(function(){refreshDeferred=false;window.__museRefreshUsage(true);},30000);}return;}"
+                + "var now=Date.now();if(!force&&now-lastRefresh<15000)return;lastRefresh=now;if(!ofetch)return;"
+                + "var action=null,body=null,path='/';try{action=localStorage.getItem('__museUsageAction');body=localStorage.getItem('__museUsageBody');path=localStorage.getItem('__museUsagePath')||'/';}catch(e){}"
+                + "if(!action||body==null){diag('refresh-no-action');scanAll();return;}"
+                + "ofetch(path,{method:'POST',headers:{'next-action':action,'content-type':'text/plain;charset=UTF-8'},credentials:'include',body:body})"
+                + ".then(function(r){diag('refresh-status-'+r.status);return r.text();}).then(function(t){var pv=parsePercentUsed(t);if(pv!==null){send(pv);return;}diag('refresh-no-percentUsed');"
+                + "try{localStorage.removeItem('__museUsageAction');localStorage.removeItem('__museUsageBody');}catch(e){}}).catch(function(){});};"
+                + "setInterval(function(){window.__museRefreshUsage();},600000);"
+                + "document.addEventListener('visibilitychange',function(){if(!document.hidden)window.__museRefreshUsage();});"
+                + "setTimeout(scanAll,2000);setTimeout(function(){window.__museRefreshUsage();},3500);"
+                + "}catch(e){}})();";
+    }
+
+    public static String buildRefreshUsageScript(boolean force) {
+        return "(function(){try{if(window.__museRefreshUsage){window.__museRefreshUsage(" + (force ? "true" : "false") + ");return '1';}return '0';}catch(e){return '0';}})();";
+    }
+
     public static String buildTriggerSendScript() {
         return "(function(){try{if(window.__musePoolBridge&&window.__musePoolBridge.triggerSendNow){return window.__musePoolBridge.triggerSendNow()?'1':'0';}return '0';}catch(e){return '0';}})();";
     }
@@ -113,6 +568,11 @@ public final class MergedPoolBridgeHelper {
     }
 
     public static String buildStartBridgeScript(String poolId, String poolName, long accountId) {
+        return buildStartBridgeScript(poolId, poolName, accountId, null, true);
+    }
+
+    public static String buildStartBridgeScript(String poolId, String poolName, long accountId,
+                                                String seedActionId, boolean allowScan) {
         String jsPoolId = JSONObject.quote(poolId == null ? "" : poolId);
         String jsPoolName = JSONObject.quote(poolName == null ? "" : poolName);
         return "(function(){"
@@ -128,6 +588,11 @@ public final class MergedPoolBridgeHelper {
                 + "var active=true,paused=false,lastQuotaAt=0,lastProbeAt=0,lastTurnProbeAt=0,probeInFlight=false,lastTitleSig='',lastHistorySig='',lastMissingPath='',pollTimer=null,quotaTimer=null,domObserver=null,origFetch=null,closeDrawerOnResume=false,autoOpenTimer=null;"
                 + "var mergedItems=prevItems,mergedHeader=prevHeader,quotaGuard=prevGuard,bypassGuardOnce=false;"
                 + "var DEFAULT_SUB_ACT='" + DEFAULT_SUBSCRIPTION_ACTION_ID + "';"
+                + "var SEED_ACT=" + jsSeedLiteral(seedActionId) + ";var ALLOW_SCAN=" + allowScan + ";"
+                + "function diag(d){emit({type:'QUOTA_DIAG',detail:String(d).slice(0,120)});}"
+                + "function emitPct(pct,qs,resetMs,rich){diag('sa emit '+pct);emit({type:'QUOTA_STATUS',weeklyPercentUsed:pct,weeklyQuotaStatus:qs||'',weeklyResetAtMs:resetMs||0,topupBalance:rich?rich.topupBalance:-1,topupTotal:rich?rich.topupTotal:-1,usageLabel:rich?rich.usageLabel:'',topupLabel:rich?rich.topupLabel:''});}"
+                + "function reportEvt(type,extra){var o={type:type};if(extra&&extra.actionId)o.actionId=extra.actionId;emit(o);}"
+                + quotaDiscoveryJs()
                 + "var RE_NEW_CHAT=/(新旁聊|发起旁聊|new\\s*side\\s*chat|new\\s*chat|new\\s*thread|新建对话|新对话)/i;"
                 + "var RE_QUOTA=/(已用完使用额度|使用额度已用完|你的使用额度已用完|out\\s*of\\s*usage|out_of_credits|quota\\s*exceeded|rate\\s*limit|limit\\s*reached|out\\s*of\\s*credits|insufficient\\s*credits|too\\s*many\\s*requests|usage\\s*limit|额度不足|额度已用完|次数已用完|次数用完|点数不足|积分不足|今日已达上限|达到上限|请求过于频繁)/i;"
                 + "var RE_OOC_CHIP=/^(已用完使用额度|已用完。|Out of usage\\.?)$/i;"
@@ -164,28 +629,16 @@ public final class MergedPoolBridgeHelper {
                 + "    return true;"
                 + "  }catch(e){return false;}"
                 + "}"
-                + "async function discoverSubActionId(){"
-                + "  if(window.__museSubActionId)return window.__museSubActionId;"
-                + "  try{"
-                + "    var res=performance.getEntriesByType('resource');"
-                + "    var re=/createServerReference\\([\"']([0-9a-f]{32,64})[\"'][^)]{0,140}fetchSubscriptionAction/;"
-                + "    for(var i=0;i<res.length;i++){"
-                + "      var u=res[i]&&res[i].name||'';if(u.indexOf('/_next/static/')===-1||u.indexOf('.js')===-1)continue;"
-                + "      try{var r=await fetch(u,{cache:'force-cache'});if(!r.ok)continue;var t=await r.text();if(t.indexOf('fetchSubscriptionAction')===-1)continue;var m=t.match(re);if(m&&m[1]){window.__museSubActionId=m[1];return m[1];}}catch(e){}"
-                + "    }"
-                + "  }catch(e){}"
-                + "  window.__museSubActionId=DEFAULT_SUB_ACT;return DEFAULT_SUB_ACT;"
-                + "}"
+                + "async function discoverSubActionId(){return saSeed()||DEFAULT_SUB_ACT;}"
                 + "async function probeQuota(force){"
                 + "  if(!active||probeInFlight)return;"
-                + "  var now=Date.now();if(!force&&(paused||document.hidden||(now-lastProbeAt)<20000))return;"
+                + "  var now=Date.now();"
+                + "  if(!force&&(paused||document.hidden||(now-lastProbeAt)<20000))return;"
                 + "  probeInFlight=true;lastProbeAt=now;"
-                + "  try{"
-                + "    var actId=await discoverSubActionId();"
-                + "    var f=origFetch||window.fetch;"
-                + "    var resp=await f('/',{method:'POST',credentials:'include',headers:{'Accept':'text/x-component','Content-Type':'text/plain;charset=UTF-8','Next-Action':actId},body:'[{\"includeAgreement\":false}]'});"
-                + "    if(resp&&resp.ok){var txt=await resp.text();parseAndEmitSubscriptionText(txt);}"
-                + "  }catch(e){}finally{probeInFlight=false;}"
+                + "  window.__museSaAllow=ALLOW_SCAN;"
+                + "  window.__museSaSeed=saValidId(window.__museSubActionId)?"
+                + "    window.__museSubActionId:SEED_ACT;"
+                + "  try{await saRunGuarded();}catch(e){}finally{probeInFlight=false;}"
                 + "}"
                 + "function onKeyDownCapture(e){"
                 + "  if(!active||bypassGuardOnce||quotaGuard==='allow'||!e)return;"
@@ -430,7 +883,7 @@ public final class MergedPoolBridgeHelper {
                 + "document.addEventListener('visibilitychange',onVis);"
                 + "try{if(typeof window.fetch==='function'&&!window.fetch.__musePoolWrapped){origFetch=window.fetch;var wrapped=function(){var args=arguments;return origFetch.apply(this,args).then(function(resp){try{if(active&&resp){if(resp.status===429||resp.status===402){emitQuota('HTTP '+resp.status);}else if(resp.ok){var ct=(resp.headers&&resp.headers.get&&resp.headers.get('content-type'))||'';if(ct.indexOf('text/x-component')!==-1){resp.clone().text().then(function(tx){if(tx&&tx.indexOf('\"subscription\"')!==-1)parseAndEmitSubscriptionText(tx);}).catch(function(){});}}}}catch(e){}return resp;});};wrapped.__musePoolWrapped=true;window.fetch=wrapped;}}catch(e){}"
                 + "try{domObserver=new MutationObserver(function(muts){if(!active||paused||document.hidden)return;var needDrawer=false,sawAsst=false,needHeader=false;for(var i=0;i<muts.length;i++){var added=muts[i].addedNodes;for(var j=0;j<added.length;j++){var n=added[j];checkNodeForQuota(n);if(n&&n.nodeType===1){if((n.getAttribute&&n.getAttribute('data-testid')==='hatch-chat-search-toolbar')||(n.querySelector&&n.querySelector('[data-testid=\"hatch-chat-search-toolbar\"]'))){needDrawer=true;}if((n.getAttribute&&(n.getAttribute('data-testid')==='hatch-chat-leading-controls'||n.getAttribute('data-testid')==='hatch-chat-switcher-trigger'))||(n.querySelector&&n.querySelector('[data-testid=\"hatch-chat-leading-controls\"],[data-testid=\"hatch-chat-switcher-trigger\"]'))){needHeader=true;}if((n.getAttribute&&n.getAttribute('data-message-role')==='assistant')||(n.querySelector&&n.querySelector('[data-message-role=\"assistant\"]'))){sawAsst=true;}}}}if(needHeader)setTimeout(ensureSideChatSwitcher,40);if(needDrawer)setTimeout(renderMergedHistoryInsideDrawer,60);if(sawAsst&&Date.now()-lastTurnProbeAt>12000){lastTurnProbeAt=Date.now();setTimeout(function(){probeQuota(true);},2600);}});if(document.body)domObserver.observe(document.body,{childList:true,subtree:true});}catch(e){}"
-                + "pollTimer=setInterval(scrapeHistory,6000);quotaTimer=setInterval(function(){probeQuota(false);},90000);setTimeout(ensureSideChatSwitcher,180);setTimeout(scrapeHistory,900);setTimeout(function(){probeQuota(true);},1200);"
+                + "pollTimer=setInterval(scrapeHistory,6000);quotaTimer=setInterval(function(){probeQuota(false);},90000);setTimeout(ensureSideChatSwitcher,180);setTimeout(scrapeHistory,900);setTimeout(function(){probeQuota(true);},4000);"
                 + "window.__musePoolBridge={version:VER,poolId:POOL_ID,poolName:POOL_NAME,accountId:ACCT_ID,_mergedItems:mergedItems,_mergedHeader:mergedHeader,_quotaGuard:quotaGuard,emit:emit,scrapeHistory:scrapeHistory,probeQuota:probeQuota,triggerSendNow:triggerSendNow,"
                 + "onQuotaSignal:function(sig){if(active)emitQuota(sig||'ws:out_of_credits');},"
                 + "setQuotaGuard:function(mode){quotaGuard=(mode&&typeof mode==='string')?mode:'allow';this._quotaGuard=quotaGuard;},"
@@ -817,6 +1270,7 @@ public final class MergedPoolBridgeHelper {
             ev.topupBalance = root.optLong("topupBalance", -1L);
             ev.topupTotal = root.optLong("topupTotal", -1L);
             ev.usageLabel = root.optString("usageLabel", "");
+            ev.actionId = root.optString("actionId", "");
             ev.topupLabel = root.optString("topupLabel", "");
 
             JSONArray previews = root.optJSONArray("stitchPreviews");

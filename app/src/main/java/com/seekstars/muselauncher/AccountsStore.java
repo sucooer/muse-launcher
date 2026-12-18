@@ -147,6 +147,7 @@ public class AccountsStore {
             Account c = new Account(a.id, a.name);
             c.avatar = a.avatar;
             c.hasImage = a.hasImage;
+            c.autoAvatar = a.autoAvatar;
             c.shortcutToken = a.shortcutToken;
             c.proxy = toPersistedProxy(a.proxy);
             c.proxySubscription = a.proxySubscription;

@@ -21,6 +21,7 @@
             <!-- 左侧窄条（收起态账号列表） -->
             <LinearLayout
                 android:id="@+id/rail"
+                android:visibility="gone"
                 android:layout_width="56dp"
                 android:layout_height="match_parent"
                 android:background="@color/rail_bg"
@@ -117,22 +118,10 @@
                         android:visibility="gone" />
                 </FrameLayout>
 
-                <ScrollView
+                <View
                     android:layout_width="match_parent"
                     android:layout_height="0dp"
-                    android:layout_weight="1"
-                    android:scrollbars="none"
-                    android:overScrollMode="never">
-
-                    <LinearLayout
-                        android:id="@+id/railAvatars"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="vertical"
-                        android:gravity="center_horizontal"
-                        android:paddingTop="2dp"
-                        android:paddingBottom="2dp" />
-                </ScrollView>
+                    android:layout_weight="1" />
 
                 <!-- 日夜模式切换 -->
                 <FrameLayout
@@ -167,21 +156,6 @@
                         app:tint="@color/icon_primary" />
                 </FrameLayout>
 
-                <FrameLayout
-                    android:layout_width="48dp"
-                    android:layout_height="48dp"
-                    android:layout_gravity="center_horizontal">
-
-                    <ImageButton
-                        android:id="@+id/btnRailAdd"
-                        android:layout_width="40dp"
-                        android:layout_height="40dp"
-                        android:layout_gravity="center"
-                        android:background="@drawable/bg_rail_add"
-                        android:contentDescription="@string/cd_add"
-                        android:src="@drawable/ic_plus"
-                        app:tint="@color/blue" />
-                </FrameLayout>
             </LinearLayout>
 
             <!-- 主区：合并虚拟账号超薄调度条 + 限额浮条 + Muse 原生网页 -->
@@ -657,33 +631,81 @@
                 </FrameLayout>
             </FrameLayout>
 
-                <!-- 底部账号栏：账号/合并池头像 + 名称 + 免费额度剩余，末尾添加 -->
-                <HorizontalScrollView
-                    android:id="@+id/bottomAccountBar"
+                <!-- 底部栏：账号/合并池头像 + 添加（可横滚）→ 设置（固定最右） -->
+                <LinearLayout
+                    android:id="@+id/bottomBarRow"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:background="@color/chat_bg"
-                    android:overScrollMode="never"
-                    android:scrollbars="none">
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <HorizontalScrollView
+                        android:id="@+id/bottomAccountBar"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:overScrollMode="never"
+                        android:scrollbars="none">
+
+                        <LinearLayout
+                            android:id="@+id/bottomAccountItems"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal"
+                            android:paddingStart="10dp"
+                            android:paddingTop="7dp"
+                            android:paddingEnd="4dp"
+                            android:paddingBottom="7dp" />
+                    </HorizontalScrollView>
 
                     <LinearLayout
-                        android:id="@+id/bottomAccountItems"
-                        android:layout_width="wrap_content"
+                        android:id="@+id/bottomSettingsItem"
+                        android:visibility="gone"
+                        android:layout_width="56dp"
                         android:layout_height="wrap_content"
-                        android:gravity="center_vertical"
-                        android:orientation="horizontal"
-                        android:paddingStart="10dp"
+                        android:background="@drawable/bg_row"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center_horizontal"
+                        android:orientation="vertical"
                         android:paddingTop="7dp"
-                        android:paddingEnd="10dp"
-                        android:paddingBottom="7dp" />
-                </HorizontalScrollView>
+                        android:paddingEnd="6dp"
+                        android:paddingBottom="7dp">
+
+                        <ImageView
+                            android:layout_width="40dp"
+                            android:layout_height="40dp"
+                            android:background="@drawable/bg_rail_btn"
+                            android:contentDescription="@string/bottom_settings"
+                            android:padding="9dp"
+                            android:src="@drawable/ic_settings"
+                            app:tint="@color/icon_primary" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="3dp"
+                            android:maxLines="1"
+                            android:text="@string/bottom_settings"
+                            android:textColor="@color/text_primary"
+                            android:textSize="11.5sp" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text=" "
+                            android:textSize="11.5sp" />
+                    </LinearLayout>
+                </LinearLayout>
             </LinearLayout>
         </LinearLayout>
 
         <!-- ======= 抽屉（展开态账号列表） ======= -->
         <LinearLayout
             android:id="@+id/drawerContent"
-            android:layout_width="274dp"
+            android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:layout_gravity="start"
             android:background="@color/drawer_bg"

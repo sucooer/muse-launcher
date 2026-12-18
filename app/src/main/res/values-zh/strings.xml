@@ -599,7 +599,15 @@
     <string name="licenses_view">查看</string>
     <string name="licenses_mihomo">本应用以独立内置二进制形式包含未修改的 mihomo v1.19.35 代理核心。\n\nmihomo 是自由软件，按 GNU 通用公共许可证第 3 版（GPL-3.0）授权，不提供任何担保。\n\n对应源码：https://github.com/MetaCubeX/mihomo/tree/v1.19.35\n\n以下为 GPL-3.0 许可证全文。</string>
     <string name="licenses_source">源码</string>
+    <string name="bottom_settings">设置</string>
+    <string name="bottom_menu_global">全局设置</string>
+    <string name="bottom_menu_update">检查更新</string>
+    <string name="bottom_menu_update_badge">新版本</string>
     <string name="bottom_account_add">添加</string>
     <string name="bottom_account_remaining_fmt">剩 %d%%</string>
     <string name="bottom_account_remaining_unknown">剩 --</string>
+    <string name="reorder_move_left">左移</string>
+    <string name="reorder_move_right">右移</string>
+    <string name="reorder_move_start">移到最前</string>
+    <string name="reorder_move_end">移到最后</string>
 </resources>

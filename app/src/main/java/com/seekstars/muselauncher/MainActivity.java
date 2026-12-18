@@ -183,6 +183,8 @@ public class MainActivity extends AppCompatActivity {
     private ImageButton btnCollapse;
     private LinearLayout railAvatars;
     private View bottomAccountBar;
+    private View bottomBarRow;
+    private View bottomSettingsItem;
     private LinearLayout bottomAccountItems;
     private LinearLayout accountList;
     private long draggingAccountId = -1;
@@ -302,6 +304,11 @@ public class MainActivity extends AppCompatActivity {
     private TextView workflowEmptyText;
     private LinearLayout workflowNodeList;
     private MergedPoolStore mergedPools;
+    /** 额度 action 发现单飞：部署级全局 id，只许一个账号扫 chunk，其余等种子广播。 */
+    private long quotaDiscOwnerId = -1L;
+    private long quotaDiscLeaseUntilMs;
+    private long quotaDiscCooldownUntilMs;
+    private String quotaDiscLastStaleId = "";
     private final Set<String> expandedPoolIds = new HashSet<>();
     private String editPoolId;
     private EditText renamePoolInput;
@@ -409,6 +416,12 @@ public class MainActivity extends AppCompatActivity {
     /** 临时用于捕获 window.open / target="_blank" 的桥接 WebView，防止泄漏 */
     private final Set<WebView> transientPopups = new HashSet<>();
     private WebView currentWebView;
+    /** 后台预加载：当前页加载完后空闲逐个预载未加载账号（并发 1），切号即秒切 */
+    private long preloadAccountId = -1L;
+    private final Runnable preloadRunnable = this::preloadNextAccount;
+    private final Runnable preloadTimeoutRunnable = () -> {
+        if (preloadAccountId >= 0L) finishPreload(preloadAccountId);
+    };
     private Context cachedThemedContext;
     private boolean timersPaused;
     private boolean inBackground;
@@ -524,12 +537,20 @@ public class MainActivity extends AppCompatActivity {
         btnRailExpand = findViewById(R.id.btnRailExpand);
         btnThemeToggle = findViewById(R.id.btnThemeToggle);
         btnFullscreen = findViewById(R.id.btnFullscreen);
-        btnRailAdd = findViewById(R.id.btnRailAdd);
         btnDrawerThemeToggle = findViewById(R.id.btnDrawerThemeToggle);
         btnCollapse = findViewById(R.id.btnCollapse);
-        railAvatars = findViewById(R.id.railAvatars);
         bottomAccountBar = findViewById(R.id.bottomAccountBar);
         bottomAccountItems = findViewById(R.id.bottomAccountItems);
+        bottomBarRow = findViewById(R.id.bottomBarRow);
+        bottomSettingsItem = findViewById(R.id.bottomSettingsItem);
+        if (bottomSettingsItem != null) {
+            bottomSettingsItem.setOnClickListener(v -> showBottomSettingsMenu(v));
+        }
+        // 彻底放弃侧边：rail 不显示，抽屉锁定关闭（仅任务/共享面板程序化打开）
+        if (rail != null) rail.setVisibility(View.GONE);
+        if (drawerLayout != null && drawerContent != null) {
+            drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_LOCKED_CLOSED, drawerContent);
+        }
         accountList = findViewById(R.id.accountList);
         accountList.setOnDragListener(this::onAccountListDrag);
         searchBox = findViewById(R.id.searchBox);
@@ -700,6 +721,14 @@ public class MainActivity extends AppCompatActivity {
         if (btnGlobalSettings != null) {
             btnGlobalSettings.setOnClickListener(v -> showGlobalSettingsDialog());
         }
+        // 原抽屉入口全部迁到底部设置菜单，抽屉内不再展示
+        for (int hideId : new int[]{R.id.tabAccounts, R.id.btnAddAccount, R.id.btnMergeAccounts,
+                R.id.btnDrawerPlugins, R.id.btnGlobalSettings, R.id.drawerBottomDivider,
+                R.id.btnDrawerThemeToggle, R.id.accCount, R.id.shieldIcon,
+                R.id.drawerFootnote, R.id.updateVersionSub, R.id.updateBadgeDot}) {
+            View hv = findViewById(hideId);
+            if (hv != null) hv.setVisibility(View.GONE);
+        }
         refreshGlobalSettingsBadgeUi();
         refreshDownloadDirUi();
         refreshUpdateCardUi();
@@ -711,11 +740,11 @@ public class MainActivity extends AppCompatActivity {
             }
         }, 3500L);
 
-        btnRailExpand.setOnClickListener(v -> drawerLayout.openDrawer(drawerContent));
+        btnRailExpand.setOnClickListener(v -> showBottomSettingsMenu(bottomSettingsItem));
         btnCollapse.setOnClickListener(v -> drawerLayout.closeDrawer(drawerContent));
         btnThemeToggle.setOnClickListener(v -> setDarkTheme(!darkTheme, true));
         btnDrawerThemeToggle.setOnClickListener(v -> setDarkTheme(!darkTheme, true));
-        btnRailAdd.setOnClickListener(v -> addAccount());
+        if (btnRailAdd != null) btnRailAdd.setOnClickListener(v -> addAccount());
         btnAddAccount.setOnClickListener(v -> addAccount());
         findViewById(R.id.btnEmptyAdd).setOnClickListener(v -> addAccount());
         btnFullscreen.setOnClickListener(v -> enterFullscreen());
@@ -739,7 +768,7 @@ public class MainActivity extends AppCompatActivity {
                 showingTaskTab = true;
                 refreshTaskBoardVisibility();
                 renderTaskBoard(true);
-                drawerLayout.openDrawer(drawerContent);
+                openSidePanel();
             });
         }
         if (tabAccounts != null) {
@@ -768,6 +797,14 @@ public class MainActivity extends AppCompatActivity {
             });
         }
         drawerLayout.addDrawerListener(new DrawerLayout.SimpleDrawerListener() {
+            @Override
+            public void onDrawerClosed(@NonNull View drawerView) {
+                if (drawerView == drawerContent && drawerLayout != null) {
+                    drawerLayout.setDrawerLockMode(
+                            DrawerLayout.LOCK_MODE_LOCKED_CLOSED, drawerContent);
+                }
+            }
+
             @Override
             public void onDrawerOpened(@NonNull View drawerView) {
                 if (drawerView == drawerContent && taskBoardEnabled && showingTaskTab && taskListDirty) {
@@ -1167,7 +1204,7 @@ public class MainActivity extends AppCompatActivity {
             }
         }
         if (cmd.showDrawer) {
-            drawerLayout.openDrawer(drawerContent);
+            showBottomSettingsMenu(bottomSettingsItem);
         }
         if (cmd.hasOpenConfig) {
             long cfgId = cmd.openConfigId >= 0 ? cmd.openConfigId : store.getCurrentId();
@@ -2351,7 +2388,8 @@ public class MainActivity extends AppCompatActivity {
         fullscreen = true;
         store.setFullscreen(true);
         rail.setVisibility(View.GONE);
-        if (bottomAccountBar != null) bottomAccountBar.setVisibility(View.GONE);
+        if (bottomBarRow != null) bottomBarRow.setVisibility(View.GONE);
+        else if (bottomAccountBar != null) bottomAccountBar.setVisibility(View.GONE);
         edgeSwipe.setVisibility(View.VISIBLE);
         // 锁定抽屉，避免左缘手势先被抽屉拦截
         drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_LOCKED_CLOSED);
@@ -2362,10 +2400,11 @@ public class MainActivity extends AppCompatActivity {
         if (!fullscreen) return;
         fullscreen = false;
         store.setFullscreen(false);
-        rail.setVisibility(View.VISIBLE);
-        if (bottomAccountBar != null) bottomAccountBar.setVisibility(View.VISIBLE);
+        rail.setVisibility(View.GONE);
+        if (bottomBarRow != null) bottomBarRow.setVisibility(View.VISIBLE);
+        else if (bottomAccountBar != null) bottomAccountBar.setVisibility(View.VISIBLE);
         edgeSwipe.setVisibility(View.GONE);
-        drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_UNLOCKED);
+        drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_LOCKED_CLOSED, drawerContent);
     }
 
     // ---------- WebView（每账号独立实例） ----------
@@ -2412,9 +2451,11 @@ public class MainActivity extends AppCompatActivity {
                     // 新一次加载开始：清错误标记，失败会由 onReceivedError 重新置位
                     webErrored.put((int) a.id, false);
                 }
-                if (mergedPools != null && url != null && MuseUrlHelper.isMusePage(url)
-                        && mergedPools.findPoolForAccount(a.id) != null) {
-                    view.evaluateJavascript(MergedPoolBridgeHelper.buildEarlyNetworkSpyScript(), null);
+                if (url != null && MuseUrlHelper.isMusePage(url)) {
+                    view.evaluateJavascript(MergedPoolBridgeHelper.buildUsageProbeScript(a.id), null);
+                    if (mergedPools != null && mergedPools.findPoolForAccount(a.id) != null) {
+                        view.evaluateJavascript(MergedPoolBridgeHelper.buildEarlyNetworkSpyScript(), null);
+                    }
                 }
                 if (a.id == store.getCurrentId()) {
                     updateBackToMuseButton();
@@ -2460,7 +2501,11 @@ public class MainActivity extends AppCompatActivity {
                     }
                 }
                 view.evaluateJavascript(MediaDownloadHelper.buildRevokeObjectUrlGuardScript(), null);
+                if (a.id == preloadAccountId && a.id != store.getCurrentId()) {
+                    finishPreload(a.id);
+                }
                 if (a.id != store.getCurrentId()) return;
+                scheduleAccountPreload(2500L);
                 if (webErrored.get((int) a.id, false)) {
                     showErrorOverlay(null); // 错误页已渲染，保持遮罩等用户重试
                 } else {
@@ -2655,6 +2700,14 @@ public class MainActivity extends AppCompatActivity {
                 + " suppressed=" + proxyAutoStartSuppressed);
         loadStartAt.put((int) a.id, SystemClock.uptimeMillis());
         Log.i("MusePerf", "load start id=" + a.id);
+        try {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                WebViewCompat.addDocumentStartJavaScript(wv,
+                        MergedPoolBridgeHelper.buildUsageProbeScript(a.id),
+                        Collections.singleton("https://muse.ai"));
+            }
+        } catch (Exception ignored) {
+        }
         wv.loadUrl(START_URL);
         webContainer.addView(wv);
         webViews.put(a.id, wv);
@@ -3126,6 +3179,7 @@ public class MainActivity extends AppCompatActivity {
     protected void onStop() {
         super.onStop();
         inBackground = true;
+        mainHandler.removeCallbacks(preloadRunnable);
         if (!isChangingConfigurations() && autoApproveLevel < AutoApproveHelper.LEVEL_FULL_BACKGROUND) {
             scheduleDelayedEviction();
         }
@@ -3201,11 +3255,83 @@ public class MainActivity extends AppCompatActivity {
             if (am != null) {
                 ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
                 am.getMemoryInfo(mi);
-                return ResourcePolicy.recommendedWebViewCapacity(mi.totalMem, am.isLowRamDevice());
+                int accounts = store != null ? store.all().size() : 6;
+                return ResourcePolicy.recommendedWebViewCapacity(
+                        mi.totalMem, am.isLowRamDevice(), accounts);
             }
         } catch (Exception ignored) {
         }
         return 2;
+    }
+
+    /** 账号增减后同步保活上限（resolveWebViewCapacity 按账号数封顶）。 */
+    private void refreshWebViewCapacity() {
+        if (webViews != null) webViews.setMaxAlive(resolveWebViewCapacity());
+    }
+
+    private void scheduleAccountPreload(long delayMs) {
+        if (isFinishing() || isDestroyed()) return;
+        mainHandler.removeCallbacks(preloadRunnable);
+        mainHandler.postDelayed(preloadRunnable, delayMs);
+    }
+
+    /**
+     * 空闲预加载一个未加载账号（并发 1）：仅当前页已加载完、前台、保活名额有余时跑；
+     * 仅预载与当前账号有效代理相同的账号——WebView 代理是进程级全局设置，
+     * 预载异代理账号会把当前页的代理切走。异代理账号只能切过去时现载。
+     */
+    private void preloadNextAccount() {
+        if (inBackground || isFinishing() || isDestroyed() || store == null) return;
+        if (preloadAccountId >= 0L) return;
+        Account cur = store.findById(store.getCurrentId());
+        if (cur == null || currentWebView == null) return;
+        if (!Boolean.TRUE.equals(webLoaded.get((int) cur.id))
+                || webErrored.get((int) cur.id, false)) {
+            scheduleAccountPreload(5000L);
+            return;
+        }
+        refreshWebViewCapacity();
+        if (webViews.size() >= webViews.capacity()) return;
+        String curProxy = effectiveProxyLinkTrimmed(cur.currentProxy());
+        for (Account a : store.all()) {
+            if (a.id == cur.id) continue;
+            WebView existing = webViews.get(a.id);
+            if (existing != null && Boolean.TRUE.equals(webLoaded.get((int) a.id))) continue;
+            if (existing == null && webViews.size() >= webViews.capacity()) return;
+            if (webErrored.get((int) a.id, false)) continue;
+            if (!curProxy.equals(effectiveProxyLinkTrimmed(a.currentProxy()))) continue;
+            preloadAccountId = a.id;
+            WebView wv = getOrCreateWebView(a);
+            if (wv == null) {
+                preloadAccountId = -1L;
+                scheduleAccountPreload(1500L);
+                return;
+            }
+            wv.setVisibility(View.INVISIBLE);
+            currentWebView.setVisibility(View.VISIBLE);
+            currentWebView.bringToFront();
+            wv.onResume();
+            wv.evaluateJavascript(MergedPoolBridgeHelper.buildSetPausedScript(false), null);
+            AppLog.log("WebView", "preload start id=" + a.id
+                    + " alive=" + webViews.size() + "/" + webViews.capacity());
+            mainHandler.removeCallbacks(preloadTimeoutRunnable);
+            mainHandler.postDelayed(preloadTimeoutRunnable, 45000L);
+            return;
+        }
+    }
+
+    private void finishPreload(long accountId) {
+        if (preloadAccountId != accountId) return;
+        preloadAccountId = -1L;
+        mainHandler.removeCallbacks(preloadTimeoutRunnable);
+        WebView wv = webViews.get(accountId);
+        if (wv != null && wv != currentWebView) {
+            wv.setVisibility(View.INVISIBLE);
+            if (!shouldKeepInactiveWebViewAlive(accountId)) wv.onPause();
+        }
+        AppLog.log("WebView", "preload done id=" + accountId
+                + " loaded=" + Boolean.TRUE.equals(webLoaded.get((int) accountId)));
+        scheduleAccountPreload(1500L);
     }
 
     /** 回收全部隐藏态非当前 WebView（保留当前账号页与所有账号的 Profile 登录数据），立即释放渲染进程内存 */
@@ -4745,6 +4871,22 @@ public class MainActivity extends AppCompatActivity {
     private boolean switchTo(long id, boolean animate) {
         Account a = store.findById(id);
         if (a == null) return false;
+        // 用户切号优先：取消待预载；正在预载别的账号则暂停它让出带宽，
+        // 其页面已部分加载，后续预载会 onResume 续上（不重建）。
+        mainHandler.removeCallbacks(preloadRunnable);
+        if (preloadAccountId >= 0L && preloadAccountId != id) {
+            WebView pw = webViews.get(preloadAccountId);
+            if (pw != null && pw != currentWebView
+                    && !shouldKeepInactiveWebViewAlive(preloadAccountId)) {
+                pw.onPause();
+            }
+            mainHandler.removeCallbacks(preloadTimeoutRunnable);
+            preloadAccountId = -1L;
+        } else if (preloadAccountId == id) {
+            mainHandler.removeCallbacks(preloadTimeoutRunnable);
+            preloadAccountId = -1L;
+        }
+        refreshWebViewCapacity();
         Account previous = store.findById(store.getCurrentId());
         applyProxyForAccount(a.id, a.currentProxy());
         WebView target = getOrCreateWebView(a);
@@ -4773,8 +4915,9 @@ public class MainActivity extends AppCompatActivity {
         target.evaluateJavascript(MergedPoolBridgeHelper.buildSetPausedScript(false), null);
         for (Map.Entry<Long, WebView> en : webViews.snapshot().entrySet()) {
             if (en.getValue() != target) {
-                en.getValue().setVisibility(
-                        shouldKeepInactiveWebViewAlive(en.getKey()) ? View.INVISIBLE : View.GONE);
+                // 已加载的非当前页保持 INVISIBLE（attached）而非 GONE：
+                // GONE 更易被 Chromium 丢弃渲染表面，切回白屏重绘像重载。
+                en.getValue().setVisibility(View.INVISIBLE);
             }
         }
         // M4: LRU 驱逐超出上限的旧账号页面（Profile 数据保留，仅页面状态丢弃）
@@ -4806,6 +4949,9 @@ public class MainActivity extends AppCompatActivity {
 
         if (animate) showSplashFor(a);
         drawerLayout.closeDrawer(drawerContent);
+        if (Boolean.TRUE.equals(webLoaded.get((int) a.id))) {
+            scheduleAccountPreload(2500L);
+        }
         return true;
     }
 
@@ -4931,9 +5077,9 @@ public class MainActivity extends AppCompatActivity {
     // ---------- 渲染 ----------
 
     private void renderAccounts() {
-        if (railAvatars == null || accountList == null) return;
+        if (accountList == null) return;
         Context tc = themedContext();
-        railAvatars.removeAllViews();
+        if (railAvatars != null) railAvatars.removeAllViews();
         accountList.removeAllViews();
         String q = query();
         int[] shownRef = new int[]{0};
@@ -4943,7 +5089,6 @@ public class MainActivity extends AppCompatActivity {
             if (pooledIds.contains(a.id)) continue;
             if (!matches(a, q)) continue;
             shown++;
-            railAvatars.addView(makeRailAvatar(tc, a));
             accountList.addView(makeDrawerRow(tc, a));
         }
         renderBottomAccountBar(tc);
@@ -4988,32 +5133,37 @@ public class MainActivity extends AppCompatActivity {
                 if (m.id == curId) { active = true; activeMember = m; break; }
                 if (m.id == pool.activeAccountId) activeMember = m;
             }
-            View tile = AvatarTile.createCircularForPool(tc, dp(44), 20f, pool, activeMember);
+            View tile = AvatarTile.createCircularForPool(tc, dp(38), 17f, pool, activeMember);
             int rem = BottomAccountQuota.poolRemainingPercent(pool, now);
             bottomAccountItems.addView(makeBottomAccountItem(tc, tile, pool.name, rem, active,
-                    v -> activateMergedPool(pool.id)));
+                    v -> activateMergedPool(pool.id),
+                    v -> { showBottomPoolMenu(v, pool); return true; }));
         }
         for (Account a : store.all()) {
             if (pooledIds.contains(a.id)) continue;
-            View tile = AvatarTile.createCircular(tc, dp(44), 20f, a);
+            View tile = AvatarTile.createCircular(tc, dp(38), 17f, a);
             int rem = BottomAccountQuota.accountRemainingPercent(pools, a.id, now);
+            if (rem < 0) rem = standaloneQuotaRemaining(a.id, now);
             bottomAccountItems.addView(makeBottomAccountItem(tc, tile, a.name, rem,
-                    a.id == curId, v -> switchTo(a.id, true)));
+                    a.id == curId, v -> switchTo(a.id, true),
+                    v -> { showAccountRowMenu(v, a); return true; }));
         }
         bottomAccountItems.addView(makeBottomAddItem(tc));
+        bottomAccountItems.addView(makeBottomSettingsItem(tc));
     }
 
     private View makeBottomAccountItem(Context tc, View tile, String name, int remainingPercent,
-                                       boolean active, View.OnClickListener onClick) {
+                                       boolean active, View.OnClickListener onClick,
+                                       View.OnLongClickListener onLongClick) {
         LinearLayout item = new LinearLayout(tc);
         item.setOrientation(LinearLayout.VERTICAL);
         item.setGravity(Gravity.CENTER_HORIZONTAL);
         item.setPadding(dp(6), dp(2), dp(6), dp(2));
-        item.setLayoutParams(new LinearLayout.LayoutParams(dp(68), ViewGroup.LayoutParams.WRAP_CONTENT));
+        item.setLayoutParams(new LinearLayout.LayoutParams(dp(60), ViewGroup.LayoutParams.WRAP_CONTENT));
         item.setContentDescription(name);
 
         FrameLayout avatarWrap = new FrameLayout(tc);
-        avatarWrap.setLayoutParams(new LinearLayout.LayoutParams(dp(50), dp(50)));
+        avatarWrap.setLayoutParams(new LinearLayout.LayoutParams(dp(38), dp(38)));
         if (active) {
             View ring = new View(tc);
             GradientDrawable ringBg = new GradientDrawable();
@@ -5021,9 +5171,9 @@ public class MainActivity extends AppCompatActivity {
             ringBg.setColor(Color.TRANSPARENT);
             ringBg.setStroke(dp(2), ContextCompat.getColor(tc, R.color.blue));
             ring.setBackground(ringBg);
-            avatarWrap.addView(ring, new FrameLayout.LayoutParams(dp(50), dp(50), Gravity.CENTER));
+            avatarWrap.addView(ring, new FrameLayout.LayoutParams(dp(38), dp(38), Gravity.CENTER));
         }
-        tile.setLayoutParams(new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER));
+        tile.setLayoutParams(new FrameLayout.LayoutParams(dp(38), dp(38), Gravity.CENTER));
         if (!active) tile.setAlpha(darkTheme ? 0.75f : 0.88f);
         avatarWrap.addView(tile);
         item.addView(avatarWrap);
@@ -5033,7 +5183,7 @@ public class MainActivity extends AppCompatActivity {
         tvName.setTextColor(active
                 ? ContextCompat.getColor(tc, R.color.blue)
                 : ContextCompat.getColor(tc, R.color.text_primary));
-        tvName.setTextSize(12.5f);
+        tvName.setTextSize(11.5f);
         tvName.setMaxLines(1);
         tvName.setEllipsize(TextUtils.TruncateAt.END);
         tvName.setGravity(Gravity.CENTER);
@@ -5053,11 +5203,12 @@ public class MainActivity extends AppCompatActivity {
                 : remainingPercent <= 5 ? 0xFFF87171
                 : remainingPercent <= 20 ? 0xFFF59E0B
                 : ContextCompat.getColor(tc, R.color.text_muted));
-        tvRem.setTextSize(11.5f);
+        tvRem.setTextSize(10.5f);
         tvRem.setGravity(Gravity.CENTER);
         item.addView(tvRem);
 
         item.setOnClickListener(onClick);
+        item.setOnLongClickListener(onLongClick);
         return item;
     }
 
@@ -5066,15 +5217,15 @@ public class MainActivity extends AppCompatActivity {
         item.setOrientation(LinearLayout.VERTICAL);
         item.setGravity(Gravity.CENTER_HORIZONTAL);
         item.setPadding(dp(6), dp(2), dp(6), dp(2));
-        item.setLayoutParams(new LinearLayout.LayoutParams(dp(68), ViewGroup.LayoutParams.WRAP_CONTENT));
+        item.setLayoutParams(new LinearLayout.LayoutParams(dp(60), ViewGroup.LayoutParams.WRAP_CONTENT));
         item.setContentDescription(getString(R.string.bottom_account_add));
 
         FrameLayout wrap = new FrameLayout(tc);
-        wrap.setLayoutParams(new LinearLayout.LayoutParams(dp(50), dp(50)));
+        wrap.setLayoutParams(new LinearLayout.LayoutParams(dp(38), dp(38)));
         TextView plus = new TextView(tc);
         plus.setText("+");
         plus.setTextColor(ContextCompat.getColor(tc, R.color.blue));
-        plus.setTextSize(26f);
+        plus.setTextSize(22f);
         plus.setGravity(Gravity.CENTER);
         plus.setIncludeFontPadding(false);
         GradientDrawable bg = new GradientDrawable();
@@ -5082,13 +5233,13 @@ public class MainActivity extends AppCompatActivity {
         bg.setColor(Color.TRANSPARENT);
         bg.setStroke(dp(2), ContextCompat.getColor(tc, R.color.blue));
         plus.setBackground(bg);
-        wrap.addView(plus, new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER));
+        wrap.addView(plus, new FrameLayout.LayoutParams(dp(38), dp(38), Gravity.CENTER));
         item.addView(wrap);
 
         TextView tv = new TextView(tc);
         tv.setText(R.string.bottom_account_add);
         tv.setTextColor(ContextCompat.getColor(tc, R.color.blue));
-        tv.setTextSize(12.5f);
+        tv.setTextSize(11.5f);
         tv.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -5099,11 +5250,113 @@ public class MainActivity extends AppCompatActivity {
         // 与额度行等高占位，避免添加项与账号项高度不一致
         TextView spacer = new TextView(tc);
         spacer.setText(" ");
-        spacer.setTextSize(11.5f);
+        spacer.setTextSize(10.5f);
         item.addView(spacer);
 
         item.setOnClickListener(v -> addAccount());
+        item.setOnLongClickListener(v -> {
+            showCreateMergedPoolDialog();
+            return true;
+        });
         return item;
+    }
+
+    /** 底部横滚栏末尾的设置项（账号 → 添加 → 设置，全部可横滚）。 */
+    private View makeBottomSettingsItem(Context tc) {
+        LinearLayout item = new LinearLayout(tc);
+        item.setOrientation(LinearLayout.VERTICAL);
+        item.setGravity(Gravity.CENTER_HORIZONTAL);
+        item.setPadding(dp(6), dp(2), dp(6), dp(2));
+        item.setLayoutParams(new LinearLayout.LayoutParams(dp(60), ViewGroup.LayoutParams.WRAP_CONTENT));
+        item.setContentDescription(getString(R.string.bottom_settings));
+        FrameLayout wrap = new FrameLayout(tc);
+        wrap.setLayoutParams(new LinearLayout.LayoutParams(dp(38), dp(38)));
+        ImageView gear = new ImageView(tc);
+        gear.setImageResource(R.drawable.ic_settings);
+        // ic_settings 本体是白色填充，必须按主题着色，否则日间白底不可见
+        gear.setImageTintList(ColorStateList.valueOf(
+                ContextCompat.getColor(tc, R.color.icon_primary)));
+        gear.setPadding(dp(9), dp(9), dp(9), dp(9));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(Color.TRANSPARENT);
+        bg.setStroke(dp(2), ContextCompat.getColor(tc, R.color.text_muted));
+        gear.setBackground(bg);
+        wrap.addView(gear, new FrameLayout.LayoutParams(dp(38), dp(38), Gravity.CENTER));
+        item.addView(wrap);
+        TextView tv = new TextView(tc);
+        tv.setText(R.string.bottom_settings);
+        tv.setTextColor(ContextCompat.getColor(tc, R.color.text_primary));
+        tv.setTextSize(11.5f);
+        tv.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.topMargin = dp(3);
+        tv.setLayoutParams(tlp);
+        item.addView(tv);
+        TextView spacer = new TextView(tc);
+        spacer.setText(" ");
+        spacer.setTextSize(10.5f);
+        item.addView(spacer);
+        item.setOnClickListener(v -> showBottomSettingsMenu(v));
+        return item;
+    }
+
+    /** 底部设置菜单：收纳全部原侧边/rail 功能。 */
+    private void showBottomSettingsMenu(View anchor) {
+        List<OverflowMenuItem> items = new ArrayList<>();
+        items.add(new OverflowMenuItem(getString(R.string.bottom_menu_global), null, false, false, false,
+                () -> showGlobalSettingsDialog()));
+        items.add(new OverflowMenuItem(getString(R.string.btn_merge_accounts), null, false, false, false,
+                () -> showCreateMergedPoolDialog()));
+        items.add(new OverflowMenuItem(getString(R.string.pm_drawer_entry), null, false, false, false,
+                () -> showPluginManagerDialog()));
+        if (taskBoardEnabled) {
+            items.add(new OverflowMenuItem(getString(R.string.task_board_title), null, false, false, true,
+                    () -> {
+                        showingSharedTab = false;
+                        showingTaskTab = true;
+                        refreshTaskBoardVisibility();
+                        renderTaskBoard(true);
+                        openSidePanel();
+                    }));
+        }
+        if (sharedSpaceEnabled) {
+            items.add(new OverflowMenuItem(getString(R.string.shared_space_title), null, false, false,
+                    !taskBoardEnabled,
+                    () -> {
+                        showingTaskTab = false;
+                        showingSharedTab = true;
+                        refreshTaskBoardVisibility();
+                        renderSharedSpace(true);
+                        openSidePanel();
+                    }));
+        }
+        items.add(new OverflowMenuItem(
+                getString(darkTheme ? R.string.cd_theme_to_light : R.string.cd_theme_to_dark),
+                null, false, false, true,
+                () -> setDarkTheme(!darkTheme, true)));
+        items.add(new OverflowMenuItem(getString(R.string.cd_fullscreen), null, false, false, false,
+                () -> enterFullscreen()));
+        items.add(new OverflowMenuItem(getString(R.string.bottom_menu_update),
+                availableUpdate != null ? getString(R.string.bottom_menu_update_badge) : null,
+                availableUpdate != null, false, true,
+                () -> {
+                    if (availableUpdate != null) showUpdateDialog(availableUpdate);
+                    else checkForUpdates(true);
+                }));
+        showOverflowMenuPopup(anchor != null ? anchor : bottomSettingsItem, items);
+    }
+
+    /** 任务/共享面板：全宽覆盖打开（无侧边手势入口），关闭后重新锁定。 */
+    private void openSidePanel() {
+        if (drawerLayout == null || drawerContent == null) return;
+        if (drawerTitle != null) {
+            drawerTitle.setText(showingSharedTab
+                    ? R.string.shared_space_title : R.string.task_board_title);
+        }
+        drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_UNLOCKED, drawerContent);
+        drawerLayout.openDrawer(drawerContent);
     }
 
     private void refreshTaskBoardVisibility() {
@@ -5139,9 +5392,10 @@ public class MainActivity extends AppCompatActivity {
         }
         boolean showTasks = taskBoardEnabled && showingTaskTab;
         boolean showShared = sharedSpaceEnabled && showingSharedTab;
-        boolean showAccounts = !showTasks && !showShared;
+        boolean showAccounts = false;
+        if (tabAccounts != null) tabAccounts.setVisibility(View.GONE);
         if (accountListWrap != null) {
-            accountListWrap.setVisibility(showAccounts ? View.VISIBLE : View.GONE);
+            accountListWrap.setVisibility(View.GONE);
         }
         if (taskBoardPanel != null) {
             taskBoardPanel.setVisibility(showTasks ? View.VISIBLE : View.GONE);
@@ -5418,16 +5672,16 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void showSplashFor(Account a) {
+        Boolean loaded = webLoaded.get((int) a.id);
+        if (loaded != null && loaded && webViews.get(a.id) != null
+                && !webErrored.get((int) a.id, false)) {
+            hideSplash();
+            return;
+        }
         splashName.setText(a.name);
         splash.setVisibility(View.VISIBLE);
         splashShownAt = SystemClock.uptimeMillis();
         webContainer.removeCallbacks(hideSplashRunnable);
-        // 已加载过的账号不会再次触发 onPageFinished，直接短延时收起
-        Boolean loaded = webLoaded.get((int) a.id);
-        if (loaded != null && loaded) {
-            webContainer.postDelayed(hideSplashRunnable, 450);
-        }
-        // 兜底：加载异常时也不会卡在过渡层
         webContainer.postDelayed(hideSplashRunnable, SPLASH_TIMEOUT_MS);
     }
 
@@ -5461,7 +5715,7 @@ public class MainActivity extends AppCompatActivity {
         FrameLayout wrap = new FrameLayout(this);
         wrap.setBackground(ContextCompat.getDrawable(tc,
                 active ? R.drawable.bg_rail_active : R.drawable.bg_rail_btn));
-        row.addView(wrap, new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER));
+        row.addView(wrap, new FrameLayout.LayoutParams(dp(38), dp(38), Gravity.CENTER));
 
         View tile = makeTile(tc, a, dp(36), 19f);
         if (!active) {
@@ -5505,7 +5759,7 @@ public class MainActivity extends AppCompatActivity {
             TextView msg = new TextView(this);
             msg.setText(getString(R.string.confirm_delete_fmt, a.name));
             msg.setTextColor(colorText);
-            msg.setTextSize(12.5f);
+            msg.setTextSize(11.5f);
             msg.setLineSpacing(dp(2), 1f);
             row.addView(msg, new LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -5694,10 +5948,10 @@ public class MainActivity extends AppCompatActivity {
     /** 排序菜单：上移 / 下移 / 移到最前面 / 移到最后面 */
     private void showReorderMenu(Account a) {
         CharSequence[] items = new CharSequence[]{
-                getString(R.string.reorder_move_up),
-                getString(R.string.reorder_move_down),
-                getString(R.string.reorder_move_top),
-                getString(R.string.reorder_move_bottom)};
+                getString(R.string.reorder_move_left),
+                getString(R.string.reorder_move_right),
+                getString(R.string.reorder_move_start),
+                getString(R.string.reorder_move_end)};
         new AlertDialog.Builder(this)
                 .setTitle(getString(R.string.reorder_title, a.name))
                 .setItems(items, (dialog, which) -> {
@@ -5833,21 +6087,265 @@ public class MainActivity extends AppCompatActivity {
         List<OverflowMenuItem> items = new ArrayList<>();
         items.add(new OverflowMenuItem(getString(R.string.cd_config), null, false, false, false,
                 () -> openConfig(a.id)));
-        items.add(new OverflowMenuItem(getString(R.string.cd_rename), null, false, false, false, () -> {
-            editId = a.id;
-            confirmDelId = -1;
-            renderAccounts();
-        }));
+        items.add(new OverflowMenuItem(getString(R.string.cd_rename), null, false, false, false,
+                () -> showRenameAccountDialog(a)));
         if (store != null && store.all().size() > 1) {
             items.add(new OverflowMenuItem(getString(R.string.cd_reorder), null, false, false, false,
                     () -> showReorderMenu(a)));
         }
-        items.add(new OverflowMenuItem(getString(R.string.cd_delete), null, false, true, true, () -> {
-            confirmDelId = a.id;
-            editId = -1;
-            renderAccounts();
-        }));
+        items.add(new OverflowMenuItem(getString(R.string.cd_delete), null, false, true, true,
+                () -> showDeleteAccountDialog(a)));
         showOverflowMenuPopup(anchor, items);
+    }
+
+    private void showRenameAccountDialog(Account a) {
+        EditText input = new EditText(this);
+        input.setText(a.name);
+        input.setSingleLine(true);
+        input.setHint(R.string.rename_hint);
+        input.setSelection(input.getText().length());
+        int pad = dp(20);
+        FrameLayout wrap = new FrameLayout(this);
+        wrap.setPadding(pad, dp(8), pad, 0);
+        wrap.addView(input);
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.cd_rename)
+                .setView(wrap)
+                .setPositiveButton(R.string.config_save, (d, w) -> {
+                    String raw = input.getText().toString().trim();
+                    if (raw.isEmpty() || raw.equals(a.name)) return;
+                    if (store.rename(a.id, raw)) {
+                        renderAccounts();
+                        toast(getString(R.string.toast_renamed, raw));
+                    }
+                })
+                .setNegativeButton(R.string.btn_cancel, null)
+                .show();
+        input.post(() -> { input.requestFocus(); input.selectAll(); });
+    }
+
+    private void showDeleteAccountDialog(Account a) {
+        new AlertDialog.Builder(this)
+                .setMessage(getString(R.string.confirm_delete_fmt, a.name))
+                .setPositiveButton(R.string.btn_delete, (d, w) -> deleteAccount(a.id))
+                .setNegativeButton(R.string.btn_cancel, null)
+                .show();
+    }
+
+    private void showRenamePoolDialog(MergedPoolStore.MergedAccountPool pool) {
+        EditText input = new EditText(this);
+        input.setText(pool.name);
+        input.setSingleLine(true);
+        input.setHint(R.string.rename_hint);
+        int pad = dp(20);
+        FrameLayout wrap = new FrameLayout(this);
+        wrap.setPadding(pad, dp(8), pad, 0);
+        wrap.addView(input);
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.cd_rename)
+                .setView(wrap)
+                .setPositiveButton(R.string.config_save, (d, w) -> {
+                    String raw = input.getText().toString().trim();
+                    if (mergedPools == null || raw.isEmpty() || raw.equals(pool.name)) return;
+                    if (mergedPools.renamePool(pool.id, raw)) {
+                        renderAccounts();
+                        refreshMergedPoolBar();
+                        toast(getString(R.string.toast_renamed, raw));
+                    } else {
+                        toast(getString(R.string.toast_config_save_failed));
+                    }
+                })
+                .setNegativeButton(R.string.btn_cancel, null)
+                .show();
+        input.post(() -> { input.requestFocus(); input.selectAll(); });
+    }
+
+    /** 底部合并池长按菜单：池卡片操作 + 池调度条操作合并，不丢功能。 */
+    private void showBottomPoolMenu(View anchor, MergedPoolStore.MergedAccountPool pool) {
+        if (pool == null) return;
+        String onText = getString(R.string.gs_state_on);
+        String offText = getString(R.string.gs_state_off);
+        List<OverflowMenuItem> items = new ArrayList<>();
+        items.add(new OverflowMenuItem(getString(R.string.pool_menu_new_chat), null, false, false, false,
+                () -> startMergedPoolNewChat(pool.id)));
+        items.add(new OverflowMenuItem(getString(R.string.pool_menu_manual_handoff), null, false, false, false,
+                () -> performMergedPoolHandoff(pool.id, false, "manual", false)));
+        items.add(new OverflowMenuItem(getString(R.string.pool_menu_history), null, false, false, false,
+                () -> showMergedPoolHistoryDialog(pool)));
+        items.add(new OverflowMenuItem(getString(R.string.pool_menu_config), null, false, false, true,
+                () -> openPoolConfig(pool.id)));
+        items.add(new OverflowMenuItem(getString(R.string.cd_rename), null, false, false, false,
+                () -> showRenamePoolDialog(pool)));
+        items.add(new OverflowMenuItem(getString(R.string.pool_btn_edit_members), null, false, false, false,
+                () -> showEditMergedPoolDialog(pool)));
+        items.add(new OverflowMenuItem(
+                getString(R.string.pool_menu_auto_fmt, "").replace("：", "").replace(":", "").trim(),
+                pool.autoHandoffOnQuota ? onText : offText,
+                pool.autoHandoffOnQuota, false, true, () -> {
+            if (mergedPools == null) return;
+            mergedPools.setAutoHandoffOnQuota(pool.id, !pool.autoHandoffOnQuota);
+            refreshMergedPoolBar();
+            MergedPoolStore.MergedAccountPool fp = mergedPools.getPool(pool.id);
+            if (fp != null && currentWebView != null) syncQuotaGuardForWebView(currentWebView, fp, store.getCurrentId());
+        }));
+        items.add(new OverflowMenuItem(
+                getString(R.string.pool_menu_sticky_fmt, "").replace("：", "").replace(":", "").trim(),
+                pool.heavyMediaSticky ? onText : offText,
+                pool.heavyMediaSticky, false, false, () -> {
+            if (mergedPools == null) return;
+            mergedPools.setHeavyMediaSticky(pool.id, !pool.heavyMediaSticky);
+            refreshMergedPoolBar();
+        }));
+        items.add(new OverflowMenuItem(getString(R.string.pool_btn_dissolve), null, false, true, true,
+                () -> confirmDissolveMergedPool(pool)));
+        showOverflowMenuPopup(anchor, items);
+    }
+
+    // ---------- 非池账号额度（独立探测，持久化到 SharedPreferences） ----------
+
+    private int standaloneQuotaRemaining(long accountId, long nowMs) {
+        android.content.SharedPreferences sp = getSharedPreferences("bottom_quota", MODE_PRIVATE);
+        int used = sp.getInt("used_" + accountId, -1);
+        if (used < 0) return -1;
+        long reset = sp.getLong("reset_" + accountId, 0L);
+        if (reset > 0L && nowMs >= reset) return 100;
+        return BottomAccountQuota.clampPercent(100 - used);
+    }
+
+    private void saveStandaloneQuota(long accountId, MergedPoolBridgeHelper.ParsedPoolEvent ev) {
+        if (ev.weeklyPercentUsed < 0) return;
+        android.content.SharedPreferences sp = getSharedPreferences("bottom_quota", MODE_PRIVATE);
+        android.content.SharedPreferences.Editor ed = sp.edit()
+                .putInt("used_" + accountId, Math.min(100, ev.weeklyPercentUsed));
+        if (ev.weeklyResetAtMs > 0L) ed.putLong("reset_" + accountId, ev.weeklyResetAtMs);
+        ed.apply();
+        renderAccounts();
+    }
+
+    private static final class QuotaGrant {
+        final String seed;
+        final boolean allowScan;
+        QuotaGrant(String seed, boolean allowScan) {
+            this.seed = seed;
+            this.allowScan = allowScan;
+        }
+    }
+
+    /**
+     * 全局共享发现决策：有新鲜种子直接用；无种子时只给一个账号发扫描租约
+     * （75s，覆盖 JS 45s 扫描上限+订阅页/action 请求），扫描失败冷却 10 分钟
+     * 内谁都不扫（只走 /subscriptions 与默认 action），避免多账号并行扫同一批 chunk。
+     */
+    private QuotaGrant quotaGrantFor(long accountId) {
+        long now = System.currentTimeMillis();
+        android.content.SharedPreferences sp =
+                getSharedPreferences("quota_discovery", MODE_PRIVATE);
+        String seed = sp.getString("sub_action_id", "");
+        long at = sp.getLong("sub_action_at", 0L);
+        if (MergedPoolBridgeHelper.isUsableSeed(seed, at, now)
+                && !seed.equals(quotaDiscLastStaleId)) {
+            return new QuotaGrant(seed, false);
+        }
+        if (now < quotaDiscCooldownUntilMs) return new QuotaGrant(null, false);
+        if (quotaDiscOwnerId < 0L || now >= quotaDiscLeaseUntilMs
+                || quotaDiscOwnerId == accountId) {
+            quotaDiscOwnerId = accountId;
+            quotaDiscLeaseUntilMs = now + 75_000L;
+            return new QuotaGrant(null, true);
+        }
+        return new QuotaGrant(null, false);
+    }
+
+    /** JS 回报的发现事件：FOUND 持久化+广播种子，MISS 冷却，SKIP 释放租约，STALE 清种子重扫。 */
+    private void handleQuotaActionEvent(long accountId,
+                                        MergedPoolBridgeHelper.ParsedPoolEvent ev) {
+        long now = System.currentTimeMillis();
+        if ("QUOTA_ACTION_FOUND".equals(ev.type)) {
+            String id = ev.actionId;
+            if (!MergedPoolBridgeHelper.isValidSubActionId(id)
+                    || MergedPoolBridgeHelper.DEFAULT_SUBSCRIPTION_ACTION_ID.equals(id)) {
+                AppLog.log("Quota", "sa found invalid id=" + accountId);
+                return;
+            }
+            if (id.equals(quotaDiscLastStaleId)) {
+                // 扫到的还是刚 409 的旧 id：部署未更新，冷却防发现-失效循环
+                quotaDiscCooldownUntilMs = now + 600_000L;
+                if (quotaDiscOwnerId == accountId) quotaDiscOwnerId = -1L;
+                AppLog.log("Quota", "sa found stale id=" + accountId);
+                return;
+            }
+            getSharedPreferences("quota_discovery", MODE_PRIVATE).edit()
+                    .putString("sub_action_id", id)
+                    .putLong("sub_action_at", now)
+                    .apply();
+            quotaDiscOwnerId = -1L;
+            quotaDiscLeaseUntilMs = 0L;
+            quotaDiscCooldownUntilMs = 0L;
+            AppLog.log("Quota", "sa found id=" + accountId);
+            broadcastQuotaSeed(accountId, id);
+        } else if ("QUOTA_ACTION_MISS".equals(ev.type)) {
+            if (quotaDiscOwnerId == accountId) quotaDiscOwnerId = -1L;
+            quotaDiscCooldownUntilMs = now + 600_000L;
+            AppLog.log("Quota", "sa miss id=" + accountId);
+        } else if ("QUOTA_ACTION_SKIP".equals(ev.type)) {
+            if (quotaDiscOwnerId == accountId) {
+                quotaDiscOwnerId = -1L;
+                quotaDiscLeaseUntilMs = 0L;
+            }
+            AppLog.log("Quota", "sa skip id=" + accountId);
+        } else if ("QUOTA_ACTION_STALE".equals(ev.type)) {
+            String id = ev.actionId;
+            boolean already = id != null && !id.isEmpty()
+                    && id.equals(quotaDiscLastStaleId);
+            if (MergedPoolBridgeHelper.isValidSubActionId(id)) {
+                quotaDiscLastStaleId = id;
+            }
+            android.content.SharedPreferences sp =
+                    getSharedPreferences("quota_discovery", MODE_PRIVATE);
+            if (id != null && id.equals(sp.getString("sub_action_id", ""))) {
+                sp.edit().remove("sub_action_id").remove("sub_action_at").apply();
+            }
+            broadcastQuotaClear(id);
+            if (quotaDiscOwnerId == accountId) quotaDiscOwnerId = -1L;
+            AppLog.log("Quota", "sa stale id=" + accountId);
+            if (already && now < quotaDiscCooldownUntilMs) return;
+            if (quotaDiscOwnerId >= 0L && quotaDiscOwnerId != accountId
+                    && now < quotaDiscLeaseUntilMs) return;
+            WebView wv = webViews.get(accountId);
+            if (wv != null) syncWebViewPoolBridge(wv, accountId, true);
+        }
+    }
+
+    /** 种子广播：注入其他账号 WebView 并立即重探（池成员走 probeQuota，独立账号强制重跑）。 */
+    private void broadcastQuotaSeed(long excludeAccountId, String seed) {
+        for (Map.Entry<Long, WebView> en : webViews.snapshot().entrySet()) {
+            long otherId = en.getKey();
+            WebView wv = en.getValue();
+            if (otherId == excludeAccountId || wv == null) continue;
+            String url = wv.getUrl();
+            if (url == null || !MuseUrlHelper.isMusePage(url)) continue;
+            wv.evaluateJavascript(
+                    MergedPoolBridgeHelper.buildSeedQuotaActionScript(seed), null);
+            if (mergedPools != null
+                    && mergedPools.findPoolForAccount(otherId) != null) {
+                wv.evaluateJavascript(
+                        MergedPoolBridgeHelper.buildProbeQuotaScript(true), null);
+            } else {
+                wv.evaluateJavascript(MergedPoolBridgeHelper
+                        .buildStandaloneQuotaProbeScript(otherId, seed, false, true), null);
+            }
+        }
+    }
+
+    private void broadcastQuotaClear(String staleId) {
+        for (Map.Entry<Long, WebView> en : webViews.snapshot().entrySet()) {
+            WebView wv = en.getValue();
+            if (wv == null) continue;
+            String url = wv.getUrl();
+            if (url == null || !MuseUrlHelper.isMusePage(url)) continue;
+            wv.evaluateJavascript(
+                    MergedPoolBridgeHelper.buildClearQuotaActionScript(staleId), null);
+        }
     }
 
     /** 账号头像磁贴：图片头像（圆角位图）优先，否则文字磁贴（按字宽自动缩放，双字不换行不裁切） */
@@ -5916,7 +6414,7 @@ public class MainActivity extends AppCompatActivity {
                     btnDrawerPlugins.setVisibility(View.GONE);
                     return;
                 }
-                btnDrawerPlugins.setVisibility(View.VISIBLE);
+                btnDrawerPlugins.setVisibility(View.GONE);
                 if (drawerPluginsBadge != null) {
                     drawerPluginsBadge.setText(getString(R.string.pm_drawer_badge_fmt, list.size()));
                 }
@@ -7436,7 +7934,7 @@ public class MainActivity extends AppCompatActivity {
                 showingSharedTab = true;
                 refreshTaskBoardVisibility();
                 renderSharedSpace(true);
-                drawerLayout.openDrawer(drawerContent);
+                openSidePanel();
             });
         }
         if (tabShared != null) {
@@ -9506,12 +10004,7 @@ public class MainActivity extends AppCompatActivity {
         View.OnClickListener openPoolDrawer = v -> {
             MergedPoolStore.MergedAccountPool p = getCurrentMergedPool();
             if (p == null) return;
-            expandedPoolIds.add(p.id);
-            showingTaskTab = false;
-            showingSharedTab = false;
-            refreshTaskBoardVisibility();
-            renderAccounts();
-            drawerLayout.openDrawer(drawerContent);
+            showPoolBarMoreMenu(v, p);
         };
         if (poolBarLeft != null) poolBarLeft.setOnClickListener(openPoolDrawer);
         if (btnPoolActiveMember != null) btnPoolActiveMember.setOnClickListener(openPoolDrawer);
@@ -9668,7 +10161,6 @@ public class MainActivity extends AppCompatActivity {
             if (!matchesPool) continue;
 
             shownRef[0]++;
-            railAvatars.addView(makeRailPoolTile(tc, pool, members));
             accountList.addView(makeDrawerPoolCard(tc, pool, members, !q.isEmpty()));
         }
         return pooledIds;
@@ -9761,7 +10253,6 @@ public class MainActivity extends AppCompatActivity {
             showingSharedTab = false;
             refreshTaskBoardVisibility();
             renderAccounts();
-            drawerLayout.openDrawer(drawerContent);
             return true;
         });
         return wrap;
@@ -10296,15 +10787,43 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void syncWebViewPoolBridge(WebView wv, long accountId) {
+        syncWebViewPoolBridge(wv, accountId, false);
+    }
+
+    private void syncWebViewPoolBridge(WebView wv, long accountId, boolean forceQuota) {
         if (wv == null || mergedPools == null) return;
         String url = wv.getUrl();
-        if (url != null && !url.isEmpty() && !MuseUrlHelper.isMusePage(url)) return;
+        // 空白页 / 非 muse.ai 不启动额度探测，也不占发现租约
+        if (url == null || url.isEmpty() || "about:blank".equals(url)
+                || !MuseUrlHelper.isMusePage(url)) return;
         MergedPoolStore.MergedAccountPool pool = mergedPools.findPoolForAccount(accountId);
+        QuotaGrant grant = quotaGrantFor(accountId);
         if (pool == null) {
             wv.evaluateJavascript(MergedPoolBridgeHelper.buildStopScript(), null);
+            // 非池账号也探测免费额度，底部栏显示剩余百分比。
+            // 延后 4 秒再探：种子已持久化时只是一次 POST，但不与首载/切号抢带宽；
+            // 旁听探针立即装（只劫持不发请求）。
+            wv.evaluateJavascript(MergedPoolBridgeHelper.buildUsageProbeScript(accountId), null);
+            final WebView quotaWv = wv;
+            final String quotaSeed = grant.seed;
+            final boolean quotaAllowScan = grant.allowScan;
+            mainHandler.postDelayed(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (webViews.get(accountId) != quotaWv) return;
+                String u = quotaWv.getUrl();
+                if (u == null || !MuseUrlHelper.isMusePage(u)) return;
+                quotaWv.evaluateJavascript(
+                        MergedPoolBridgeHelper.buildStandaloneQuotaProbeScript(
+                                accountId, quotaSeed, quotaAllowScan, forceQuota), null);
+                quotaWv.evaluateJavascript(
+                        MergedPoolBridgeHelper.buildRefreshUsageScript(true), null);
+            }, 4000L);
             return;
         }
-        wv.evaluateJavascript(MergedPoolBridgeHelper.buildStartBridgeScript(pool.id, pool.name, accountId), null);
+        wv.evaluateJavascript(MergedPoolBridgeHelper.buildStartBridgeScript(
+                pool.id, pool.name, accountId, grant.seed, grant.allowScan), null);
+        wv.evaluateJavascript(MergedPoolBridgeHelper.buildUsageProbeScript(accountId), null);
+        wv.evaluateJavascript(MergedPoolBridgeHelper.buildRefreshUsageScript(true), null);
         syncQuotaGuardForWebView(wv, pool, accountId);
         if (!pool.threads.isEmpty()) {
             injectPoolHistoryIntoWebView(wv, pool);
@@ -10321,7 +10840,10 @@ public class MainActivity extends AppCompatActivity {
     private void onWebViewPoolPageFinished(WebView view, long accountId, String url) {
         if (mergedPools == null || view == null) return;
         MergedPoolStore.MergedAccountPool pool = mergedPools.findPoolForAccount(accountId);
-        if (pool == null) return;
+        if (pool == null) {
+            syncWebViewPoolBridge(view, accountId);
+            return;
+        }
         syncWebViewPoolBridge(view, accountId);
         mergedPools.upsertThread(pool.id, accountId, resolveAccountName(accountId), url, null, 0L, null, null, System.currentTimeMillis());
         if (url != null && url.contains("/thread/")) {
@@ -10339,8 +10861,23 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+
     private void handlePoolBridgeEvent(long accountId, MergedPoolBridgeHelper.ParsedPoolEvent ev) {
-        if (isFinishing() || isDestroyed() || mergedPools == null) return;
+        if (isFinishing() || isDestroyed()) return;
+        if ("QUOTA_DIAG".equals(ev.type)) {
+            AppLog.log("Quota", "diag id=" + accountId + " " + ev.detail);
+            return;
+        }
+        if (ev.type.startsWith("QUOTA_ACTION_")) {
+            handleQuotaActionEvent(accountId, ev);
+            return;
+        }
+        if ("QUOTA_STATUS".equals(ev.type)
+                && (mergedPools == null || mergedPools.findPoolForAccount(accountId) == null)) {
+            saveStandaloneQuota(accountId, ev);
+            return;
+        }
+        if (mergedPools == null) return;
         if ("HANDOFF_SNAPSHOT".equals(ev.type) && !ev.token.isEmpty()) {
             PoolHandoffWaiter waiter = pendingPoolHandoffs.remove(ev.token);
             if (waiter != null) waiter.onSnapshot(ev);

@@ -22,6 +22,7 @@ final class AccountJsonCodec {
                 o.put("name", a.name);
                 o.put("avatar", a.avatar);
                 o.put("hasImage", a.hasImage);
+                if (a.autoAvatar) o.put("autoAvatar", true);
                 if (a.shortcutToken != null) o.put("shortcut_token", a.shortcutToken);
                 o.put("proxy", a.proxy);
                 // 新字段为空就不写：旧版本读这份数据只看到手动链接，格式不变
@@ -63,6 +64,7 @@ final class AccountJsonCodec {
                 Account a = new Account(o.getLong("id"), o.getString("name"));
                 a.avatar = o.optString("avatar", "m");
                 a.hasImage = o.optBoolean("hasImage", false);
+                a.autoAvatar = a.hasImage && o.optBoolean("autoAvatar", false);
                 Object token = o.opt("shortcut_token");
                 a.shortcutToken = token instanceof String && !((String) token).isEmpty()
                         ? (String) token : null;

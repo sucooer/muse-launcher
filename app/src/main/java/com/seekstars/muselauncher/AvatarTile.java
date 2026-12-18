@@ -46,7 +46,16 @@ final class AvatarTile {
     static View create(Context c, int sizePx, float maxTextSp, Account a) {
         Bitmap bmp = a != null && a.hasImage ? AvatarStore.load(c, a.id) : null;
         if (bmp != null) return image(c, sizePx, bmp);
-        return text(c, sizePx, maxTextSp, a == null ? null : a.avatar);
+        return text(c, sizePx, maxTextSp, displayText(a));
+    }
+
+    /** 虚拟形象无自动数据源（仅手动上传图片/文字，同 iOS 版）；未设置时用账号名首字。 */
+    static String displayText(Account a) {
+        if (a == null) return null;
+        String av = a.avatar == null ? "" : a.avatar.trim();
+        if (!av.isEmpty() && !"m".equals(av)) return av;
+        String name = a.name == null ? "" : a.name.trim();
+        return name.isEmpty() ? av : name;
     }
 
     /** 合并工作组头像磁贴：优先使用工作组自定义图片/文字头像，未配置时回退至当前活跃子号头像 */
@@ -68,7 +77,8 @@ final class AvatarTile {
     static View createCircular(Context c, int sizePx, float maxTextSp, Account a) {
         Bitmap bmp = a != null && a.hasImage ? AvatarStore.load(c, a.id) : null;
         if (bmp != null) return imageCircular(c, sizePx, bmp);
-        return textCircular(c, sizePx, maxTextSp, a == null ? null : a.avatar);
+        return textCircular(c, sizePx, maxTextSp, displayText(a),
+                a != null ? (a.id + ":" + a.name) : "");
     }
 
     /** 合并池总虚拟形象圆形头像：池自定义图片/文字优先，未配置回退活跃成员。 */
@@ -80,18 +90,25 @@ final class AvatarTile {
                 if (bmp != null) return imageCircular(c, sizePx, bmp);
             }
             if (pool.avatar != null && !pool.avatar.trim().isEmpty()) {
-                return textCircular(c, sizePx, maxTextSp, pool.avatar);
+                return textCircular(c, sizePx, maxTextSp, pool.avatar, pool.id + ":" + pool.name);
             }
         }
         return createCircular(c, sizePx, maxTextSp, fallbackMember);
     }
 
-    static TextView textCircular(Context c, int sizePx, float maxTextSp, String raw) {
+    private static final int[] CIRCLE_COLORS = {
+            0xFF2F7CF6, 0xFF7C5CFC, 0xFF0EA5A4, 0xFFF59E0B,
+            0xFFEC4899, 0xFF22C55E, 0xFFEF4444, 0xFF06B6D4};
+
+    /** 彩色圆 + 首字（同 iOS 版未设头像时）；颜色按账号种子稳定分配。 */
+    static TextView textCircular(Context c, int sizePx, float maxTextSp, String raw, String seed) {
         TextView t = text(c, sizePx, maxTextSp, raw);
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.OVAL);
-        bg.setColor(0xFFE8F1FE);
+        bg.setColor(CIRCLE_COLORS[Math.floorMod((seed == null ? "" : seed).hashCode(),
+                CIRCLE_COLORS.length)]);
         t.setBackground(bg);
+        t.setTextColor(0xFFFFFFFF);
         return t;
     }
 

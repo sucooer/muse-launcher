@@ -11,6 +11,8 @@ public class Account {
 
     /** 图片头像：true 时使用 AvatarStore 保存的 acct_<id>.png（照片/SVG 转换而来） */
     public boolean hasImage;
+    /** 图片头像是否由网页虚拟形象自动同步（手动上传为 false，自动同步不覆盖手动图） */
+    public boolean autoAvatar;
 
     /** 桌面快捷方式令牌：创建 pinned shortcut 时生成，启动时校验（防第三方 intent 冒开账号） */
     public String shortcutToken;

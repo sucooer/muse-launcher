@@ -512,8 +512,10 @@ public class AccountConfigActivity extends AppCompatActivity {
                 return false;
             }
             account.hasImage = true;
+            account.autoAvatar = false;
         } else if (pendingClear) {
             account.hasImage = false;
+            account.autoAvatar = false;
         }
         account.avatar = avatar;
         if (!name.isEmpty()) account.name = name.length() > 16 ? name.substring(0, 16) : name;

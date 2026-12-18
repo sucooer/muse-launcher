@@ -184,6 +184,20 @@ final class AvatarStore {
         }
     }
 
+    /** 网页自动同步头像：任意图片字节标准化为 256x256 PNG，失败返回 null。 */
+    static byte[] convertImageBytes(byte[] raw) {
+        if (raw == null || raw.length == 0 || raw.length > MAX_INPUT_BYTES) return null;
+        Bitmap bmp = decode(raw, OUT_SIZE);
+        if (bmp == null) return null;
+        try {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            return bmp.compress(Bitmap.CompressFormat.PNG, 100, bytes)
+                    ? bytes.toByteArray() : null;
+        } finally {
+            bmp.recycle();
+        }
+    }
+
     /** 失败回滚旧文件；null/损坏的草稿在打开目标文件之前拒绝。 */
     static boolean persist(Context c, long id, byte[] png) {
         if (png == null || png.length == 0 || png.length > MAX_INPUT_BYTES) return false;
