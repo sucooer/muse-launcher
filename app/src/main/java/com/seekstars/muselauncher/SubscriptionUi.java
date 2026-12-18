@@ -249,7 +249,7 @@ public final class SubscriptionUi {
         private void highlight(TextView btn, boolean on) {
             if (btn == null) return;
             btn.setBackgroundResource(on ? R.drawable.bg_editbtn_ok : R.drawable.bg_editbtn);
-            btn.setTextColor(on ? android.graphics.Color.WHITE
+            btn.setTextColor(on ? ContextCompat.getColor(context, R.color.primary_text)
                     : ContextCompat.getColor(context, R.color.btn_gray_text));
         }
 
@@ -645,7 +645,7 @@ public final class SubscriptionUi {
         cancelBtn.setPadding(dp(c, 8), dp(c, 11), dp(c, 8), dp(c, 11));
         TextView saveBtn = button(c, c.getString(R.string.sub_save), R.color.btn_gray_text);
         saveBtn.setBackgroundResource(R.drawable.bg_blue_btn);
-        saveBtn.setTextColor(android.graphics.Color.WHITE);
+        saveBtn.setTextColor(ContextCompat.getColor(c, R.color.primary_text));
         saveBtn.setTextSize(13f);
         saveBtn.setLayoutParams(new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f));

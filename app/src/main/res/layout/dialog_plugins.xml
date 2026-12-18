@@ -23,7 +23,7 @@
             android:layout_weight="1"
             android:text="@string/pm_title"
             android:textColor="@color/text_primary"
-            android:textSize="17sp"
+            android:textSize="21sp"
             android:textStyle="bold" />
 
         <TextView

@@ -11,7 +11,7 @@
                 <gradient
                     android:angle="0"
                     android:endColor="#74B2FF"
-                    android:startColor="#2F7CF6" />
+                    android:startColor="#34C759" />
                 <corners
                     android:bottomRightRadius="2dp"
                     android:topRightRadius="2dp" />

@@ -262,7 +262,7 @@ final class AvatarStore {
         }
         String text = AvatarTile.normalize(rawAvatar);
         Paint tp = new Paint(Paint.ANTI_ALIAS_FLAG);
-        tp.setColor(0xFF2F7CF6);
+        tp.setColor(0xFF404040);
         tp.setTypeface(Typeface.create("serif", Typeface.BOLD_ITALIC));
         float px = 108f;
         tp.setTextSize(px);

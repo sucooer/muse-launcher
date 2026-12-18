@@ -13,7 +13,11 @@ import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.database.Cursor;
+import android.animation.LayoutTransition;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.RectF;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Outline;
@@ -73,6 +77,7 @@ import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -1377,7 +1382,9 @@ public class MainActivity extends AppCompatActivity {
         dialog.setContentView(content);
         if (dialog.getWindow() != null) {
             dialog.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            int width = Math.min((int) (getResources().getDisplayMetrics().widthPixels * 0.90f), dp(420));
+            int width = Math.min((int) (getResources().getDisplayMetrics().widthPixels * 0.96f), dp(520));
+            dialog.getWindow().setGravity(Gravity.BOTTOM);
+            dialog.getWindow().setWindowAnimations(R.style.Animation_MuseLauncher_Sheet);
             dialog.getWindow().setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
         }
 
@@ -1501,7 +1508,7 @@ public class MainActivity extends AppCompatActivity {
                 if (gsBtnTaskBoard != null) {
                     gsBtnTaskBoard.setText(R.string.gs_state_on);
                     gsBtnTaskBoard.setBackground(ContextCompat.getDrawable(cardCtx, R.drawable.bg_blue_btn));
-                    gsBtnTaskBoard.setTextColor(0xFFFFFFFF);
+                    gsBtnTaskBoard.setTextColor(getColor(R.color.primary_text));
                 }
             } else {
                 if (gsTaskBoardSub != null) {
@@ -1632,7 +1639,7 @@ public class MainActivity extends AppCompatActivity {
             if (availableUpdate != null) {
                 gsBtnCheckUpdate.setText(R.string.drawer_update_go);
                 gsBtnCheckUpdate.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_editbtn_ok));
-                gsBtnCheckUpdate.setTextColor(Color.WHITE);
+                gsBtnCheckUpdate.setTextColor(getColor(R.color.primary_text));
             }
             gsBtnCheckUpdate.setOnClickListener(v -> {
                 dialog.dismiss();
@@ -3080,6 +3087,7 @@ public class MainActivity extends AppCompatActivity {
             if (changedId >= 0) AvatarStore.evict(changedId);
             String changedPoolId = data != null ? data.getStringExtra("pool_id") : null;
             if (changedPoolId != null && !changedPoolId.isEmpty()) AvatarStore.evictPool(changedPoolId);
+            dockAvatarEpoch++; // 头像文件可能已换，强制 Dock 重建一次
             renderAccounts();
             refreshMergedPoolBar();
             syncCurrentWebViewPoolHistory();
@@ -4119,7 +4127,7 @@ public class MainActivity extends AppCompatActivity {
                 btnOpenDownload.setVisibility(View.VISIBLE);
                 btnOpenDownload.setText(R.string.btn_open_download);
                 btnOpenDownload.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_pill_btn_primary));
-                btnOpenDownload.setTextColor(Color.WHITE);
+                btnOpenDownload.setTextColor(getColor(R.color.primary_text));
             }
             revealDownloadBannerAnimated();
             mainHandler.removeCallbacks(hideDownloadBannerRunnable);
@@ -4493,7 +4501,7 @@ public class MainActivity extends AppCompatActivity {
             } else if (availableUpdate != null) {
                 btnCheckUpdate.setText(R.string.drawer_update_go);
                 btnCheckUpdate.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_editbtn_ok));
-                btnCheckUpdate.setTextColor(Color.WHITE);
+                btnCheckUpdate.setTextColor(getColor(R.color.primary_text));
                 btnCheckUpdate.setEnabled(true);
             } else {
                 btnCheckUpdate.setText(R.string.drawer_update_check);
@@ -4769,7 +4777,7 @@ public class MainActivity extends AppCompatActivity {
             btnOpenDownload.setVisibility(View.VISIBLE);
             btnOpenDownload.setText(R.string.update_btn_install);
             btnOpenDownload.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_pill_btn_primary));
-            btnOpenDownload.setTextColor(Color.WHITE);
+            btnOpenDownload.setTextColor(getColor(R.color.primary_text));
         }
         revealDownloadBannerAnimated();
         mainHandler.removeCallbacks(hideDownloadBannerRunnable);
@@ -5107,10 +5115,126 @@ public class MainActivity extends AppCompatActivity {
      * 非池账号额度无现成数据源，显示「剩 --」。额度随 renderAccounts
      * 刷新（池桥接 QUOTA_STATUS 到达时已调用 renderAccounts）。
      */
+    /** 额度进度环：剩余百分比弧长，绿 >20 / 橙 <=20 / 红 <=5 / 无数据灰环。无动画，增量更新只 invalidate。 */
+    private static final class QuotaRingView extends View {
+        private int percent;
+        private int arcColor;
+        private final int trackColor;
+        private final float strokePx;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        QuotaRingView(Context c, int percent, int arcColor, int trackColor, float strokePx) {
+            super(c);
+            this.percent = percent;
+            this.arcColor = arcColor;
+            this.trackColor = trackColor;
+            this.strokePx = strokePx;
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(strokePx);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+        }
+
+        /** 同值不重绘；变化只重绘本环，不触发父布局。 */
+        void setPercent(int newPercent, int newArcColor) {
+            if (percent == newPercent && arcColor == newArcColor) return;
+            percent = newPercent;
+            arcColor = newArcColor;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float inset = strokePx / 2f + 0.5f;
+            RectF rect = new RectF(inset, inset, getWidth() - inset, getHeight() - inset);
+            paint.setColor(trackColor);
+            canvas.drawArc(rect, 0f, 360f, false, paint);
+            if (percent > 0) {
+                paint.setColor(arcColor);
+                canvas.drawArc(rect, -90f, 360f * Math.min(100, percent) / 100f, false, paint);
+            }
+        }
+    }
+
+    private int quotaRingColor(Context tc, int remainingPercent) {
+        if (remainingPercent < 0) return ContextCompat.getColor(tc, R.color.quota_none);
+        if (remainingPercent <= 5) return ContextCompat.getColor(tc, R.color.quota_bad);
+        if (remainingPercent <= 20) return ContextCompat.getColor(tc, R.color.quota_low);
+        return ContextCompat.getColor(tc, R.color.quota_ok);
+    }
+
+    /** Dock 条目模型：key 稳定标识，itemSig 决定是否需替换该条目，rem 只增量更新。 */
+    private static final class DockEntry {
+        String key;
+        String itemSig;
+        String name;
+        int rem;
+        boolean active;
+        Account account;
+        MergedPoolStore.MergedAccountPool pool;
+        Account activeMember;
+        View.OnClickListener onClick;
+        View.OnLongClickListener onLongClick;
+    }
+
+    /** 已渲染条目的可增量更新部分，挂在条目 View 的 tag 上。 */
+    private static final class DockHolder {
+        String itemSig;
+        String name;
+        int rem;
+        QuotaRingView ring;
+        TextView remText;
+    }
+
+    private String dockStructureKey;
+    private String dockActiveKey;
+    private int dockViewportPx = -1;
+    private String dockCenteredKey;
+    private int dockCenteredViewportPx = -1;
+    private String dockPendingCenterKey;
+    private int dockAvatarEpoch;
+    private boolean dockLayoutHooked;
+    private Boolean dockBgDarkTheme;
+
     private void renderBottomAccountBar(Context tc) {
         if (bottomAccountBar == null || bottomAccountItems == null || store == null) return;
-        bottomAccountBar.setBackgroundColor(ContextCompat.getColor(tc, R.color.chat_bg));
-        bottomAccountItems.removeAllViews();
+        // 悬浮玻璃 Dock：半透明胶囊 + 细边框 + 阴影（真模糊需 RenderEffect，半透明近似）
+        if (bottomBarRow != null && (dockBgDarkTheme == null || dockBgDarkTheme != darkTheme)) {
+            dockBgDarkTheme = darkTheme;
+            GradientDrawable dockBg = new GradientDrawable();
+            dockBg.setColor(ContextCompat.getColor(tc, R.color.dock_bg));
+            dockBg.setCornerRadius(dp(999));
+            dockBg.setStroke(Math.max(1, dp(1)), ContextCompat.getColor(tc, R.color.dock_stroke));
+            bottomBarRow.setBackground(dockBg);
+            bottomBarRow.setElevation(dp(12));
+        }
+        bottomAccountBar.setBackgroundColor(Color.TRANSPARENT);
+        // 容器左右 padding 必须为 0：DockLayout 按视口宽精确求解，padding 会让第六个露边
+        bottomAccountItems.setPadding(0, dp(6), 0, dp(6));
+        if (bottomAccountBar instanceof ViewGroup) {
+            ((ViewGroup) bottomAccountBar).setClipToPadding(true);
+            ((ViewGroup) bottomAccountBar).setClipChildren(true);
+        }
+        if (bottomBarRow instanceof ViewGroup) {
+            ((ViewGroup) bottomBarRow).setClipChildren(true);
+        }
+        if (bottomAccountItems.getLayoutTransition() == null) {
+            // 只动画条目 bounds 变化（切号时胶囊展开/收起），额度增量更新不改布局、不触发
+            LayoutTransition lt = new LayoutTransition();
+            lt.enableTransitionType(LayoutTransition.CHANGING);
+            lt.setDuration(220);
+            bottomAccountItems.setLayoutTransition(lt);
+        }
+        if (!dockLayoutHooked) {
+            dockLayoutHooked = true;
+            bottomAccountBar.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+                int wPx = r - l;
+                if (wPx > 0 && dockViewportPx > 0 && Math.abs(wPx - dockViewportPx) > dp(2)) {
+                    renderBottomAccountBar(themedContext());
+                }
+            });
+        }
+
         long now = System.currentTimeMillis();
         long curId = store.getCurrentId();
         List<MergedPoolStore.MergedAccountPool> pools =
@@ -5119,6 +5243,7 @@ public class MainActivity extends AppCompatActivity {
         Map<Long, Account> acctMap = new HashMap<>();
         for (Account a : store.all()) acctMap.put(a.id, a);
 
+        List<DockEntry> entries = new ArrayList<>();
         for (MergedPoolStore.MergedAccountPool pool : pools) {
             List<Account> members = new ArrayList<>();
             for (Long id : pool.memberAccountIds) {
@@ -5133,174 +5258,314 @@ public class MainActivity extends AppCompatActivity {
                 if (m.id == curId) { active = true; activeMember = m; break; }
                 if (m.id == pool.activeAccountId) activeMember = m;
             }
-            View tile = AvatarTile.createCircularForPool(tc, dp(38), 17f, pool, activeMember);
-            int rem = BottomAccountQuota.poolRemainingPercent(pool, now);
-            bottomAccountItems.addView(makeBottomAccountItem(tc, tile, pool.name, rem, active,
-                    v -> activateMergedPool(pool.id),
-                    v -> { showBottomPoolMenu(v, pool); return true; }));
+            DockEntry e = new DockEntry();
+            e.key = "pool:" + pool.id;
+            e.name = pool.name;
+            e.rem = BottomAccountQuota.poolRemainingPercent(pool, now);
+            e.active = active;
+            e.pool = pool;
+            e.activeMember = activeMember;
+            e.itemSig = active + "|" + pool.name + "|" + pool.avatar + "|" + pool.hasImage
+                    + "|" + pool.memberAccountIds + "|" + activeMember.id
+                    + "|" + activeMember.avatar + "|" + activeMember.hasImage;
+            e.onClick = v -> activateMergedPool(pool.id);
+            e.onLongClick = v -> { showBottomPoolMenu(v, pool); return true; };
+            entries.add(e);
         }
         for (Account a : store.all()) {
             if (pooledIds.contains(a.id)) continue;
-            View tile = AvatarTile.createCircular(tc, dp(38), 17f, a);
+            DockEntry e = new DockEntry();
+            e.key = "acct:" + a.id;
+            e.name = a.name;
             int rem = BottomAccountQuota.accountRemainingPercent(pools, a.id, now);
             if (rem < 0) rem = standaloneQuotaRemaining(a.id, now);
-            bottomAccountItems.addView(makeBottomAccountItem(tc, tile, a.name, rem,
-                    a.id == curId, v -> switchTo(a.id, true),
-                    v -> { showAccountRowMenu(v, a); return true; }));
+            e.rem = rem;
+            e.active = a.id == curId;
+            e.account = a;
+            e.itemSig = e.active + "|" + a.name + "|" + a.avatar + "|" + a.hasImage;
+            e.onClick = v -> switchTo(a.id, true);
+            e.onLongClick = v -> { showAccountRowMenu(v, a); return true; };
+            entries.add(e);
         }
-        bottomAccountItems.addView(makeBottomAddItem(tc));
-        bottomAccountItems.addView(makeBottomSettingsItem(tc));
+
+        // 尺寸：按 Dock 视口宽 px 精确求解，5 个总宽与视口相等、第六个不露边，见 DockLayout
+        float density = getResources().getDisplayMetrics().density;
+        int viewportPx = bottomAccountBar.getWidth() > 0
+                ? bottomAccountBar.getWidth()
+                : getResources().getDisplayMetrics().widthPixels - dp(24);
+        dockViewportPx = viewportPx;
+        int textPrefPx = measureDockTextPrefPx(tc, entries);
+        DockLayout.Metrics metrics =
+                DockLayout.compute(viewportPx, entries.size(), textPrefPx, density);
+
+        StringBuilder sb = new StringBuilder();
+        sb.append(darkTheme).append('|').append(dockAvatarEpoch)
+                .append('|').append(metrics.avatarPx).append('|').append(metrics.textPx)
+                .append('|').append(metrics.inactivePx).append('|').append(metrics.spacerPx);
+        String newActiveKey = null;
+        int activeIndex = -1;
+        for (int i = 0; i < entries.size(); i++) {
+            DockEntry e = entries.get(i);
+            sb.append('|').append(e.key);
+            if (e.active) { newActiveKey = e.key; activeIndex = i; }
+        }
+        String structureKey = sb.toString();
+        boolean activeChanged = dockActiveKey != null
+                && newActiveKey != null && !newActiveKey.equals(dockActiveKey);
+        // 居中只在切号/初次/视口宽度变化时触发，手动横滑后额度刷新不会拉回
+        boolean needCenter = newActiveKey != null && activeIndex >= 0
+                && (activeChanged || dockCenteredKey == null
+                || !newActiveKey.equals(dockCenteredKey)
+                || Math.abs(viewportPx - dockCenteredViewportPx) > dp(2));
+        boolean smoothCenter = activeChanged && dockCenteredKey != null;
+
+        if (structureKey.equals(dockStructureKey)
+                && bottomAccountItems.getChildCount() == entries.size() + 4) {
+            // 结构无变化：额度只增量更新环+文字；选中/名字/头像变化只替换对应条目。
+            // 这是闪烁修复核心——高频 quota 事件不再 removeAllViews 全量重建。
+            for (int i = 0; i < entries.size(); i++) {
+                DockEntry e = entries.get(i);
+                View child = bottomAccountItems.getChildAt(i + 1); // +1 跳过左 spacer
+                DockHolder h = child.getTag() instanceof DockHolder
+                        ? (DockHolder) child.getTag() : null;
+                if (h == null || !e.itemSig.equals(h.itemSig)) {
+                    View item = makeBottomAccountItem(tc, e, metrics,
+                            e.active && activeChanged);
+                    bottomAccountItems.removeViewAt(i + 1);
+                    bottomAccountItems.addView(item, i + 1);
+                } else if (e.rem != h.rem) {
+                    h.rem = e.rem;
+                    h.ring.setPercent(e.rem, quotaRingColor(tc, e.rem));
+                    if (h.remText != null) h.remText.setText(remainingText(e.rem));
+                    child.setContentDescription(e.name + "，" + remainingText(e.rem));
+                }
+            }
+            dockActiveKey = newActiveKey;
+            if (needCenter) centerDockActive(newActiveKey, activeIndex, metrics,
+                    viewportPx, smoothCenter);
+            return;
+        }
+
+        // 结构变化（增删/排序/主题/尺寸/头像文件）：全量重建一次，动画只在切号时跑
+        dockStructureKey = structureKey;
+        dockActiveKey = newActiveKey;
+        bottomAccountItems.removeAllViews();
+        bottomAccountItems.addView(makeDockSpacer(metrics.spacerPx));
+        for (DockEntry e : entries) {
+            bottomAccountItems.addView(makeBottomAccountItem(tc, e, metrics,
+                    e.active && activeChanged));
+        }
+        bottomAccountItems.addView(makeBottomAddItem(tc, metrics));
+        bottomAccountItems.addView(makeBottomSettingsItem(tc, metrics));
+        bottomAccountItems.addView(makeDockSpacer(metrics.spacerPx));
+        if (needCenter) centerDockActive(newActiveKey, activeIndex, metrics,
+                viewportPx, smoothCenter);
     }
 
-    private View makeBottomAccountItem(Context tc, View tile, String name, int remainingPercent,
-                                       boolean active, View.OnClickListener onClick,
-                                       View.OnLongClickListener onLongClick) {
-        LinearLayout item = new LinearLayout(tc);
-        item.setOrientation(LinearLayout.VERTICAL);
-        item.setGravity(Gravity.CENTER_HORIZONTAL);
-        item.setPadding(dp(6), dp(2), dp(6), dp(2));
-        item.setLayoutParams(new LinearLayout.LayoutParams(dp(60), ViewGroup.LayoutParams.WRAP_CONTENT));
-        item.setContentDescription(name);
+    /** 两端 spacer：让首尾账号也能真正居中（见 DockLayout 居中模型）。 */
+    private View makeDockSpacer(int widthPx) {
+        View spacer = new View(this);
+        spacer.setLayoutParams(new LinearLayout.LayoutParams(widthPx, dp(52)));
+        return spacer;
+    }
 
-        FrameLayout avatarWrap = new FrameLayout(tc);
-        avatarWrap.setLayoutParams(new LinearLayout.LayoutParams(dp(38), dp(38)));
-        if (active) {
-            View ring = new View(tc);
-            GradientDrawable ringBg = new GradientDrawable();
-            ringBg.setShape(GradientDrawable.OVAL);
-            ringBg.setColor(Color.TRANSPARENT);
-            ringBg.setStroke(dp(2), ContextCompat.getColor(tc, R.color.blue));
-            ring.setBackground(ringBg);
-            avatarWrap.addView(ring, new FrameLayout.LayoutParams(dp(38), dp(38), Gravity.CENTER));
+    /**
+     * 把选中胶囊滚到 Dock 中央。目标量按最终尺寸算术求得，不受展开动画影响；
+     * 切号平滑滚、初次/视口变化直接定位。pending 守卫防旧任务把新选中拉回。
+     */
+    private void centerDockActive(String activeKey, int activeIndex,
+                                  DockLayout.Metrics metrics, int viewportPx,
+                                  boolean smooth) {
+        if (!(bottomAccountBar instanceof HorizontalScrollView)) return;
+        HorizontalScrollView scroll = (HorizontalScrollView) bottomAccountBar;
+        int target = DockLayout.centerScrollPx(activeIndex, metrics, viewportPx);
+        dockPendingCenterKey = activeKey;
+        Runnable apply = () -> {
+            if (!activeKey.equals(dockPendingCenterKey)) return; // 已被更新的居中取代
+            dockPendingCenterKey = null;
+            if (smooth) scroll.smoothScrollTo(target, 0);
+            else scroll.scrollTo(target, 0);
+            dockCenteredKey = activeKey;
+            dockCenteredViewportPx = viewportPx;
+        };
+        if (scroll.getWidth() == viewportPx && bottomAccountItems.getWidth() > 0) {
+            apply.run();
+        } else {
+            scroll.post(apply);
         }
-        tile.setLayoutParams(new FrameLayout.LayoutParams(dp(38), dp(38), Gravity.CENTER));
-        if (!active) tile.setAlpha(darkTheme ? 0.75f : 0.88f);
-        avatarWrap.addView(tile);
-        item.addView(avatarWrap);
+    }
 
-        TextView tvName = new TextView(tc);
-        tvName.setText(name);
-        tvName.setTextColor(active
-                ? ContextCompat.getColor(tc, R.color.blue)
-                : ContextCompat.getColor(tc, R.color.text_primary));
-        tvName.setTextSize(11.5f);
-        tvName.setMaxLines(1);
-        tvName.setEllipsize(TextUtils.TruncateAt.END);
-        tvName.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        nlp.topMargin = dp(3);
-        tvName.setLayoutParams(nlp);
-        item.addView(tvName);
-
-        TextView tvRem = new TextView(tc);
-        tvRem.setText(remainingPercent >= 0
+    private String remainingText(int remainingPercent) {
+        return remainingPercent >= 0
                 ? getString(R.string.bottom_account_remaining_fmt, remainingPercent)
-                : getString(R.string.bottom_account_remaining_unknown));
-        // 低额度橙色（截图 15% 橙），耗尽红色，其余灰色
-        tvRem.setTextColor(remainingPercent < 0
-                ? ContextCompat.getColor(tc, R.color.text_muted)
-                : remainingPercent <= 5 ? 0xFFF87171
-                : remainingPercent <= 20 ? 0xFFF59E0B
-                : ContextCompat.getColor(tc, R.color.text_muted));
-        tvRem.setTextSize(10.5f);
-        tvRem.setGravity(Gravity.CENTER);
-        item.addView(tvRem);
+                : getString(R.string.bottom_account_remaining_unknown);
+    }
 
-        item.setOnClickListener(onClick);
-        item.setOnLongClickListener(onLongClick);
+    /** 文字偏好宽：所有条目名字（13sp 粗）与剩%（11sp）实测最大值，px。取全体最大值使切号时尺寸稳定。 */
+    private int measureDockTextPrefPx(Context tc, List<DockEntry> entries) {
+        float scaled = getResources().getDisplayMetrics().scaledDensity;
+        Paint namePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        namePaint.setTypeface(Typeface.DEFAULT_BOLD);
+        namePaint.setTextSize(13f * scaled);
+        Paint remPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        remPaint.setTextSize(11f * scaled);
+        float maxPx = remPaint.measureText(remainingText(100));
+        for (DockEntry e : entries) {
+            if (e.name != null) maxPx = Math.max(maxPx, namePaint.measureText(e.name));
+        }
+        return Math.round(maxPx);
+    }
+
+    private View makeBottomAccountItem(Context tc, DockEntry e, DockLayout.Metrics metrics,
+                                       boolean animateIn) {
+        String remText = remainingText(e.rem);
+        float density = getResources().getDisplayMetrics().density;
+        float avatarTextSp = Math.max(11f, Math.min(15f,
+                15f * metrics.avatarPx / (40f * density)));
+        int tilePx = e.active ? metrics.activeAvatarPx : metrics.avatarPx;
+        View tile = e.pool != null
+                ? AvatarTile.createCircularForPool(tc, tilePx,
+                        avatarTextSp, e.pool, e.activeMember)
+                : AvatarTile.createCircular(tc, tilePx,
+                        avatarTextSp, e.account);
+
+        LinearLayout item = new LinearLayout(tc);
+        item.setOrientation(LinearLayout.HORIZONTAL);
+        // 未选中内容居中（宽屏多出的间距均分两侧）；选中胶囊左对齐填满
+        item.setGravity(e.active ? Gravity.CENTER_VERTICAL : Gravity.CENTER);
+        item.setContentDescription(e.name + "，" + remText);
+        // 显式宽度 = DockLayout 模型宽 - 左右 margin，保证 5 个总宽与视口精确相等
+        int footprintPx = e.active ? metrics.activePx : metrics.inactivePx;
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                footprintPx - 2 * metrics.marginPx, dp(52));
+        ilp.leftMargin = metrics.marginPx;
+        ilp.rightMargin = metrics.marginPx;
+        item.setLayoutParams(ilp);
+        item.setOnClickListener(e.onClick);
+        item.setOnLongClickListener(e.onLongClick);
+
+        DockHolder holder = new DockHolder();
+        holder.itemSig = e.itemSig;
+        holder.name = e.name;
+        holder.rem = e.rem;
+        item.setTag(holder);
+
+        if (e.active) {
+            // 选中展开胶囊：日间黑底白字 / 夜间白底黑字（宽度模型见 DockLayout）
+            GradientDrawable pill = new GradientDrawable();
+            pill.setColor(ContextCompat.getColor(tc, R.color.primary_bg));
+            pill.setCornerRadius(dp(999));
+            item.setBackground(pill);
+            item.setPadding(metrics.activePadLeftPx, dp(5),
+                    metrics.activePadRightPx, dp(5));
+            int ringOuterPx = metrics.avatarPx + metrics.activeRingExtraPx;
+            FrameLayout wrap = new FrameLayout(tc);
+            wrap.setLayoutParams(new LinearLayout.LayoutParams(ringOuterPx, ringOuterPx));
+            QuotaRingView ring = new QuotaRingView(tc, e.rem,
+                    quotaRingColor(tc, e.rem),
+                    ContextCompat.getColor(tc, R.color.quota_none), dp(2));
+            holder.ring = ring;
+            wrap.addView(ring, new FrameLayout.LayoutParams(ringOuterPx, ringOuterPx, Gravity.CENTER));
+            tile.setLayoutParams(new FrameLayout.LayoutParams(
+                    metrics.activeAvatarPx, metrics.activeAvatarPx, Gravity.CENTER));
+            wrap.addView(tile);
+            item.addView(wrap);
+            LinearLayout texts = new LinearLayout(tc);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            texts.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                    metrics.textPx, ViewGroup.LayoutParams.WRAP_CONTENT);
+            tlp.leftMargin = metrics.textMarginPx;
+            texts.setLayoutParams(tlp);
+            TextView tvName = new TextView(tc);
+            tvName.setText(e.name);
+            tvName.setTextColor(ContextCompat.getColor(tc, R.color.primary_text));
+            tvName.setTextSize(13f);
+            tvName.setTypeface(null, Typeface.BOLD);
+            tvName.setMaxLines(1);
+            tvName.setEllipsize(TextUtils.TruncateAt.END);
+            tvName.setIncludeFontPadding(false);
+            texts.addView(tvName);
+            TextView tvRem = new TextView(tc);
+            tvRem.setText(remText);
+            int remColor = ContextCompat.getColor(tc, R.color.primary_text);
+            tvRem.setTextColor(Color.argb(165, Color.red(remColor), Color.green(remColor), Color.blue(remColor)));
+            tvRem.setTextSize(11f);
+            tvRem.setMaxLines(1);
+            tvRem.setEllipsize(TextUtils.TruncateAt.END);
+            tvRem.setIncludeFontPadding(false);
+            holder.remText = tvRem;
+            texts.addView(tvRem);
+            item.addView(texts);
+            if (animateIn) {
+                // 只在切号成为选中时淡入一次；额度刷新走增量路径，永不重跑
+                item.setAlpha(0f);
+                item.animate().alpha(1f).setDuration(180).start();
+            }
+        } else {
+            // 未选中（宽度模型见 DockLayout）
+            item.setPadding(metrics.inactivePadPx, dp(3), metrics.inactivePadPx, dp(3));
+            int ringOuterPx = metrics.avatarPx + metrics.inactiveRingExtraPx;
+            FrameLayout wrap = new FrameLayout(tc);
+            wrap.setLayoutParams(new LinearLayout.LayoutParams(ringOuterPx, ringOuterPx));
+            QuotaRingView ring = new QuotaRingView(tc, e.rem,
+                    quotaRingColor(tc, e.rem),
+                    ContextCompat.getColor(tc, R.color.quota_none), dp(2));
+            holder.ring = ring;
+            wrap.addView(ring, new FrameLayout.LayoutParams(ringOuterPx, ringOuterPx, Gravity.CENTER));
+            tile.setLayoutParams(new FrameLayout.LayoutParams(
+                    metrics.avatarPx, metrics.avatarPx, Gravity.CENTER));
+            wrap.addView(tile);
+            item.addView(wrap);
+        }
         return item;
     }
 
-    private View makeBottomAddItem(Context tc) {
-        LinearLayout item = new LinearLayout(tc);
-        item.setOrientation(LinearLayout.VERTICAL);
-        item.setGravity(Gravity.CENTER_HORIZONTAL);
-        item.setPadding(dp(6), dp(2), dp(6), dp(2));
-        item.setLayoutParams(new LinearLayout.LayoutParams(dp(60), ViewGroup.LayoutParams.WRAP_CONTENT));
-        item.setContentDescription(getString(R.string.bottom_account_add));
-
-        FrameLayout wrap = new FrameLayout(tc);
-        wrap.setLayoutParams(new LinearLayout.LayoutParams(dp(38), dp(38)));
-        TextView plus = new TextView(tc);
-        plus.setText("+");
-        plus.setTextColor(ContextCompat.getColor(tc, R.color.blue));
-        plus.setTextSize(22f);
-        plus.setGravity(Gravity.CENTER);
-        plus.setIncludeFontPadding(false);
+    private View makeBottomIconItem(Context tc, String desc, View icon,
+                                    DockLayout.Metrics metrics,
+                                    View.OnClickListener onClick,
+                                    View.OnLongClickListener onLongClick) {
+        FrameLayout item = new FrameLayout(tc);
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                metrics.inactivePx - 2 * metrics.marginPx, dp(52));
+        ilp.leftMargin = metrics.marginPx;
+        ilp.rightMargin = metrics.marginPx;
+        item.setLayoutParams(ilp);
+        item.setContentDescription(desc);
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.OVAL);
-        bg.setColor(Color.TRANSPARENT);
-        bg.setStroke(dp(2), ContextCompat.getColor(tc, R.color.blue));
-        plus.setBackground(bg);
-        wrap.addView(plus, new FrameLayout.LayoutParams(dp(38), dp(38), Gravity.CENTER));
-        item.addView(wrap);
-
-        TextView tv = new TextView(tc);
-        tv.setText(R.string.bottom_account_add);
-        tv.setTextColor(ContextCompat.getColor(tc, R.color.blue));
-        tv.setTextSize(11.5f);
-        tv.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tlp.topMargin = dp(3);
-        tv.setLayoutParams(tlp);
-        item.addView(tv);
-
-        // 与额度行等高占位，避免添加项与账号项高度不一致
-        TextView spacer = new TextView(tc);
-        spacer.setText(" ");
-        spacer.setTextSize(10.5f);
-        item.addView(spacer);
-
-        item.setOnClickListener(v -> addAccount());
-        item.setOnLongClickListener(v -> {
-            showCreateMergedPoolDialog();
-            return true;
-        });
+        bg.setColor(ContextCompat.getColor(tc, R.color.btn_gray));
+        icon.setBackground(bg);
+        int iconPx = Math.max(dp(28), Math.min(dp(38), metrics.avatarPx - dp(2)));
+        item.addView(icon, new FrameLayout.LayoutParams(iconPx, iconPx, Gravity.CENTER));
+        item.setOnClickListener(onClick);
+        if (onLongClick != null) item.setOnLongClickListener(onLongClick);
         return item;
     }
 
-    /** 底部横滚栏末尾的设置项（账号 → 添加 → 设置，全部可横滚）。 */
-    private View makeBottomSettingsItem(Context tc) {
-        LinearLayout item = new LinearLayout(tc);
-        item.setOrientation(LinearLayout.VERTICAL);
-        item.setGravity(Gravity.CENTER_HORIZONTAL);
-        item.setPadding(dp(6), dp(2), dp(6), dp(2));
-        item.setLayoutParams(new LinearLayout.LayoutParams(dp(60), ViewGroup.LayoutParams.WRAP_CONTENT));
-        item.setContentDescription(getString(R.string.bottom_settings));
-        FrameLayout wrap = new FrameLayout(tc);
-        wrap.setLayoutParams(new LinearLayout.LayoutParams(dp(38), dp(38)));
+    private View makeBottomAddItem(Context tc, DockLayout.Metrics metrics) {
+        TextView plus = new TextView(tc);
+        plus.setText("+");
+        plus.setTextColor(ContextCompat.getColor(tc, R.color.icon_primary));
+        plus.setTextSize(20f);
+        plus.setGravity(Gravity.CENTER);
+        plus.setIncludeFontPadding(false);
+        return makeBottomIconItem(tc, getString(R.string.bottom_account_add), plus, metrics,
+                v -> addAccount(),
+                v -> { showCreateMergedPoolDialog(); return true; });
+    }
+
+    /** Dock 末尾设置小图标（账号 → 添加 → 设置，全部可横滚滑出）。 */
+    private View makeBottomSettingsItem(Context tc, DockLayout.Metrics metrics) {
         ImageView gear = new ImageView(tc);
         gear.setImageResource(R.drawable.ic_settings);
-        // ic_settings 本体是白色填充，必须按主题着色，否则日间白底不可见
         gear.setImageTintList(ColorStateList.valueOf(
                 ContextCompat.getColor(tc, R.color.icon_primary)));
         gear.setPadding(dp(9), dp(9), dp(9), dp(9));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setShape(GradientDrawable.OVAL);
-        bg.setColor(Color.TRANSPARENT);
-        bg.setStroke(dp(2), ContextCompat.getColor(tc, R.color.text_muted));
-        gear.setBackground(bg);
-        wrap.addView(gear, new FrameLayout.LayoutParams(dp(38), dp(38), Gravity.CENTER));
-        item.addView(wrap);
-        TextView tv = new TextView(tc);
-        tv.setText(R.string.bottom_settings);
-        tv.setTextColor(ContextCompat.getColor(tc, R.color.text_primary));
-        tv.setTextSize(11.5f);
-        tv.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tlp.topMargin = dp(3);
-        tv.setLayoutParams(tlp);
-        item.addView(tv);
-        TextView spacer = new TextView(tc);
-        spacer.setText(" ");
-        spacer.setTextSize(10.5f);
-        item.addView(spacer);
-        item.setOnClickListener(v -> showBottomSettingsMenu(v));
-        return item;
+        return makeBottomIconItem(tc, getString(R.string.bottom_settings), gear, metrics,
+                v -> showBottomSettingsMenu(v), null);
     }
+
 
     /** 底部设置菜单：收纳全部原侧边/rail 功能。 */
     private void showBottomSettingsMenu(View anchor) {
@@ -5442,7 +5707,7 @@ public class MainActivity extends AppCompatActivity {
                 bg.setShape(GradientDrawable.RECTANGLE);
                 bg.setCornerRadius(dp(8));
                 int color = snap.needsReviewCount > 0 ? 0xFFF59E0B
-                        : (snap.runningCount > 0 ? 0xFF3B82F6 : 0xFF16A34A);
+                        : (snap.runningCount > 0 ? 0xFF404040 : 0xFF16A34A);
                 bg.setColor(color);
                 railTaskBadge.setBackground(bg);
             }
@@ -5575,7 +5840,7 @@ public class MainActivity extends AppCompatActivity {
             statusColor = 0xFF16A34A;
         } else {
             statusLabel = getString(R.string.task_status_running);
-            statusColor = 0xFF2563EB;
+            statusColor = 0xFF404040;
         }
         TextView badge = new TextView(this);
         badge.setText(statusLabel);
@@ -5680,6 +5945,21 @@ public class MainActivity extends AppCompatActivity {
         }
         splashName.setText(a.name);
         splash.setVisibility(View.VISIBLE);
+        if (splashTile != null) {
+            splashTile.animate().cancel();
+            splashTile.setAlpha(1f);
+            splashTile.animate().alpha(0.45f).setDuration(700)
+                    .setInterpolator(new android.view.animation.AccelerateDecelerateInterpolator())
+                    .withEndAction(new Runnable() {
+                        @Override public void run() {
+                            if (splash.getVisibility() == View.VISIBLE) {
+                                splashTile.animate().alpha(1f).setDuration(700)
+                                        .setInterpolator(new android.view.animation.AccelerateDecelerateInterpolator())
+                                        .withEndAction(this).start();
+                            }
+                        }
+                    }).start();
+        }
         splashShownAt = SystemClock.uptimeMillis();
         webContainer.removeCallbacks(hideSplashRunnable);
         webContainer.postDelayed(hideSplashRunnable, SPLASH_TIMEOUT_MS);
@@ -5687,6 +5967,7 @@ public class MainActivity extends AppCompatActivity {
 
     private void hideSplash() {
         webContainer.removeCallbacks(hideSplashRunnable);
+        if (splashTile != null) { splashTile.animate().cancel(); splashTile.setAlpha(1f); }
         splash.setVisibility(View.GONE);
     }
 
@@ -5986,101 +6267,165 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void showOverflowMenuPopup(View anchor, List<OverflowMenuItem> items) {
-        if (anchor == null || items == null || items.isEmpty() || isFinishing() || isDestroyed()) return;
+        showSheetMenu(items, null, null, null);
+    }
+
+    /** 底部面板菜单：抓手 + 可选账号头（头像/名字/额度）+ 操作行，危险操作红色。 */
+    private void showSheetMenu(List<OverflowMenuItem> items, View headerTile,
+                               String headerName, String headerSub) {
+        if (items == null || items.isEmpty() || isFinishing() || isDestroyed()) return;
         Context tc = themedContext();
-        int cardBg = ContextCompat.getColor(tc, R.color.card_bg);
-        int borderColor = ContextCompat.getColor(tc, R.color.line);
         int textPrimary = ContextCompat.getColor(tc, R.color.text_primary);
         int textMuted = ContextCompat.getColor(tc, R.color.text_muted);
-        int blue = ContextCompat.getColor(tc, R.color.blue);
-        int danger = 0xFFF87171;
+        int danger = ContextCompat.getColor(tc, R.color.danger);
 
-        LinearLayout card = new LinearLayout(tc);
-        card.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout sheet = new LinearLayout(tc);
+        sheet.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(cardBg);
-        bg.setCornerRadius(dp(12));
-        bg.setStroke(dp(1), borderColor);
-        card.setBackground(bg);
-        card.setPadding(dp(4), dp(5), dp(4), dp(5));
-        card.setElevation(dp(8));
+        bg.setColor(ContextCompat.getColor(tc, R.color.sheet_bg));
+        bg.setCornerRadii(new float[]{dp(24), dp(24), dp(24), dp(24), 0, 0, 0, 0});
+        sheet.setBackground(bg);
+        sheet.setPadding(dp(16), dp(10), dp(16), dp(18));
 
-        PopupWindow popup = new PopupWindow(card,
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, true);
-        popup.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-        popup.setOutsideTouchable(true);
-        popup.setElevation(dp(8));
+        View handle = new View(tc);
+        GradientDrawable handleBg = new GradientDrawable();
+        handleBg.setColor(ContextCompat.getColor(tc, R.color.dot_off));
+        handleBg.setCornerRadius(dp(99));
+        handle.setBackground(handleBg);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(dp(40), dp(4));
+        hlp.gravity = Gravity.CENTER_HORIZONTAL;
+        hlp.bottomMargin = dp(12);
+        sheet.addView(handle, hlp);
+
+        if (headerName != null) {
+            LinearLayout header = new LinearLayout(tc);
+            header.setOrientation(LinearLayout.HORIZONTAL);
+            header.setGravity(Gravity.CENTER_VERTICAL);
+            header.setPadding(dp(4), dp(2), dp(4), dp(14));
+            if (headerTile != null) {
+                headerTile.setLayoutParams(new LinearLayout.LayoutParams(dp(44), dp(44)));
+                header.addView(headerTile);
+            }
+            LinearLayout texts = new LinearLayout(tc);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            tlp.leftMargin = dp(12);
+            texts.setLayoutParams(tlp);
+            TextView tvName = new TextView(tc);
+            tvName.setText(headerName);
+            tvName.setTextColor(textPrimary);
+            tvName.setTextSize(17f);
+            tvName.setTypeface(null, Typeface.BOLD);
+            tvName.setMaxLines(1);
+            tvName.setEllipsize(TextUtils.TruncateAt.END);
+            texts.addView(tvName);
+            if (headerSub != null && !headerSub.isEmpty()) {
+                TextView tvSub = new TextView(tc);
+                tvSub.setText(headerSub);
+                tvSub.setTextColor(textMuted);
+                tvSub.setTextSize(12f);
+                texts.addView(tvSub);
+            }
+            header.addView(texts);
+            sheet.addView(header);
+        }
+
+        Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        ScrollView scroll = new ScrollView(tc);
+        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        LinearLayout rows = new LinearLayout(tc);
+        rows.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(rows);
+        sheet.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         for (OverflowMenuItem item : items) {
             if (item.dividerBefore) {
                 View div = new View(tc);
-                div.setBackgroundColor(borderColor);
+                div.setBackgroundColor(ContextCompat.getColor(tc, R.color.line));
                 LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1)));
-                dlp.setMargins(dp(10), dp(4), dp(10), dp(4));
-                card.addView(div, dlp);
+                dlp.setMargins(dp(4), dp(6), dp(4), dp(6));
+                rows.addView(div, dlp);
             }
             LinearLayout row = new LinearLayout(tc);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dp(12), dp(10), dp(12), dp(10));
-            row.setMinimumHeight(dp(40));
+            row.setPadding(dp(8), dp(6), dp(8), dp(6));
+            row.setMinimumHeight(dp(52));
             row.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_row));
+            row.setContentDescription(item.label);
+
+            // 低饱和色块小图标（按标签稳定分配）
+            TextView chip = new TextView(tc);
+            String first = item.label == null || item.label.isEmpty()
+                    ? "·" : item.label.substring(0, 1);
+            chip.setText(item.destructive ? "!" : first);
+            chip.setTextColor(0xFFFFFFFF);
+            chip.setTextSize(13f);
+            chip.setTypeface(null, Typeface.BOLD);
+            chip.setGravity(Gravity.CENTER);
+            chip.setIncludeFontPadding(false);
+            GradientDrawable chipBg = new GradientDrawable();
+            chipBg.setCornerRadius(dp(9));
+            int[] chipColors = {0xFF7D9B76, 0xFF5B8A9E, 0xFFA98A5B, 0xFF8A7D9B, 0xFF9B7D7D, 0xFF6B8E8A};
+            chipBg.setColor(item.destructive ? danger
+                    : chipColors[Math.floorMod((item.label == null ? "" : item.label).hashCode(), chipColors.length)]);
+            chip.setBackground(chipBg);
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(30), dp(30));
+            clp.rightMargin = dp(12);
+            row.addView(chip, clp);
 
             TextView tv = new TextView(tc);
             tv.setText(item.label);
             tv.setTextColor(item.destructive ? danger : textPrimary);
-            tv.setTextSize(13.5f);
+            tv.setTextSize(15f);
             tv.setMaxLines(1);
             tv.setEllipsize(TextUtils.TruncateAt.END);
-            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            row.addView(tv, tlp);
+            row.addView(tv, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
             if (item.badge != null && !item.badge.isEmpty()) {
                 TextView pill = new TextView(tc);
                 pill.setText(item.badge);
-                pill.setTextSize(10.5f);
-                pill.setTypeface(null, Typeface.BOLD);
-                pill.setTextColor(item.badgeActive ? 0xFFFFFFFF : textMuted);
-                pill.setBackground(item.badgeActive
-                        ? makePillDrawable(blue, 10)
-                        : ContextCompat.getDrawable(tc, R.drawable.bg_editbtn));
-                pill.setPadding(dp(7), dp(2), dp(7), dp(2));
-                LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                plp.leftMargin = dp(12);
-                row.addView(pill, plp);
+                pill.setTextSize(12f);
+                pill.setTextColor(item.badgeActive
+                        ? ContextCompat.getColor(tc, R.color.green) : textMuted);
+                pill.setPadding(dp(6), dp(2), dp(2), dp(2));
+                row.addView(pill);
             }
+            TextView chevron = new TextView(tc);
+            chevron.setText("›");
+            chevron.setTextColor(ContextCompat.getColor(tc, R.color.text_dim));
+            chevron.setTextSize(18f);
+            chevron.setIncludeFontPadding(false);
+            row.addView(chevron);
 
             row.setOnClickListener(v -> {
-                popup.dismiss();
+                dialog.dismiss();
                 if (item.action != null) item.action.run();
             });
-            card.addView(row, new LinearLayout.LayoutParams(
+            rows.addView(row, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
 
-        card.measure(View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-        int minW = dp(176);
-        int popupW = Math.max(minW, card.getMeasuredWidth());
-        card.setMinimumWidth(popupW);
-        card.measure(View.MeasureSpec.makeMeasureSpec(popupW, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-        int popupH = card.getMeasuredHeight();
-        popup.setWidth(popupW);
-
-        int[] loc = new int[2];
-        anchor.getLocationOnScreen(loc);
-        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-        int x = Math.max(dp(8), Math.min(loc[0] + anchor.getWidth() - popupW, dm.widthPixels - popupW - dp(8)));
-        int y = loc[1] + anchor.getHeight() + dp(4);
-        if (y + popupH > dm.heightPixels - dp(24)) {
-            y = Math.max(dp(24), loc[1] - popupH - dp(4));
+        dialog.setContentView(sheet);
+        Window w = dialog.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            w.setGravity(Gravity.BOTTOM);
+            w.setWindowAnimations(R.style.Animation_MuseLauncher_Sheet);
+            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+            int width = Math.min(dm.widthPixels, dp(520));
+            w.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
+            w.setDimAmount(0.35f);
         }
-        popup.showAtLocation(anchor, Gravity.NO_GRAVITY, x, y);
+        dialog.show();
     }
+
 
     private void showAccountRowMenu(View anchor, Account a) {
         if (a == null) return;
@@ -6095,7 +6440,11 @@ public class MainActivity extends AppCompatActivity {
         }
         items.add(new OverflowMenuItem(getString(R.string.cd_delete), null, false, true, true,
                 () -> showDeleteAccountDialog(a)));
-        showOverflowMenuPopup(anchor, items);
+        Context tc = themedContext();
+        int rem = standaloneQuotaRemaining(a.id, System.currentTimeMillis());
+        showSheetMenu(items, AvatarTile.createCircular(tc, dp(44), 16f, a), a.name,
+                rem >= 0 ? getString(R.string.bottom_account_remaining_fmt, rem)
+                        : getString(R.string.bottom_account_remaining_unknown));
     }
 
     private void showRenameAccountDialog(Account a) {
@@ -6125,11 +6474,13 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void showDeleteAccountDialog(Account a) {
-        new AlertDialog.Builder(this)
-                .setMessage(getString(R.string.confirm_delete_fmt, a.name))
-                .setPositiveButton(R.string.btn_delete, (d, w) -> deleteAccount(a.id))
-                .setNegativeButton(R.string.btn_cancel, null)
-                .show();
+        List<OverflowMenuItem> items = new ArrayList<>();
+        items.add(new OverflowMenuItem(getString(R.string.btn_delete), null, false, true, false,
+                () -> deleteAccount(a.id)));
+        items.add(new OverflowMenuItem(getString(R.string.btn_cancel), null, false, false, true, null));
+        Context tc = themedContext();
+        showSheetMenu(items, AvatarTile.createCircular(tc, dp(44), 16f, a), a.name,
+                getString(R.string.confirm_delete_fmt, a.name));
     }
 
     private void showRenamePoolDialog(MergedPoolStore.MergedAccountPool pool) {
@@ -6198,7 +6549,11 @@ public class MainActivity extends AppCompatActivity {
         }));
         items.add(new OverflowMenuItem(getString(R.string.pool_btn_dissolve), null, false, true, true,
                 () -> confirmDissolveMergedPool(pool)));
-        showOverflowMenuPopup(anchor, items);
+        Context tc = themedContext();
+        int rem = BottomAccountQuota.poolRemainingPercent(pool, System.currentTimeMillis());
+        showSheetMenu(items, AvatarTile.createCircularForPool(tc, dp(44), 16f, pool, null), pool.name,
+                rem >= 0 ? getString(R.string.bottom_account_remaining_fmt, rem)
+                        : getString(R.string.bottom_account_remaining_unknown));
     }
 
     // ---------- 非池账号额度（独立探测，持久化到 SharedPreferences） ----------
@@ -6215,8 +6570,15 @@ public class MainActivity extends AppCompatActivity {
     private void saveStandaloneQuota(long accountId, MergedPoolBridgeHelper.ParsedPoolEvent ev) {
         if (ev.weeklyPercentUsed < 0) return;
         android.content.SharedPreferences sp = getSharedPreferences("bottom_quota", MODE_PRIVATE);
+        int used = Math.min(100, ev.weeklyPercentUsed);
+        // 同值 quota 高频重复到达（探针/页面事件）：不写盘、不刷新 UI
+        if (sp.getInt("used_" + accountId, -1) == used
+                && (ev.weeklyResetAtMs <= 0L
+                        || sp.getLong("reset_" + accountId, 0L) == ev.weeklyResetAtMs)) {
+            return;
+        }
         android.content.SharedPreferences.Editor ed = sp.edit()
-                .putInt("used_" + accountId, Math.min(100, ev.weeklyPercentUsed));
+                .putInt("used_" + accountId, used);
         if (ev.weeklyResetAtMs > 0L) ed.putLong("reset_" + accountId, ev.weeklyResetAtMs);
         ed.apply();
         renderAccounts();
@@ -6570,7 +6932,9 @@ public class MainActivity extends AppCompatActivity {
         dialog.setContentView(content);
         if (dialog.getWindow() != null) {
             dialog.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            int width = Math.min((int) (getResources().getDisplayMetrics().widthPixels * 0.92f), dp(430));
+            int width = Math.min((int) (getResources().getDisplayMetrics().widthPixels * 0.96f), dp(520));
+            dialog.getWindow().setGravity(Gravity.BOTTOM);
+            dialog.getWindow().setWindowAnimations(R.style.Animation_MuseLauncher_Sheet);
             dialog.getWindow().setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
         }
 
@@ -6759,7 +7123,7 @@ public class MainActivity extends AppCompatActivity {
 
                 TextView btnLaunch = new TextView(this);
                 btnLaunch.setText(R.string.pm_btn_launch);
-                btnLaunch.setTextColor(0xFFFFFFFF);
+                btnLaunch.setTextColor(getColor(R.color.primary_text));
                 btnLaunch.setTextSize(11.5f);
                 btnLaunch.setTypeface(Typeface.DEFAULT_BOLD);
                 btnLaunch.setBackground(ContextCompat.getDrawable(c, R.drawable.bg_blue_btn));
@@ -6868,7 +7232,7 @@ public class MainActivity extends AppCompatActivity {
         int fgColor;
         if ("mobile".equals(norm)) {
             bgColor = overlayStyle ? 0xD91D4ED8 : 0x262563EB;
-            fgColor = overlayStyle ? 0xFFFFFFFF : 0xFF60A5FA;
+            fgColor = overlayStyle ? 0xFFFFFFFF : 0xFF737373;
         } else if ("desktop".equals(norm)) {
             bgColor = overlayStyle ? 0xD9B45309 : 0x26D97706;
             fgColor = overlayStyle ? 0xFFFFFFFF : 0xFFFBBF24;
@@ -7111,7 +7475,7 @@ public class MainActivity extends AppCompatActivity {
             if (existing == null || hasUpdate) {
                 btn.setText(hasUpdate ? R.string.pm_btn_update : R.string.pm_btn_install);
                 btn.setBackground(ContextCompat.getDrawable(c, R.drawable.bg_blue_btn));
-                btn.setTextColor(0xFFFFFFFF);
+                btn.setTextColor(getColor(R.color.primary_text));
                 btn.setOnClickListener(v -> downloadAndInstallCatalogEntry(entry, btn, parentDialog, onInstalled));
             } else {
                 btn.setText(R.string.pm_btn_installed);
@@ -8033,7 +8397,7 @@ public class MainActivity extends AppCompatActivity {
         if (sharedFeedHint != null) sharedFeedHint.setTextColor(textMuted);
         if (btnSharedFeed != null) {
             btnSharedFeed.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_blue_btn));
-            btnSharedFeed.setTextColor(0xFFFFFFFF);
+            btnSharedFeed.setTextColor(getColor(R.color.primary_text));
         }
         if (workflowGoalCard != null) {
             workflowGoalCard.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_card));
@@ -8050,11 +8414,11 @@ public class MainActivity extends AppCompatActivity {
         }
         if (btnWfDispatchPlanner != null) {
             btnWfDispatchPlanner.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_blue_btn));
-            btnWfDispatchPlanner.setTextColor(0xFFFFFFFF);
+            btnWfDispatchPlanner.setTextColor(getColor(R.color.primary_text));
         }
         if (btnWfDispatchReplan != null) {
             btnWfDispatchReplan.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_delbtn_ok));
-            btnWfDispatchReplan.setTextColor(0xFFFFFFFF);
+            btnWfDispatchReplan.setTextColor(getColor(R.color.primary_text));
         }
         refreshSharedAutoArchiveButtonUi();
         refreshWorkflowAutoSendButtonUi();
@@ -9002,8 +9366,8 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private int workflowStatusColor(String status) {
-        if (WorkflowEngine.STATUS_READY.equals(status) || WorkflowEngine.STATUS_RUNNING.equals(status)) return 0xFF2563EB;
-        if (WorkflowEngine.STATUS_VERIFYING.equals(status)) return 0xFF7C3AED;
+        if (WorkflowEngine.STATUS_READY.equals(status) || WorkflowEngine.STATUS_RUNNING.equals(status)) return 0xFF404040;
+        if (WorkflowEngine.STATUS_VERIFYING.equals(status)) return 0xFF8A7D9B;
         if (WorkflowEngine.STATUS_REWORK.equals(status)) return 0xFFD97706;
         if (WorkflowEngine.STATUS_COMMITTED.equals(status)) return 0xFF16A34A;
         if (WorkflowEngine.STATUS_FAILED.equals(status)) return 0xFFDC2626;
@@ -9126,7 +9490,7 @@ public class MainActivity extends AppCompatActivity {
 
                 TextView btnGo = new TextView(tc);
                 btnGo.setText(getString(R.string.wf_btn_dispatch_fmt, recName));
-                btnGo.setTextColor(0xFFFFFFFF);
+                btnGo.setTextColor(getColor(R.color.primary_text));
                 btnGo.setTextSize(11f);
                 btnGo.setTypeface(null, Typeface.BOLD);
                 btnGo.setGravity(Gravity.CENTER);
@@ -9156,7 +9520,7 @@ public class MainActivity extends AppCompatActivity {
             String workerName = resolveAccountDisplayName(node.assignedAccountId, wsInfo);
             TextView tvRun = new TextView(tc);
             tvRun.setText("▶ " + workerName + " (Attempt #" + node.attempt + ")");
-            tvRun.setTextColor(0xFF2563EB);
+            tvRun.setTextColor(0xFF404040);
             tvRun.setTextSize(10.5f);
             tvRun.setTypeface(null, Typeface.BOLD);
             LinearLayout.LayoutParams runLp = new LinearLayout.LayoutParams(
@@ -9214,7 +9578,7 @@ public class MainActivity extends AppCompatActivity {
                 btnCritic.setTextSize(11f);
                 btnCritic.setTypeface(null, Typeface.BOLD);
                 btnCritic.setGravity(Gravity.CENTER);
-                btnCritic.setBackground(makePillDrawable(0xFF7C3AED, 8));
+                btnCritic.setBackground(makePillDrawable(0xFF8A7D9B, 8));
                 btnCritic.setPadding(dp(8), dp(6), dp(8), dp(6));
                 LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
                 cLp.setMarginEnd(dp(5));
@@ -10912,13 +11276,17 @@ public class MainActivity extends AppCompatActivity {
             }
         } else if ("QUOTA_STATUS".equals(ev.type)) {
             long now = System.currentTimeMillis();
+            int remBefore = BottomAccountQuota.poolRemainingPercent(pool, now);
             mergedPools.updateMemberQuota(pool.id, accountId,
                     ev.weeklyPercentUsed, ev.weeklyQuotaStatus, ev.weeklyResetAtMs,
                     ev.topupBalance, ev.topupTotal, ev.usageLabel, ev.topupLabel, now);
             MergedPoolStore.MergedAccountPool fresh = mergedPools.getPool(pool.id);
             if (fresh == null) return;
-            renderAccounts();
-            refreshMergedPoolBar();
+            // 剩余% 无变化不刷新 UI（同值事件高频到达，是 Dock 闪烁源头之一）
+            if (BottomAccountQuota.poolRemainingPercent(fresh, now) != remBefore) {
+                renderAccounts();
+                refreshMergedPoolBar();
+            }
             WebView wv = webViews.get(accountId);
             if (wv != null) syncQuotaGuardForWebView(wv, fresh, accountId);
             if (store.getCurrentId() == accountId) {

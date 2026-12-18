@@ -97,12 +97,12 @@ final class AvatarTile {
     }
 
     private static final int[] CIRCLE_COLORS = {
-            0xFF2F7CF6, 0xFF7C5CFC, 0xFF0EA5A4, 0xFFF59E0B,
-            0xFFEC4899, 0xFF22C55E, 0xFFEF4444, 0xFF06B6D4};
+            0xFF7D9B76, 0xFF5B8A9E, 0xFFA98A5B, 0xFF8A7D9B,
+            0xFF9B7D7D, 0xFF6B8E8A, 0xFF7D8A5B, 0xFF9E8A6B};
 
     /** 彩色圆 + 首字（同 iOS 版未设头像时）；颜色按账号种子稳定分配。 */
     static TextView textCircular(Context c, int sizePx, float maxTextSp, String raw, String seed) {
-        TextView t = text(c, sizePx, maxTextSp, raw);
+        TextView t = text(c, sizePx, maxTextSp, limit(raw == null ? "" : raw.trim(), 1));
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.OVAL);
         bg.setColor(CIRCLE_COLORS[Math.floorMod((seed == null ? "" : seed).hashCode(),
@@ -127,7 +127,7 @@ final class AvatarTile {
         String s = normalize(raw);
         t.setText(s);
         t.setTypeface(SERIF_BOLD_ITALIC);
-        t.setTextColor(0xFF2F7CF6);
+        t.setTextColor(c.getColor(R.color.text_primary));
         t.setTextSize(TypedValue.COMPLEX_UNIT_PX,
                 fitTextSizePx(c, s, maxTextSp, sizePx));
         t.setSingleLine(true);

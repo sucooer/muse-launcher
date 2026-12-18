@@ -515,7 +515,7 @@
                             android:layout_width="match_parent"
                             android:layout_height="3.5dp"
                             android:layout_marginTop="6dp"
-                            android:indeterminateTint="@color/blue"
+                            android:indeterminateTint="@color/green"
                             android:max="100"
                             android:progress="0"
                             android:progressDrawable="@drawable/bg_download_progress"
@@ -626,7 +626,7 @@
                             android:layout_width="22dp"
                             android:layout_height="22dp"
                             android:layout_marginTop="14dp"
-                            android:indeterminateTint="@color/blue" />
+                            android:indeterminateTint="@color/green" />
                     </LinearLayout>
                 </FrameLayout>
             </FrameLayout>
@@ -636,7 +636,11 @@
                     android:id="@+id/bottomBarRow"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:background="@color/chat_bg"
+                    android:layout_marginLeft="12dp"
+                    android:layout_marginRight="12dp"
+                    android:layout_marginTop="4dp"
+                    android:layout_marginBottom="10dp"
+                    android:clipToPadding="false"
                     android:gravity="center_vertical"
                     android:orientation="horizontal">
 
@@ -654,10 +658,10 @@
                             android:layout_height="wrap_content"
                             android:gravity="center_vertical"
                             android:orientation="horizontal"
-                            android:paddingStart="10dp"
-                            android:paddingTop="7dp"
-                            android:paddingEnd="4dp"
-                            android:paddingBottom="7dp" />
+                            android:paddingStart="0dp"
+                            android:paddingTop="6dp"
+                            android:paddingEnd="0dp"
+                            android:paddingBottom="6dp" />
                     </HorizontalScrollView>
 
                     <LinearLayout
@@ -787,7 +791,7 @@
                     android:paddingTop="6dp"
                     android:paddingBottom="6dp"
                     android:text="@string/tab_accounts"
-                    android:textColor="#FFFFFF"
+                    android:textColor="@color/primary_text"
                     android:textSize="12sp"
                     android:textStyle="bold" />
 
@@ -1113,7 +1117,7 @@
                                 android:paddingTop="6dp"
                                 android:paddingBottom="6dp"
                                 android:text="@string/shared_sub_workflow"
-                                android:textColor="#FFFFFF"
+                                android:textColor="@color/primary_text"
                                 android:textSize="11.5sp"
                                 android:textStyle="bold" />
 
@@ -1241,7 +1245,7 @@
                                     android:paddingTop="7dp"
                                     android:paddingBottom="7dp"
                                     android:text="@string/wf_dispatch_planner"
-                                    android:textColor="#FFFFFF"
+                                    android:textColor="@color/primary_text"
                                     android:textSize="11.5sp"
                                     android:textStyle="bold"
                                     android:visibility="gone" />
@@ -1456,7 +1460,7 @@
                                 android:paddingTop="9dp"
                                 android:paddingBottom="9dp"
                                 android:text="@string/shared_btn_feed"
-                                android:textColor="#FFFFFF"
+                                android:textColor="@color/primary_text"
                                 android:textSize="12.5sp"
                                 android:textStyle="bold" />
 
