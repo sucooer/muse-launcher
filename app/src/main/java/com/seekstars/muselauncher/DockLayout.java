@@ -10,9 +10,8 @@ package com.seekstars.muselauncher;
  * 头像封顶后多出的宽度分给未选中条目做间距（内容居中），文字宽吸收余数，
  * 所以任意屏宽/密度下等式都成立。
  *
- * 居中：内容两端各加 spacerPx = (viewportPx - activePx) / 2 的空白，
- * 选中条目居中时视口恰好框住 [选中-2 .. 选中+2] 五个条目（首尾账号则
- * 一侧是 spacer 空白、另一侧第三个邻居恰好贴边不露），首尾也能真正居中。
+ * 居中：不加两端 spacer（曾导致滚到最左时左侧一大段空白，2026-12-22 移除）；
+ * 选中条目尽量居中，首尾账号钳制在可滚范围内，视口始终被账号填满、无空白。
  *
  * 条目宽度模型（与 MainActivity.makeBottomAccountItem 一一对应，含左右 margin）：
  *   未选中 = avatar + inactiveRingExtra + 2*inactivePad + 2*margin (+ 宽屏间距)
@@ -49,7 +48,7 @@ final class DockLayout {
             this.activePx = activePx;
             this.fitCount = FIT_COUNT;
             this.totalPx = (FIT_COUNT - 1) * inactivePx + activePx;
-            this.spacerPx = Math.max(0, (viewportPx - activePx) / 2);
+            this.spacerPx = 0;
             this.marginPx = px(2, density);
             this.inactivePadPx = px(2, density);
             this.inactiveRingExtraPx = px(4, density);
@@ -118,9 +117,9 @@ final class DockLayout {
         return new Metrics(avatar, text, inactive, active, viewportPx, density);
     }
 
-    /** 选中条目居中时的目标滚动量 px（index 为条目序号，spacer 在内容最前）。 */
+    /** 选中条目居中时的目标滚动量 px（index 为条目序号；下限 0，上限由调用方按内容宽钳制）。 */
     static int centerScrollPx(int index, Metrics m, int viewportPx) {
-        int target = m.spacerPx + index * m.inactivePx + m.activePx / 2 - viewportPx / 2;
+        int target = index * m.inactivePx + m.activePx / 2 - viewportPx / 2;
         return Math.max(0, target);
     }
 }

@@ -116,6 +116,23 @@ public class QuotaDiscoveryTest {
     }
 
     @Test
+    public void usageProbe_learnedActionReportedForSeedReuse() {
+        String js = MergedPoolBridgeHelper.buildUsageProbeScript(12L);
+        assertTrue(js.contains("reportAction(action)"));
+        assertTrue(js.contains("reportAction(xhr.__museAct)"));
+        assertTrue(js.contains("QUOTA_ACTION_FOUND"));
+        assertTrue(js.contains("__museReportedAction"));
+    }
+
+    @Test
+    public void standaloneScript_seedSuccessReportsFound() {
+        String js = MergedPoolBridgeHelper.buildStandaloneQuotaProbeScript(
+                3L, SEED, false, true);
+        assertTrue(js.contains(
+                "reportEvt('QUOTA_ACTION_FOUND',{actionId:seed})"));
+    }
+
+    @Test
     public void parsePoolEvent_actionFoundCarriesId() {
         String json = "{\"__musePool\":true,\"poolId\":\"\",\"accountId\":3,"
                 + "\"type\":\"QUOTA_ACTION_FOUND\",\"actionId\":\"" + SEED + "\"}";

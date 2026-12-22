@@ -14,6 +14,9 @@ import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.database.Cursor;
 import android.animation.LayoutTransition;
+import android.animation.ObjectAnimator;
+import android.animation.PropertyValuesHolder;
+import android.animation.ValueAnimator;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
@@ -314,6 +317,8 @@ public class MainActivity extends AppCompatActivity {
     private long quotaDiscLeaseUntilMs;
     private long quotaDiscCooldownUntilMs;
     private String quotaDiscLastStaleId = "";
+    private String quotaSeedBroadcastId = "";
+    private long quotaSeedBroadcastAtMs;
     private final Set<String> expandedPoolIds = new HashSet<>();
     private String editPoolId;
     private EditText renamePoolInput;
@@ -1939,9 +1944,9 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private boolean shouldKeepInactiveWebViewAlive(long accountId) {
-        return autoApproveLevel >= AutoApproveHelper.LEVEL_MULTI_ACCOUNT
-                || (taskBoardEnabled && taskBoard.hasRunningTask(accountId))
-                || (activePlugin != null && activeFuelAccountId == accountId);
+        // 未读角标探针要在后台账号页面里持续运行（MutationObserver 监听新消息），
+        // 故已加载的非当前账号一律保活不 pause；WebView 总量有 LRU 上限兜底。
+        return true;
     }
 
     private void setAutoApproveLevel(int level) {
@@ -2502,6 +2507,7 @@ public class MainActivity extends AppCompatActivity {
                     if (taskBoardEnabled) {
                         view.evaluateJavascript(TaskProbeHelper.buildStartScript(), null);
                     }
+                    view.evaluateJavascript(UnreadProbeHelper.buildProbeScript(), null);
                     onWebViewPoolPageFinished(view, a.id, url);
                     if (activePlugin != null && a.id == activeFuelAccountId && !isPluginUsingDemoFuel()) {
                         view.evaluateJavascript(MuseFuelHelper.buildFuelBridgeScript(), null);
@@ -2663,6 +2669,7 @@ public class MainActivity extends AppCompatActivity {
         wv.addJavascriptInterface(new MuseTaskBridge(a.id), "MuseTask");
         wv.addJavascriptInterface(new MusePoolBridge(a.id), "MusePool");
         wv.addJavascriptInterface(new MuseFuelNativeBridge(a.id), "MuseFuelNative");
+        wv.addJavascriptInterface(new MuseUnreadBridge(a.id), "MuseUnread");
         final WebView downloadWebView = wv;
         wv.setDownloadListener((url, userAgent, contentDisposition, mimeType, length) ->
                 handleWebDownload(downloadWebView, a.id, url, userAgent, contentDisposition, mimeType));
@@ -3385,6 +3392,7 @@ public class MainActivity extends AppCompatActivity {
             view.removeJavascriptInterface("MuseTask");
             view.removeJavascriptInterface("MusePool");
             view.removeJavascriptInterface("MuseFuelNative");
+            view.removeJavascriptInterface("MuseUnread");
             view.setWebChromeClient(null);
             view.setWebViewClient(new WebViewClient());
             view.setDownloadListener(null);
@@ -4905,6 +4913,7 @@ public class MainActivity extends AppCompatActivity {
         }
         // 目标准备成功后才发布选中账号，避免失败时画面/代理/账号互相错位。
         store.setCurrent(id);
+        clearUnread(id);
         renderAccounts();
         renderSharedSpace(false);
         refreshMergedPoolBar();
@@ -5169,6 +5178,7 @@ public class MainActivity extends AppCompatActivity {
         String itemSig;
         String name;
         int rem;
+        int unread;
         boolean active;
         Account account;
         MergedPoolStore.MergedAccountPool pool;
@@ -5182,6 +5192,7 @@ public class MainActivity extends AppCompatActivity {
         String itemSig;
         String name;
         int rem;
+        int unread;
         QuotaRingView ring;
         TextView remText;
     }
@@ -5195,6 +5206,188 @@ public class MainActivity extends AppCompatActivity {
     private int dockAvatarEpoch;
     private boolean dockLayoutHooked;
     private Boolean dockBgDarkTheme;
+
+    /** 每账号未读状态：sig 为最后一条 assistant 消息签名基线。 */
+    private static final class UnreadState {
+        String sig;
+        int unread;
+        int explicit;
+    }
+
+    private final java.util.Map<Long, UnreadState> unreadStates =
+            new java.util.HashMap<>();
+
+    private int unreadCount(long accountId) {
+        UnreadState st = unreadStates.get(accountId);
+        if (st == null) return 0;
+        return st.explicit > 0 ? st.explicit : st.unread;
+    }
+
+    private void clearUnread(long accountId) {
+        UnreadState st = unreadStates.get(accountId);
+        if (st != null) {
+            st.unread = 0;
+            st.explicit = 0;
+        }
+    }
+
+    private void onUnreadEvent(long accountId, String json) {
+        if (json == null || json.length() > 4096) return;
+        final int titleCount;
+        final int ariaCount;
+        final String sig;
+        try {
+            JSONObject o = new JSONObject(json);
+            titleCount = Math.max(0, Math.min(999, o.optInt("t", 0)));
+            ariaCount = Math.max(0, Math.min(999, o.optInt("a", 0)));
+            sig = o.optString("s", "");
+        } catch (Exception e) {
+            return;
+        }
+        mainHandler.post(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (store == null || store.findById(accountId) == null) return;
+            UnreadState st = unreadStates.get(accountId);
+            if (st == null) {
+                st = new UnreadState();
+                unreadStates.put(accountId, st);
+            }
+            int before = unreadCount(accountId);
+            if (accountId == store.getCurrentId()) {
+                // 正在看的账号：只更新基线，不记未读
+                if (!sig.isEmpty()) st.sig = sig;
+                st.unread = 0;
+                st.explicit = 0;
+            } else {
+                st.explicit = Math.max(titleCount, ariaCount);
+                if (!sig.isEmpty()) {
+                    if (st.sig == null) {
+                        st.sig = sig; // 首次基线，不误报
+                    } else if (!sig.equals(st.sig)) {
+                        st.sig = sig;
+                        st.unread++;
+                    }
+                }
+            }
+            int after = unreadCount(accountId);
+            if (after != before) {
+                AppLog.log("Unread", "id=" + accountId + " count=" + after);
+                renderAccounts();
+            }
+        });
+    }
+
+    private final class MuseUnreadBridge {
+        private final long accountId;
+
+        MuseUnreadBridge(long accountId) {
+            this.accountId = accountId;
+        }
+
+        @JavascriptInterface
+        public void onEvent(String json) {
+            onUnreadEvent(accountId, json);
+        }
+    }
+
+    /** 头像右上角未读角标：红 pill + 呼吸脉冲光晕 + 弹跳缩放。 */
+    private void addUnreadBadge(FrameLayout wrap, int count) {
+        if (count <= 0) return;
+        wrap.setClipChildren(false);
+        wrap.setClipToPadding(false);
+        int badgeH = dp(16);
+        // 光晕层（扩散淡出）
+        View halo = new View(this);
+        GradientDrawable haloBg = new GradientDrawable();
+        haloBg.setShape(GradientDrawable.OVAL);
+        haloBg.setColor(0x66E5484D);
+        halo.setBackground(haloBg);
+        FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(badgeH, badgeH,
+                Gravity.TOP | Gravity.END);
+        halo.setLayoutParams(hlp);
+        wrap.addView(halo);
+        // 角标本体
+        TextView badge = new TextView(this);
+        badge.setText(count > 99 ? "99+" : String.valueOf(count));
+        badge.setTextColor(Color.WHITE);
+        badge.setTextSize(10f);
+        badge.setTypeface(null, Typeface.BOLD);
+        badge.setGravity(Gravity.CENTER);
+        badge.setIncludeFontPadding(false);
+        badge.setMinWidth(badgeH);
+        badge.setPadding(dp(4), 0, dp(4), 0);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.RECTANGLE);
+        bg.setCornerRadius(dp(999));
+        bg.setColor(0xFFE5484D);
+        bg.setStroke(Math.max(1, dp(1)), Color.WHITE);
+        badge.setBackground(bg);
+        FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, badgeH, Gravity.TOP | Gravity.END);
+        badge.setLayoutParams(blp);
+        wrap.addView(badge);
+        // 动画：挂载时启动、卸载时取消，避免 Dock 重建后动画泄漏
+        final ObjectAnimator[] anims = new ObjectAnimator[2];
+        badge.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override
+            public void onViewAttachedToWindow(View v) {
+                ObjectAnimator pulse = ObjectAnimator.ofPropertyValuesHolder(badge,
+                        PropertyValuesHolder.ofFloat(View.SCALE_X, 1f, 1.18f),
+                        PropertyValuesHolder.ofFloat(View.SCALE_Y, 1f, 1.18f));
+                pulse.setDuration(620);
+                pulse.setRepeatMode(ValueAnimator.REVERSE);
+                pulse.setRepeatCount(ValueAnimator.INFINITE);
+                pulse.start();
+                ObjectAnimator ripple = ObjectAnimator.ofPropertyValuesHolder(halo,
+                        PropertyValuesHolder.ofFloat(View.SCALE_X, 1f, 1.7f),
+                        PropertyValuesHolder.ofFloat(View.SCALE_Y, 1f, 1.7f),
+                        PropertyValuesHolder.ofFloat(View.ALPHA, 0.55f, 0f));
+                ripple.setDuration(1240);
+                ripple.setRepeatCount(ValueAnimator.INFINITE);
+                ripple.start();
+                anims[0] = pulse;
+                anims[1] = ripple;
+            }
+
+            @Override
+            public void onViewDetachedFromWindow(View v) {
+                for (ObjectAnimator a : anims) {
+                    if (a != null) a.cancel();
+                }
+                badge.setScaleX(1f);
+                badge.setScaleY(1f);
+                halo.setScaleX(1f);
+                halo.setScaleY(1f);
+                halo.setAlpha(0f);
+            }
+        });
+    }
+
+    private static int shadeColor(int color, float factor) {
+        int r = Math.min(255, Math.round(Color.red(color) * factor));
+        int g = Math.min(255, Math.round(Color.green(color) * factor));
+        int b = Math.min(255, Math.round(Color.blue(color) * factor));
+        return Color.rgb(r, g, b);
+    }
+
+    private static double relativeLuminance(int color) {
+        double r = channelLuminance(Color.red(color) / 255.0);
+        double g = channelLuminance(Color.green(color) / 255.0);
+        double b = channelLuminance(Color.blue(color) / 255.0);
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+
+    private static double channelLuminance(double c) {
+        return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    }
+
+    private static double contrastRatio(int a, int b) {
+        double la = relativeLuminance(a);
+        double lb = relativeLuminance(b);
+        double hi = Math.max(la, lb);
+        double lo = Math.min(la, lb);
+        return (hi + 0.05) / (lo + 0.05);
+    }
 
     private void renderBottomAccountBar(Context tc) {
         if (bottomAccountBar == null || bottomAccountItems == null || store == null) return;
@@ -5263,11 +5456,15 @@ public class MainActivity extends AppCompatActivity {
             e.name = pool.name;
             e.rem = BottomAccountQuota.poolRemainingPercent(pool, now);
             e.active = active;
+            int poolUnread = 0;
+            for (Account m : members) poolUnread += unreadCount(m.id);
+            e.unread = poolUnread;
             e.pool = pool;
             e.activeMember = activeMember;
             e.itemSig = active + "|" + pool.name + "|" + pool.avatar + "|" + pool.hasImage
                     + "|" + pool.memberAccountIds + "|" + activeMember.id
-                    + "|" + activeMember.avatar + "|" + activeMember.hasImage;
+                    + "|" + activeMember.avatar + "|" + activeMember.hasImage
+                    + "|u" + e.unread;
             e.onClick = v -> activateMergedPool(pool.id);
             e.onLongClick = v -> { showBottomPoolMenu(v, pool); return true; };
             entries.add(e);
@@ -5280,9 +5477,11 @@ public class MainActivity extends AppCompatActivity {
             int rem = BottomAccountQuota.accountRemainingPercent(pools, a.id, now);
             if (rem < 0) rem = standaloneQuotaRemaining(a.id, now);
             e.rem = rem;
+            e.unread = unreadCount(a.id);
             e.active = a.id == curId;
             e.account = a;
-            e.itemSig = e.active + "|" + a.name + "|" + a.avatar + "|" + a.hasImage;
+            e.itemSig = e.active + "|" + a.name + "|" + a.avatar + "|" + a.hasImage
+                    + "|u" + e.unread;
             e.onClick = v -> switchTo(a.id, true);
             e.onLongClick = v -> { showAccountRowMenu(v, a); return true; };
             entries.add(e);
@@ -5320,19 +5519,19 @@ public class MainActivity extends AppCompatActivity {
         boolean smoothCenter = activeChanged && dockCenteredKey != null;
 
         if (structureKey.equals(dockStructureKey)
-                && bottomAccountItems.getChildCount() == entries.size() + 4) {
+                && bottomAccountItems.getChildCount() == entries.size() + 2) {
             // 结构无变化：额度只增量更新环+文字；选中/名字/头像变化只替换对应条目。
             // 这是闪烁修复核心——高频 quota 事件不再 removeAllViews 全量重建。
             for (int i = 0; i < entries.size(); i++) {
                 DockEntry e = entries.get(i);
-                View child = bottomAccountItems.getChildAt(i + 1); // +1 跳过左 spacer
+                View child = bottomAccountItems.getChildAt(i);
                 DockHolder h = child.getTag() instanceof DockHolder
                         ? (DockHolder) child.getTag() : null;
                 if (h == null || !e.itemSig.equals(h.itemSig)) {
                     View item = makeBottomAccountItem(tc, e, metrics,
                             e.active && activeChanged);
-                    bottomAccountItems.removeViewAt(i + 1);
-                    bottomAccountItems.addView(item, i + 1);
+                    bottomAccountItems.removeViewAt(i);
+                    bottomAccountItems.addView(item, i);
                 } else if (e.rem != h.rem) {
                     h.rem = e.rem;
                     h.ring.setPercent(e.rem, quotaRingColor(tc, e.rem));
@@ -5350,23 +5549,17 @@ public class MainActivity extends AppCompatActivity {
         dockStructureKey = structureKey;
         dockActiveKey = newActiveKey;
         bottomAccountItems.removeAllViews();
-        bottomAccountItems.addView(makeDockSpacer(metrics.spacerPx));
         for (DockEntry e : entries) {
             bottomAccountItems.addView(makeBottomAccountItem(tc, e, metrics,
                     e.active && activeChanged));
         }
         bottomAccountItems.addView(makeBottomAddItem(tc, metrics));
         bottomAccountItems.addView(makeBottomSettingsItem(tc, metrics));
-        bottomAccountItems.addView(makeDockSpacer(metrics.spacerPx));
-        if (needCenter) centerDockActive(newActiveKey, activeIndex, metrics,
-                viewportPx, smoothCenter);
-    }
-
-    /** 两端 spacer：让首尾账号也能真正居中（见 DockLayout 居中模型）。 */
-    private View makeDockSpacer(int widthPx) {
-        View spacer = new View(this);
-        spacer.setLayoutParams(new LinearLayout.LayoutParams(widthPx, dp(52)));
-        return spacer;
+        // 全量重建会把 scrollX 打回 0：始终重新定位到选中账号，避免停在最左
+        if (newActiveKey != null && activeIndex >= 0) {
+            centerDockActive(newActiveKey, activeIndex, metrics,
+                    viewportPx, smoothCenter);
+        }
     }
 
     /**
@@ -5378,7 +5571,11 @@ public class MainActivity extends AppCompatActivity {
                                   boolean smooth) {
         if (!(bottomAccountBar instanceof HorizontalScrollView)) return;
         HorizontalScrollView scroll = (HorizontalScrollView) bottomAccountBar;
-        int target = DockLayout.centerScrollPx(activeIndex, metrics, viewportPx);
+        int contentPx = bottomAccountItems.getWidth();
+        int maxScroll = contentPx > 0 ? Math.max(0, contentPx - viewportPx)
+                : Integer.MAX_VALUE;
+        int target = Math.min(maxScroll,
+                DockLayout.centerScrollPx(activeIndex, metrics, viewportPx));
         dockPendingCenterKey = activeKey;
         Runnable apply = () -> {
             if (!activeKey.equals(dockPendingCenterKey)) return; // 已被更新的居中取代
@@ -5433,7 +5630,8 @@ public class MainActivity extends AppCompatActivity {
         item.setOrientation(LinearLayout.HORIZONTAL);
         // 未选中内容居中（宽屏多出的间距均分两侧）；选中胶囊左对齐填满
         item.setGravity(e.active ? Gravity.CENTER_VERTICAL : Gravity.CENTER);
-        item.setContentDescription(e.name + "，" + remText);
+        item.setContentDescription(e.name + "，" + remText
+                + (e.unread > 0 ? "，" + e.unread + " 条未读" : ""));
         // 显式宽度 = DockLayout 模型宽 - 左右 margin，保证 5 个总宽与视口精确相等
         int footprintPx = e.active ? metrics.activePx : metrics.inactivePx;
         LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
@@ -5448,12 +5646,24 @@ public class MainActivity extends AppCompatActivity {
         holder.itemSig = e.itemSig;
         holder.name = e.name;
         holder.rem = e.rem;
+        holder.unread = e.unread;
         item.setTag(holder);
 
         if (e.active) {
-            // 选中展开胶囊：日间黑底白字 / 夜间白底黑字（宽度模型见 DockLayout）
-            GradientDrawable pill = new GradientDrawable();
-            pill.setColor(ContextCompat.getColor(tc, R.color.primary_bg));
+            // 选中展开胶囊：背景按头像主色取色（渐变到深一档），
+            // 整体压暗到与白字对比度 >= 4.5（宽度模型见 DockLayout）
+            int baseColor = e.pool != null
+                    ? AvatarTile.dominantColorForPool(tc, e.pool, e.activeMember)
+                    : AvatarTile.dominantColor(tc, e.account);
+            int pillStart = baseColor;
+            int pillEnd = shadeColor(baseColor, 0.72f);
+            for (int i = 0; i < 16 && contrastRatio(Color.WHITE, pillStart) < 4.5; i++) {
+                pillStart = shadeColor(pillStart, 0.88f);
+                pillEnd = shadeColor(pillEnd, 0.88f);
+            }
+            GradientDrawable pill = new GradientDrawable(
+                    GradientDrawable.Orientation.LEFT_RIGHT,
+                    new int[]{pillStart, pillEnd});
             pill.setCornerRadius(dp(999));
             item.setBackground(pill);
             item.setPadding(metrics.activePadLeftPx, dp(5),
@@ -5469,6 +5679,7 @@ public class MainActivity extends AppCompatActivity {
             tile.setLayoutParams(new FrameLayout.LayoutParams(
                     metrics.activeAvatarPx, metrics.activeAvatarPx, Gravity.CENTER));
             wrap.addView(tile);
+            addUnreadBadge(wrap, e.unread);
             item.addView(wrap);
             LinearLayout texts = new LinearLayout(tc);
             texts.setOrientation(LinearLayout.VERTICAL);
@@ -5479,7 +5690,7 @@ public class MainActivity extends AppCompatActivity {
             texts.setLayoutParams(tlp);
             TextView tvName = new TextView(tc);
             tvName.setText(e.name);
-            tvName.setTextColor(ContextCompat.getColor(tc, R.color.primary_text));
+            tvName.setTextColor(Color.WHITE);
             tvName.setTextSize(13f);
             tvName.setTypeface(null, Typeface.BOLD);
             tvName.setMaxLines(1);
@@ -5488,8 +5699,7 @@ public class MainActivity extends AppCompatActivity {
             texts.addView(tvName);
             TextView tvRem = new TextView(tc);
             tvRem.setText(remText);
-            int remColor = ContextCompat.getColor(tc, R.color.primary_text);
-            tvRem.setTextColor(Color.argb(165, Color.red(remColor), Color.green(remColor), Color.blue(remColor)));
+            tvRem.setTextColor(Color.argb(200, 255, 255, 255));
             tvRem.setTextSize(11f);
             tvRem.setMaxLines(1);
             tvRem.setEllipsize(TextUtils.TruncateAt.END);
@@ -5516,6 +5726,7 @@ public class MainActivity extends AppCompatActivity {
             tile.setLayoutParams(new FrameLayout.LayoutParams(
                     metrics.avatarPx, metrics.avatarPx, Gravity.CENTER));
             wrap.addView(tile);
+            addUnreadBadge(wrap, e.unread);
             item.addView(wrap);
         }
         return item;
@@ -6636,15 +6847,25 @@ public class MainActivity extends AppCompatActivity {
                 AppLog.log("Quota", "sa found stale id=" + accountId);
                 return;
             }
-            getSharedPreferences("quota_discovery", MODE_PRIVATE).edit()
-                    .putString("sub_action_id", id)
-                    .putLong("sub_action_at", now)
-                    .apply();
+            android.content.SharedPreferences sp =
+                    getSharedPreferences("quota_discovery", MODE_PRIVATE);
+            boolean sameFresh = id.equals(sp.getString("sub_action_id", ""))
+                    && MergedPoolBridgeHelper.isUsableSeed(
+                            id, sp.getLong("sub_action_at", 0L), now);
+            sp.edit().putString("sub_action_id", id)
+                    .putLong("sub_action_at", now).apply();
             quotaDiscOwnerId = -1L;
             quotaDiscLeaseUntilMs = 0L;
             quotaDiscCooldownUntilMs = 0L;
             AppLog.log("Quota", "sa found id=" + accountId);
-            broadcastQuotaSeed(accountId, id);
+            // 老账号种子成功会反复回报名：同种子广播限流 60s 防风暴，
+            // 但已打开等种子的新账号仍能在一个周期内收到。
+            if (!sameFresh || !id.equals(quotaSeedBroadcastId)
+                    || now - quotaSeedBroadcastAtMs >= 60_000L) {
+                quotaSeedBroadcastId = id;
+                quotaSeedBroadcastAtMs = now;
+                broadcastQuotaSeed(accountId, id);
+            }
         } else if ("QUOTA_ACTION_MISS".equals(ev.type)) {
             if (quotaDiscOwnerId == accountId) quotaDiscOwnerId = -1L;
             quotaDiscCooldownUntilMs = now + 600_000L;

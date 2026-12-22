@@ -37,31 +37,29 @@ public class DockLayoutTest {
         DockLayout.Metrics m = DockLayout.compute(vp, 10, Math.round(52 * d), d);
         // 选中第 3 个（index 2）居中：视口恰好框住 index 0..4
         int scroll = DockLayout.centerScrollPx(2, m, vp);
-        int firstLeft = m.spacerPx - scroll;
-        int sixthLeft = m.spacerPx + 2 * m.inactivePx + m.activePx
+        int firstLeft = -scroll;
+        int sixthLeft = 2 * m.inactivePx + m.activePx
                 + 2 * m.inactivePx - scroll;
         assertEquals(0, firstLeft);
         assertEquals(vp, sixthLeft);
     }
 
     @Test
-    public void firstAndLastCanTrulyCenter() {
+    public void noSpacerBlankAtEdges() {
         float d = 2.625f;
         int vp = viewport(412, d);
         DockLayout.Metrics m = DockLayout.compute(vp, 8, Math.round(60 * d), d);
-        // 第一个居中：滚动量为 0，右侧第三个邻居恰好贴边不露
-        int scroll0 = DockLayout.centerScrollPx(0, m, vp);
-        assertEquals(0, scroll0);
-        int thirdNeighborLeft = m.spacerPx + m.activePx + 2 * m.inactivePx - scroll0;
-        assertEquals(vp, thirdNeighborLeft);
-        // 最后一个（index 7）居中：目标滚动量不超过内容可滚范围
-        int addSettingsPx = 2 * m.inactivePx;
-        int contentPx = 2 * m.spacerPx + m.activePx + 7 * m.inactivePx + addSettingsPx;
-        int scrollLast = DockLayout.centerScrollPx(7, m, vp);
-        assertTrue(scrollLast <= contentPx - vp);
-        // 居中精度：选中中心与视口中心差 <= 1px（整数除法舍入）
-        int activeCenter = m.spacerPx + 7 * m.inactivePx + m.activePx / 2 - scrollLast;
-        assertTrue(Math.abs(activeCenter - vp / 2) <= 1);
+        assertEquals(0, m.spacerPx);
+        // 第一个选中：滚动量 0，第一个账号贴左、无空白，视口恰好 5 个
+        assertEquals(0, DockLayout.centerScrollPx(0, m, vp));
+        assertEquals(vp, m.activePx + 4 * m.inactivePx);
+        // 最后一个选中：居中目标不超过内容可滚范围（调用方再钳制）
+        int contentPx = m.activePx + 7 * m.inactivePx + 2 * m.inactivePx;
+        int scrollLast = Math.min(contentPx - vp,
+                DockLayout.centerScrollPx(7, m, vp));
+        assertTrue(scrollLast >= 0 && scrollLast <= contentPx - vp);
+        // 钳制后内容右缘贴视口右缘，右侧无空白
+        assertEquals(vp, contentPx - scrollLast);
     }
 
     @Test

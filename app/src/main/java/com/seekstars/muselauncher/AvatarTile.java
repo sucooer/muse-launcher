@@ -96,17 +96,63 @@ final class AvatarTile {
         return createCircular(c, sizePx, maxTextSp, fallbackMember);
     }
 
-    private static final int[] CIRCLE_COLORS = {
-            0xFF7D9B76, 0xFF5B8A9E, 0xFFA98A5B, 0xFF8A7D9B,
-            0xFF9B7D7D, 0xFF6B8E8A, 0xFF7D8A5B, 0xFF9E8A6B};
+    private static final LruCache<String, Integer> COLOR_CACHE = new LruCache<>(64);
+
+    /**
+     * 头像主色（选中胶囊背景取色）：图片头像按饱和度加权采样像素平均，
+     * 文字头像取首字色块的种子色。结果缓存，头像位图换新对象即失效。
+     */
+    static int dominantColor(Context c, Account a) {
+        Bitmap bmp = a != null && a.hasImage ? AvatarStore.load(c, a.id) : null;
+        int fallback = seedColor(a != null ? (a.id + ":" + a.name) : "");
+        return bmp != null ? bitmapColor(bmp, fallback) : fallback;
+    }
+
+    static int dominantColorForPool(Context c, MergedPoolStore.MergedAccountPool pool,
+                                    Account fallbackMember) {
+        if (pool != null) {
+            if (pool.hasImage) {
+                Bitmap bmp = AvatarStore.loadPool(c, pool.id);
+                if (bmp != null) return bitmapColor(bmp, seedColor(pool.id + ":" + pool.name));
+            }
+            if (pool.avatar != null && !pool.avatar.trim().isEmpty()) {
+                return seedColor(pool.id + ":" + pool.name);
+            }
+        }
+        return dominantColor(c, fallbackMember);
+    }
+
+    static int seedColor(String seed) {
+        return AvatarColor.seedColor(seed);
+    }
+
+    private static int bitmapColor(Bitmap bmp, int fallback) {
+        String key = "bmp:" + System.identityHashCode(bmp);
+        Integer hit = COLOR_CACHE.get(key);
+        if (hit != null) return hit;
+        int w = bmp.getWidth();
+        int h = bmp.getHeight();
+        int step = Math.max(1, Math.min(w, h) / 32);
+        int cols = Math.max(1, w / step);
+        int rows = Math.max(1, h / step);
+        int[] pixels = new int[cols * rows];
+        int i = 0;
+        for (int y = 0; y < rows; y++) {
+            for (int x = 0; x < cols; x++) {
+                pixels[i++] = bmp.getPixel(Math.min(w - 1, x * step), Math.min(h - 1, y * step));
+            }
+        }
+        int color = AvatarColor.averageColor(pixels, fallback);
+        COLOR_CACHE.put(key, color);
+        return color;
+    }
 
     /** 彩色圆 + 首字（同 iOS 版未设头像时）；颜色按账号种子稳定分配。 */
     static TextView textCircular(Context c, int sizePx, float maxTextSp, String raw, String seed) {
         TextView t = text(c, sizePx, maxTextSp, limit(raw == null ? "" : raw.trim(), 1));
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.OVAL);
-        bg.setColor(CIRCLE_COLORS[Math.floorMod((seed == null ? "" : seed).hashCode(),
-                CIRCLE_COLORS.length)]);
+        bg.setColor(seedColor(seed));
         t.setBackground(bg);
         t.setTextColor(0xFFFFFFFF);
         return t;
