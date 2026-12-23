@@ -5424,6 +5424,7 @@ public class MainActivity extends AppCompatActivity {
         refreshWebViewCapacity();
         Account previous = store.findById(store.getCurrentId());
         applyProxyForAccount(a.id, a.currentProxy());
+        boolean existedBefore = webViews.get(a.id) != null;
         WebView target = getOrCreateWebView(a);
         if (target == null) {
             if (previous != null) applyProxyForAccount(previous.id, previous.currentProxy());

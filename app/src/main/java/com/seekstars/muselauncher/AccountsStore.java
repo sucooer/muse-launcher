@@ -571,6 +571,8 @@ public class AccountsStore {
         Map<String, Object> vals = new HashMap<>();
         vals.put(KEY_INCOMPLETE_STARTUPS, 0L);
         prefs.commitAll(vals);
+    }
+
     /** 启动 App 时是否自动加载上次账号（默认 true 保持老版本习惯；关闭后进入待机选号页，防止误操作与自动全量上线） */
     public synchronized boolean isAutoLoadOnStartup() {
         return prefs.getBoolean(KEY_AUTO_LOAD_ON_STARTUP, true);

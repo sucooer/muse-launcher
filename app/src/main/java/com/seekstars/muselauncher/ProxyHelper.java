@@ -324,7 +324,11 @@ public class ProxyHelper {
     public static String sanitizeForLog(String proxy) {
         if (proxy == null || proxy.trim().isEmpty()) return "(direct)";
         String p = proxy.trim();
-        if (ProxyLink.needsCore(p)) return ProxyLink.redacted(p);
+        String lower = p.toLowerCase(java.util.Locale.ROOT);
+        boolean plainProxy = lower.startsWith("http://") || lower.startsWith("https://")
+                || lower.startsWith("socks://") || lower.startsWith("socks4://")
+                || lower.startsWith("socks4a://") || lower.startsWith("socks5://");
+        if (!plainProxy && ProxyLink.needsCore(p)) return ProxyLink.redacted(p);
         int at = p.lastIndexOf('@');
         if (at < 0) return p;
         int scheme = p.indexOf("://");
