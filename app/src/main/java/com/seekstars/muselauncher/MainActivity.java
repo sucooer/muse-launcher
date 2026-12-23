@@ -28,6 +28,10 @@ import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.Uri;
 import android.net.VpnService;
 import android.os.Build;
@@ -63,6 +67,7 @@ import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.webkit.ConsoleMessage;
 import android.webkit.CookieManager;
+import android.webkit.HttpAuthHandler;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.RenderProcessGoneDetail;
@@ -95,6 +100,7 @@ import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import androidx.activity.OnBackPressedCallback;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
@@ -161,6 +167,8 @@ public class MainActivity extends AppCompatActivity {
     private static final long MIN_SPLASH_MS = 500;
     private static final long SPLASH_TIMEOUT_MS = 8000;
     private static final long POPUP_BRIDGE_TIMEOUT_MS = 15000;
+    /** 退到后台超过此时长后回到前台，主动重置底层代理连接并触发前端重连，避免 WebSocket/QUIC 僵死 */
+    private static final long STALE_BACKGROUND_RESET_MS = 2L * 60L * 1000L;
     /** muse.ai 登录会话 cookie（httpOnly）。匿名访问只会落下 hatch_native_auth_* 等流程 cookie。 */
     private static final String AUTH_COOKIE_MARKER = "hatch_sess=";
 
@@ -175,7 +183,18 @@ public class MainActivity extends AppCompatActivity {
     private volatile String cachedNativeProxy;
     private volatile long cachedNativeProxyAccountId = Long.MIN_VALUE;
     private volatile long cachedNativeProxyAtMs;
+    private boolean multiProfileSupported = true;
     private boolean darkTheme = true;
+    private ConnectivityManager connectivityManager;
+    private ConnectivityManager.NetworkCallback networkCallback;
+    private volatile boolean networkResetNeeded;
+    private volatile boolean networkCallbackReady;
+    private volatile long lastNetworkHandle = -1L;
+    private volatile boolean lastVpnActive;
+    private final Runnable debouncedNetworkRecovery = this::runDebouncedNetworkRecovery;
+    private long backgroundedAtMs;
+    private String lastLoadedCurrentProxy = "";
+    private long pendingProfileSyncAccountId = -1L;
 
     private View rootFrame;
     private DrawerLayout drawerLayout;
@@ -214,6 +233,10 @@ public class MainActivity extends AppCompatActivity {
     private TextView emptyTile;
     private TextView emptyTitle;
     private TextView emptySub;
+    private View standbyState;
+    private TextView standbyTile;
+    private TextView standbyTitle;
+    private TextView standbySub;
     private View splash;
     private TextView splashTile;
     private TextView splashName;
@@ -223,6 +246,9 @@ public class MainActivity extends AppCompatActivity {
     private TextView errorTitle;
     private TextView errorMsg;
     private TextView errorHint;
+    private TextView btnErrorConfig;
+    private TextView btnErrorUseDirect;
+    private String lastErrorMsg;
     private View btnBackToMuse;
     private ImageView iconBackToMuse;
     private TextView textBackToMuse;
@@ -448,6 +474,8 @@ public class MainActivity extends AppCompatActivity {
 
     private long editId = -1;
     private long confirmDelId = -1;
+    private boolean hibernatedGroupExpanded;
+    private long lastDrawerQuotaProbeAtMs;
     private EditText renameInput;
     private long splashShownAt;
     private final Runnable hideSplashRunnable = this::hideSplash;
@@ -523,11 +551,10 @@ public class MainActivity extends AppCompatActivity {
         LocaleHelper.applyLanguage(store.getLanguage());
         super.onCreate(savedInstanceState);
 
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
-            AppLog.log("Startup", "webview multi-profile unsupported");
-            showWebViewUpgradeDialog();
-            mainHandler.post(this::markStartupCompletedOnce);
-            return;
+        multiProfileSupported = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE);
+        if (!multiProfileSupported) {
+            // 鸿蒙/旧版 WebView 兼容模式：不阻断启动，共享登录态继续运行（提示在 onCreate 末尾弹）
+            AppLog.log("Startup", "webview multi-profile unsupported, compat mode");
         }
         if (BuildConfig.DEBUG) {
             WebView.setWebContentsDebuggingEnabled(true);
@@ -536,7 +563,16 @@ public class MainActivity extends AppCompatActivity {
         setContentView(R.layout.activity_main);
         webViews = new LruAccountRegistry<>(resolveWebViewCapacity());
         checkStoreNotice();
-        profileStore = ProfileStore.getInstance();
+        if (multiProfileSupported) {
+            try {
+                profileStore = ProfileStore.getInstance();
+            } catch (Exception e) {
+                multiProfileSupported = false;
+                profileStore = null;
+            }
+        } else {
+            profileStore = null;
+        }
 
         rootFrame = findViewById(R.id.rootFrame);
         drawerLayout = findViewById(R.id.drawerLayout);
@@ -581,10 +617,25 @@ public class MainActivity extends AppCompatActivity {
         errorTitle = findViewById(R.id.errorTitle);
         errorMsg = findViewById(R.id.errorMsg);
         errorHint = findViewById(R.id.errorHint);
+        btnErrorConfig = findViewById(R.id.btnErrorConfig);
+        btnErrorUseDirect = findViewById(R.id.btnErrorUseDirect);
         emptyState = findViewById(R.id.emptyState);
         emptyTile = findViewById(R.id.emptyTile);
         emptyTitle = findViewById(R.id.emptyTitle);
         emptySub = findViewById(R.id.emptySub);
+        standbyState = findViewById(R.id.standbyState);
+        standbyTile = findViewById(R.id.standbyTile);
+        standbyTitle = findViewById(R.id.standbyTitle);
+        standbySub = findViewById(R.id.standbySub);
+        View btnStandbyPick = findViewById(R.id.btnStandbyPick);
+        if (btnStandbyPick != null) {
+            btnStandbyPick.setOnClickListener(v -> {
+                if (drawerLayout != null && drawerContent != null) {
+                    if (fullscreen) exitFullscreen();
+                    drawerLayout.openDrawer(drawerContent);
+                }
+            });
+        }
         splash = findViewById(R.id.splash);
         splashTile = findViewById(R.id.splashTile);
         splashName = findViewById(R.id.splashName);
@@ -823,21 +874,62 @@ public class MainActivity extends AppCompatActivity {
                 if (drawerView == drawerContent && sharedSpaceEnabled && showingSharedTab && sharedListDirty) {
                     renderSharedSpace(true);
                 }
+                if (drawerView == drawerContent && currentWebView != null && store != null) {
+                    long curId = store.getCurrentId();
+                    long now = SystemClock.uptimeMillis();
+                    if (curId >= 0 && Boolean.TRUE.equals(webLoaded.get((int) curId))
+                            && (now - lastDrawerQuotaProbeAtMs) >= 15_000L) {
+                        lastDrawerQuotaProbeAtMs = now;
+                        if (mergedPools != null && mergedPools.findPoolForAccount(curId) != null) {
+                            currentWebView.evaluateJavascript(MergedPoolBridgeHelper.buildProbeQuotaScript(false), null);
+                        } else {
+                            currentWebView.evaluateJavascript(
+                                    AccountProfileSyncHelper.buildStandaloneQuotaProbeScript(store.getSubscriptionActionId()), null);
+                        }
+                    }
+                }
             }
         });
         applyThemeToNativeUi();
 
-        // 加载失败遮罩：重试按钮重新加载当前账号页面
+        // 加载失败遮罩：强制重置代理并重建当前账号 WebView（不丢 Profile 登录态）
         findViewById(R.id.btnRetry).setOnClickListener(v -> {
             long curId = store.getCurrentId();
-            if (currentWebView != null && curId >= 0) {
-                webErrored.put((int) curId, false);
-                hideErrorOverlay();
-                loadStartAt.put((int) curId, SystemClock.uptimeMillis());
-                Log.i("MusePerf", "load retry id=" + curId);
-                currentWebView.reload();
+            if (curId >= 0) {
+                reconnectAccount(curId);
             }
         });
+        if (btnErrorConfig != null) {
+            btnErrorConfig.setOnClickListener(v -> {
+                long curId = store.getCurrentId();
+                if (curId >= 0) {
+                    openConfig(curId);
+                }
+            });
+        }
+        if (btnErrorUseDirect != null) {
+            btnErrorUseDirect.setOnClickListener(v -> {
+                long curId = store.getCurrentId();
+                Account cur = curId >= 0 ? store.findById(curId) : null;
+                if (cur != null) {
+                    cur.setProxySources(ProxySources.of("", cur.proxySubscription, ProxySources.NONE));
+                    store.save();
+                    toast(getString(R.string.toast_proxy_cleared_reconnecting, cur.name));
+                    reconnectAccount(cur.id);
+                }
+            });
+        }
+
+        // 注册现代 AndroidX 返回键分发器（兼容 Android 13+ 预测性返回，优先网页内部后退再退全屏）
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                handleBackNavigation();
+            }
+        });
+
+        // 监听网络 / VPN 切换，及时断开僵死代理 Socket 并触发前端恢复
+        registerNetworkCallback();
 
         // 搜索框：输入即时按名称 + 标签过滤
         searchInput.addTextChangedListener(new TextWatcher() {
@@ -880,20 +972,33 @@ public class MainActivity extends AppCompatActivity {
 
         if (!viaShortcut) {
             Long cur = store.getCurrentId();
-            if (cur == null || cur < 0 || store.findById(cur) == null) {
-                if (store.all().isEmpty()) {
-                    renderAccounts();
-                } else {
-                    switchTo(store.all().get(0).id, false);
-                }
+            Account curAcct = (cur != null && cur >= 0) ? store.findById(cur) : null;
+            if (store.all().isEmpty()) {
+                renderAccounts();
+            } else if (!store.isAutoLoadOnStartup()) {
+                renderAccounts();
+                updateStandbyVisibility();
+            } else if (curAcct != null && !curAcct.hibernated) {
+                switchTo(curAcct.id, false);
             } else {
-                switchTo(cur, false);
+                Account firstActive = store.firstActiveAccount();
+                if (firstActive != null) {
+                    switchTo(firstActive.id, false);
+                } else {
+                    renderAccounts();
+                    updateStandbyVisibility();
+                }
             }
         }
 
         // 只在正常同版本启动才恢复全屏：升级首次启动/安全阀已清掉持久化全屏，
         // 避免「全屏藏掉所有栏 + 死代理空白 WebView」= 黑屏无路可退。调试 extra 优先。
         if (startupPlan.restoreFullscreen) enterFullscreen();
+
+        // 鸿蒙/旧版系统 WebView 不支持 MULTI_PROFILE 时，以兼容模式运行并弹出可关闭的说明
+        if (!multiProfileSupported && !store.isWebViewCompatNoticeDismissed()) {
+            mainHandler.post(this::showWebViewCompatDialog);
+        }
 
         // 调试入口：am start --ez show_drawer true / --el start_account <id> / --ez fullscreen true
         if (savedInstanceState == null && launchIntent != null && !shortcutIntent)
@@ -1189,6 +1294,15 @@ public class MainActivity extends AppCompatActivity {
             toast(getString(R.string.toast_shortcut_invalid));
             return false;
         }
+        if (a.hibernated) {
+            hibernatedGroupExpanded = true;
+            renderAccounts();
+            if (drawerLayout != null && drawerContent != null) {
+                drawerLayout.openDrawer(drawerContent);
+            }
+            toast(getString(R.string.toast_hibernate_tap_hint, a.name));
+            return false;
+        }
         if (!switchTo(a.id, true)) return false;
         if (startupPlan == null || !startupPlan.safeMode) enterFullscreen();
         return true;
@@ -1307,10 +1421,10 @@ public class MainActivity extends AppCompatActivity {
 
     private void dumpAuthState() {
         for (Account a : store.all()) {
-            Profile p = profileStore.getProfile(profileName(a.id));
             String cookies = null;
             try {
-                cookies = p != null ? p.getCookieManager().getCookie("https://muse.ai/") : null;
+                CookieManager cm = getCookieManagerForAccount(a.id);
+                cookies = cm != null ? cm.getCookie("https://muse.ai/") : null;
             } catch (Exception ignored) {
             }
             Log.i("MuseAuth", "acct=" + a.id + " name=" + a.name
@@ -1451,6 +1565,31 @@ public class MainActivity extends AppCompatActivity {
         if (gsBtnLangSystem != null) gsBtnLangSystem.setOnClickListener(langClick);
         if (gsBtnLangZh != null) gsBtnLangZh.setOnClickListener(langClick);
         if (gsBtnLangEn != null) gsBtnLangEn.setOnClickListener(langClick);
+
+        // 启动时自动加载账号（Issue #6）
+        TextView gsAutoLoadSub = content.findViewById(R.id.gsAutoLoadSub);
+        TextView gsBtnAutoLoad = content.findViewById(R.id.gsBtnAutoLoad);
+        Runnable refreshAutoLoadCard = () -> {
+            Context cardCtx = themedContext();
+            boolean enabled = store.isAutoLoadOnStartup();
+            if (gsAutoLoadSub != null) {
+                gsAutoLoadSub.setText(enabled ? R.string.gs_auto_load_sub_on : R.string.gs_auto_load_sub_off);
+            }
+            if (gsBtnAutoLoad != null) {
+                gsBtnAutoLoad.setText(enabled ? R.string.gs_state_on : R.string.gs_state_off);
+                gsBtnAutoLoad.setBackground(ContextCompat.getDrawable(cardCtx,
+                        enabled ? R.drawable.bg_blue_btn : R.drawable.bg_editbtn));
+                gsBtnAutoLoad.setTextColor(enabled ? 0xFFFFFFFF
+                        : ContextCompat.getColor(cardCtx, R.color.btn_gray_text));
+            }
+        };
+        refreshAutoLoadCard.run();
+        if (gsBtnAutoLoad != null) {
+            gsBtnAutoLoad.setOnClickListener(v -> {
+                store.setAutoLoadOnStartup(!store.isAutoLoadOnStartup());
+                refreshAutoLoadCard.run();
+            });
+        }
 
         // 同步自动审批分级
         final boolean[] suppress = { true };
@@ -2098,6 +2237,7 @@ public class MainActivity extends AppCompatActivity {
         if (mainContentArea != null) mainContentArea.setBackgroundColor(chatBg);
         if (webContainer != null) webContainer.setBackgroundColor(chatBg);
         if (emptyState != null) emptyState.setBackgroundColor(chatBg);
+        if (standbyState != null) standbyState.setBackgroundColor(chatBg);
         if (errorOverlay != null) errorOverlay.setBackgroundColor(chatBg);
         if (splash != null) splash.setBackgroundColor(splashBg);
 
@@ -2156,6 +2296,9 @@ public class MainActivity extends AppCompatActivity {
         if (emptyTile != null) emptyTile.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_mtile));
         if (emptyTitle != null) emptyTitle.setTextColor(textPrimary);
         if (emptySub != null) emptySub.setTextColor(textMuted);
+        if (standbyTile != null) standbyTile.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_mtile));
+        if (standbyTitle != null) standbyTitle.setTextColor(textPrimary);
+        if (standbySub != null) standbySub.setTextColor(textMuted);
         if (splashTile != null) splashTile.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_mtile));
         if (splashName != null) splashName.setTextColor(textPrimary);
         if (splashSub != null) splashSub.setTextColor(textMuted);
@@ -2163,6 +2306,15 @@ public class MainActivity extends AppCompatActivity {
         if (errorTitle != null) errorTitle.setTextColor(textPrimary);
         if (errorMsg != null) errorMsg.setTextColor(textMuted);
         if (errorHint != null) errorHint.setTextColor(textMuted);
+        int grayBtnText = ContextCompat.getColor(tc, R.color.btn_gray_text);
+        if (btnErrorConfig != null) {
+            btnErrorConfig.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_editbtn));
+            btnErrorConfig.setTextColor(grayBtnText);
+        }
+        if (btnErrorUseDirect != null) {
+            btnErrorUseDirect.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_editbtn));
+            btnErrorUseDirect.setTextColor(grayBtnText);
+        }
 
         if (btnBackToMuse != null) {
             btnBackToMuse.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_fab_muse));
@@ -2262,12 +2414,25 @@ public class MainActivity extends AppCompatActivity {
         renderAccounts();
     }
 
-    private void syncThemeCookie(long accountId) {
-        if (profileStore == null) return;
+    private CookieManager getCookieManagerForAccount(long accountId) {
+        if (multiProfileSupported && profileStore != null) {
+            try {
+                Profile p = profileStore.getProfile(profileName(accountId));
+                if (p != null) return p.getCookieManager();
+            } catch (Exception ignored) {
+            }
+        }
         try {
-            Profile p = profileStore.getProfile(profileName(accountId));
-            if (p == null) return;
-            CookieManager cm = p.getCookieManager();
+            return CookieManager.getInstance();
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private void syncThemeCookie(long accountId) {
+        try {
+            CookieManager cm = getCookieManagerForAccount(accountId);
+            if (cm == null) return;
             String existing = cm.getCookie(START_URL);
             cm.setCookie(START_URL, ThemeCookieHelper.buildClearHostThemeCookieHeader());
             cm.setCookie(START_URL, ThemeCookieHelper.buildThemeCookieHeader(existing, darkTheme));
@@ -2422,6 +2587,10 @@ public class MainActivity extends AppCompatActivity {
     // ---------- WebView（每账号独立实例） ----------
 
     private WebView getOrCreateWebView(final Account a) {
+        return getOrCreateWebView(a, START_URL, false);
+    }
+
+    private WebView getOrCreateWebView(final Account a, final String initialUrl, final boolean forceProxyReset) {
         WebView wv = webViews.get(a.id);
         if (wv != null) return wv;
 
@@ -2509,6 +2678,18 @@ public class MainActivity extends AppCompatActivity {
                     }
                     view.evaluateJavascript(UnreadProbeHelper.buildProbeScript(), null);
                     onWebViewPoolPageFinished(view, a.id, url);
+                    if (mergedPools == null || mergedPools.findPoolForAccount(a.id) == null) {
+                        view.postDelayed(() -> {
+                            if (!isFinishing() && !isDestroyed() && webViews.get(a.id) == view) {
+                                view.evaluateJavascript(
+                                        AccountProfileSyncHelper.buildStandaloneQuotaProbeScript(store.getSubscriptionActionId()), null);
+                            }
+                        }, 1400L);
+                    }
+                    if (pendingProfileSyncAccountId == a.id) {
+                        pendingProfileSyncAccountId = -1L;
+                        view.postDelayed(() -> executeOnlineProfileSyncOnWebView(view, a.id), 900L);
+                    }
                     if (activePlugin != null && a.id == activeFuelAccountId && !isPluginUsingDemoFuel()) {
                         view.evaluateJavascript(MuseFuelHelper.buildFuelBridgeScript(), null);
                     }
@@ -2595,6 +2776,19 @@ public class MainActivity extends AppCompatActivity {
             }
 
             @Override
+            public void onReceivedHttpAuthRequest(WebView view, HttpAuthHandler handler,
+                                                  String host, String realm) {
+                // 代理 407 挑战兜底：本地转发层未启用时用账号代理中的账密应答
+                Account latest = store != null ? store.findById(a.id) : a;
+                String[] creds = ProxyHelper.parseCredentials(latest != null ? latest.currentProxy() : a.currentProxy());
+                if (creds != null) {
+                    handler.proceed(creds[0], creds[1]);
+                } else {
+                    handler.cancel();
+                }
+            }
+
+            @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri u = request != null ? request.getUrl() : null;
                 if (u == null) return false;
@@ -2675,20 +2869,21 @@ public class MainActivity extends AppCompatActivity {
                 handleWebDownload(downloadWebView, a.id, url, userAgent, contentDisposition, mimeType));
         wv.setOnLongClickListener(v -> handleWebLongClick(downloadWebView, a.id));
 
-        // Profile 必须在任何页面加载前设置，且每个 WebView 只能设置一次
-        try {
-            WebViewCompat.setProfile(wv, profileName(a.id));
-        } catch (Exception e) {
-            wv.destroy();
-            toast(getString(R.string.toast_profile_create_failed, e.getMessage()));
-            return null;
+        // Profile 必须在任何页面加载前设置，且每个 WebView 只能设置一次（鸿蒙/旧版 WebView 兼容模式自动跳过）
+        if (multiProfileSupported) {
+            try {
+                WebViewCompat.setProfile(wv, profileName(a.id));
+            } catch (Exception e) {
+                wv.destroy();
+                toast(getString(R.string.toast_profile_create_failed, e.getMessage()));
+                return null;
+            }
         }
 
         // 允许第三方 Cookie（muse.ai 空间 iframe 托管在 *.metaaiusercontent.com，默认禁用三方 Cookie 会导致空间打不开）
         try {
-            Profile p = profileStore.getProfile(profileName(a.id));
-            if (p != null) {
-                CookieManager cm = p.getCookieManager();
+            CookieManager cm = getCookieManagerForAccount(a.id);
+            if (cm != null) {
                 cm.setAcceptCookie(true);
                 cm.setAcceptThirdPartyCookies(wv, true);
             }
@@ -2696,6 +2891,9 @@ public class MainActivity extends AppCompatActivity {
         }
         syncThemeCookie(a.id);
 
+        final String targetUrl = (initialUrl != null && !initialUrl.trim().isEmpty())
+                ? initialUrl.trim() : START_URL;
+        if (forceProxyReset) ProxyHelper.resetActiveConnections();
         applyProxyForAccount(a.id, a.currentProxy());
         // apply 只 ensureAsync 后台起核心就立即返回本机口：记下这次首次
         // 加载开始时核心是否就绪，未就绪且没成功加载的在核心就绪时自动
@@ -2707,7 +2905,7 @@ public class MainActivity extends AppCompatActivity {
         // 就绪重载一次已覆盖；再加一条只会和它抢、还可能盖用户导航。
         boolean coreReady = ProxyCore.isReady(effectiveProxyLinkTrimmed(a.currentProxy()));
         StartupReloadPolicy startupPolicy =
-                new StartupReloadPolicy(START_URL, needsCore, coreReady);
+                new StartupReloadPolicy(targetUrl, needsCore, coreReady);
         startupReloadPolicies.put(wv, startupPolicy);
         AppLog.log("WebView", "startup policy id=" + a.id + " needsCore=" + needsCore
                 + " coreReady=" + coreReady + " pending=" + startupPolicy.isPending()
@@ -2722,7 +2920,7 @@ public class MainActivity extends AppCompatActivity {
             }
         } catch (Exception ignored) {
         }
-        wv.loadUrl(START_URL);
+        wv.loadUrl(targetUrl);
         webContainer.addView(wv);
         webViews.put(a.id, wv);
         return wv;
@@ -2740,11 +2938,13 @@ public class MainActivity extends AppCompatActivity {
         final WebView child = new WebView(this);
         WebSettings cs = child.getSettings();
         cs.setJavaScriptEnabled(true);
-        try {
-            WebViewCompat.setProfile(child, profileName(accountId));
-        } catch (Exception e) {
-            child.destroy();
-            return false;
+        if (multiProfileSupported) {
+            try {
+                WebViewCompat.setProfile(child, profileName(accountId));
+            } catch (Exception e) {
+                child.destroy();
+                return false;
+            }
         }
         transientPopups.add(child);
         final boolean[] routed = {false};
@@ -3053,14 +3253,43 @@ public class MainActivity extends AppCompatActivity {
 
     private void showErrorOverlay(String msg) {
         if (msg != null && !msg.isEmpty()) {
-            errorMsg.setText(msg);
+            lastErrorMsg = msg;
+        }
+        String effectiveMsg = (msg != null && !msg.isEmpty()) ? msg : lastErrorMsg;
+        Account cur = store != null ? store.findById(store.getCurrentId()) : null;
+        boolean hasCustomProxy = cur != null && !cur.currentProxy().trim().isEmpty();
+        LocalProxyRelay.RelayFailure relayFailure = hasCustomProxy
+                ? ProxyHelper.getRecentRelayFailure(15_000L) : null;
+
+        if (relayFailure != null && relayFailure.kind == LocalProxyRelay.RelayFailure.Kind.AUTH_FAILED) {
+            String hostPort = relayFailure.upstreamDisplay.isEmpty()
+                    ? ProxyHelper.sanitizeForLog(cur.currentProxy()) : relayFailure.upstreamDisplay;
+            errorMsg.setText(getString(R.string.error_proxy_auth_msg_fmt, hostPort));
+            if (errorHint != null) errorHint.setText(R.string.error_proxy_auth_hint);
+        } else if (relayFailure != null && relayFailure.kind == LocalProxyRelay.RelayFailure.Kind.CONNECT_FAILED) {
+            String hostPort = relayFailure.upstreamDisplay.isEmpty()
+                    ? ProxyHelper.sanitizeForLog(cur.currentProxy()) : relayFailure.upstreamDisplay;
+            errorMsg.setText(getString(R.string.error_proxy_connect_msg_fmt, hostPort));
+            if (errorHint != null) errorHint.setText(R.string.error_proxy_connect_hint);
         } else {
-            errorMsg.setText(R.string.error_generic);
+            if (effectiveMsg != null && !effectiveMsg.isEmpty()) {
+                errorMsg.setText(effectiveMsg);
+            } else {
+                errorMsg.setText(R.string.error_generic);
+            }
+            if (errorHint != null) errorHint.setText(R.string.error_hint);
+        }
+        if (btnErrorConfig != null) {
+            btnErrorConfig.setVisibility(cur != null ? View.VISIBLE : View.GONE);
+        }
+        if (btnErrorUseDirect != null) {
+            btnErrorUseDirect.setVisibility(hasCustomProxy ? View.VISIBLE : View.GONE);
         }
         errorOverlay.setVisibility(View.VISIBLE);
     }
 
     private void hideErrorOverlay() {
+        lastErrorMsg = null;
         errorOverlay.setVisibility(View.GONE);
     }
 
@@ -3088,9 +3317,11 @@ public class MainActivity extends AppCompatActivity {
             proxyAutoStartSuppressed = false; // 用户刚改完账号配置，解除安全阀抑制
             clearNativeProxyCache();
             Account cur = store.findById(store.getCurrentId());
-            if (cur != null) ProxyHelper.applyForAccount(cur.id, cur.currentProxy());
+            String newProxy = cur != null ? cur.currentProxy().trim() : "";
+            boolean proxyChanged = cur != null && !newProxy.equals(lastLoadedCurrentProxy);
             // 头像图片可能已更新，失效对应账号/工作组的内存缓存再重渲染
             long changedId = data != null ? data.getLongExtra("account_id", -1) : -1;
+            boolean wantSyncProfile = data != null && data.getBooleanExtra("sync_online_profile", false);
             if (changedId >= 0) AvatarStore.evict(changedId);
             String changedPoolId = data != null ? data.getStringExtra("pool_id") : null;
             if (changedPoolId != null && !changedPoolId.isEmpty()) AvatarStore.evictPool(changedPoolId);
@@ -3098,6 +3329,16 @@ public class MainActivity extends AppCompatActivity {
             renderAccounts();
             refreshMergedPoolBar();
             syncCurrentWebViewPoolHistory();
+            if (cur != null) {
+                if (proxyChanged && currentWebView != null) {
+                    reconnectAccount(cur.id);
+                } else {
+                    ProxyHelper.applyForAccount(cur.id, cur.currentProxy());
+                }
+            }
+            if (wantSyncProfile && changedId >= 0) {
+                syncAccountProfileOnline(changedId);
+            }
             return;
         }
         if (requestCode == REQ_SHARED_ADD_FILES && resultCode == RESULT_OK && data != null) {
@@ -3139,8 +3380,25 @@ public class MainActivity extends AppCompatActivity {
         refreshLogged(false);
         maybeRelaunchVpnOnResume();
         Account cur = store.findById(store.getCurrentId());
-        if (cur != null) applyProxyForAccount(cur.id, cur.currentProxy());
-        else if (!proxyAutoStartSuppressed) ProxyHelper.apply("");
+        boolean longBackground = backgroundedAtMs > 0
+                && (SystemClock.uptimeMillis() - backgroundedAtMs) >= STALE_BACKGROUND_RESET_MS;
+        boolean needNetworkRecovery = networkResetNeeded || longBackground;
+        networkResetNeeded = false;
+        backgroundedAtMs = 0L;
+        if (needNetworkRecovery && currentWebView != null && !proxyAutoStartSuppressed) {
+            ProxyHelper.resetActiveConnections();
+            final WebView activeWv = currentWebView;
+            if (cur != null) {
+                ProxyHelper.applyForAccount(cur.id, cur.currentProxy(), true,
+                        () -> runOnUiThread(() -> dispatchOnlineRecovery(activeWv)));
+            } else {
+                ProxyHelper.apply("", true,
+                        () -> runOnUiThread(() -> dispatchOnlineRecovery(activeWv)));
+            }
+        } else {
+            if (cur != null) applyProxyForAccount(cur.id, cur.currentProxy());
+            else if (!proxyAutoStartSuppressed) ProxyHelper.apply("");
+        }
     }
 
     /**
@@ -3179,11 +3437,14 @@ public class MainActivity extends AppCompatActivity {
         }
         // 只刷新存在存活 WebView 的账号 Cookie，避免遍历全部账号造成主线程无谓 IPC 与磁盘刷写
         try {
-            if (profileStore != null) {
+            if (multiProfileSupported && profileStore != null) {
                 for (Long aliveId : webViews.snapshot().keySet()) {
                     Profile p = profileStore.getProfile(profileName(aliveId));
                     if (p != null) p.getCookieManager().flush();
                 }
+            } else {
+                CookieManager cm = CookieManager.getInstance();
+                if (cm != null) cm.flush();
             }
         } catch (Exception ignored) {
         }
@@ -3195,6 +3456,7 @@ public class MainActivity extends AppCompatActivity {
         super.onStop();
         inBackground = true;
         mainHandler.removeCallbacks(preloadRunnable);
+        backgroundedAtMs = SystemClock.uptimeMillis();
         if (!isChangingConfigurations() && autoApproveLevel < AutoApproveHelper.LEVEL_FULL_BACKGROUND) {
             scheduleDelayedEviction();
         }
@@ -3474,7 +3736,113 @@ public class MainActivity extends AppCompatActivity {
         pendingRevealActions.clear();
         pendingPreloadReveals.clear();
         downloadExecutor.shutdownNow();
+        unregisterNetworkCallback();
+        if (isFinishing()) {
+            ProxyHelper.shutdownRelay();
+        }
         super.onDestroy();
+    }
+
+    private void registerNetworkCallback() {
+        try {
+            connectivityManager = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (connectivityManager == null) return;
+            networkCallbackReady = false;
+            Network active = connectivityManager.getActiveNetwork();
+            if (active != null) {
+                lastNetworkHandle = active.getNetworkHandle();
+                NetworkCapabilities caps = connectivityManager.getNetworkCapabilities(active);
+                lastVpnActive = caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN);
+            }
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(@NonNull Network network) {
+                    long handle = network.getNetworkHandle();
+                    if (!networkCallbackReady) {
+                        lastNetworkHandle = handle;
+                        networkCallbackReady = true;
+                        return;
+                    }
+                    if (handle != lastNetworkHandle) {
+                        lastNetworkHandle = handle;
+                        onNetworkChanged("available");
+                    }
+                }
+
+                @Override
+                public void onCapabilitiesChanged(@NonNull Network network,
+                                                  @NonNull NetworkCapabilities caps) {
+                    boolean vpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN);
+                    if (!networkCallbackReady) {
+                        lastVpnActive = vpn;
+                        networkCallbackReady = true;
+                        return;
+                    }
+                    if (vpn != lastVpnActive) {
+                        lastVpnActive = vpn;
+                        onNetworkChanged(vpn ? "vpn-on" : "vpn-off");
+                    }
+                }
+
+                @Override
+                public void onLost(@NonNull Network network) {
+                    if (network.getNetworkHandle() == lastNetworkHandle) {
+                        lastNetworkHandle = -1L;
+                        onNetworkChanged("lost");
+                    }
+                }
+            };
+            // 使用默认网络回调，避免多网卡/双卡冷启动时瞬间触发多次伪网络变更事件
+            connectivityManager.registerDefaultNetworkCallback(networkCallback);
+        } catch (Exception e) {
+            Log.w("MuseProxy", "registerNetworkCallback failed: " + e.getMessage());
+        }
+    }
+
+    private void unregisterNetworkCallback() {
+        mainHandler.removeCallbacks(debouncedNetworkRecovery);
+        if (connectivityManager != null && networkCallback != null) {
+            try {
+                connectivityManager.unregisterNetworkCallback(networkCallback);
+            } catch (Exception ignored) {
+            }
+            networkCallback = null;
+        }
+    }
+
+    private void onNetworkChanged(String reason) {
+        Log.i("MuseProxy", "network changed: " + reason + " inBg=" + inBackground);
+        ProxyHelper.resetActiveConnections();
+        if (inBackground) {
+            networkResetNeeded = true;
+            return;
+        }
+        mainHandler.removeCallbacks(debouncedNetworkRecovery);
+        mainHandler.postDelayed(debouncedNetworkRecovery, 400L);
+    }
+
+    private void runDebouncedNetworkRecovery() {
+        if (isFinishing() || isDestroyed() || store == null) return;
+        Account cur = store.findById(store.getCurrentId());
+        final WebView activeWv = currentWebView;
+        if (cur != null) {
+            ProxyHelper.applyForAccount(cur.id, cur.currentProxy(), true,
+                    () -> runOnUiThread(() -> dispatchOnlineRecovery(activeWv)));
+        } else {
+            ProxyHelper.apply("", true,
+                    () -> runOnUiThread(() -> dispatchOnlineRecovery(activeWv)));
+        }
+    }
+
+    /** 通知前端 SPA 网络已恢复，促使卡在“连接错误 / 仍在发送中”的 WebSocket 立刻触发重连 */
+    private void dispatchOnlineRecovery(WebView wv) {
+        if (wv == null || isFinishing() || isDestroyed()) return;
+        try {
+            wv.evaluateJavascript(
+                    "(function(){try{window.dispatchEvent(new Event('online'));}catch(e){}})()",
+                    null);
+        } catch (Exception ignored) {
+        }
     }
 
     // ---------- 下载目录配置 + 媒体与文件下载 ----------
@@ -3713,8 +4081,7 @@ public class MainActivity extends AppCompatActivity {
         CookieManager accountCookies = null;
         String accountProxy = "";
         try {
-            Profile p = profileStore != null ? profileStore.getProfile(profileName(accountId)) : null;
-            if (p != null) accountCookies = p.getCookieManager();
+            accountCookies = getCookieManagerForAccount(accountId);
             Account acct = store != null ? store.findById(accountId) : null;
             if (acct != null) accountProxy = acct.currentProxy();
         } catch (Exception ignored) {
@@ -4832,29 +5199,181 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    @Override
-    public void onBackPressed() {
-        if (customFullscreenView != null) {
-            exitCustomFullscreenVideo();
-        } else if (activePlugin != null && pluginOverlay != null && pluginOverlay.getVisibility() == View.VISIBLE) {
-            if (activePluginWebView != null && activePluginWebView.canGoBack()) {
-                activePluginWebView.goBack();
-            } else {
+    private void handleBackNavigation() {
+        boolean videoFs = customFullscreenView != null;
+        boolean pluginVis = activePlugin != null && pluginOverlay != null
+                && pluginOverlay.getVisibility() == View.VISIBLE;
+        boolean pluginBack = pluginVis && activePluginWebView != null && activePluginWebView.canGoBack();
+        boolean pluginPeek = activePlugin != null && pluginPeekingMuse;
+        boolean hasDrawer = drawerLayout != null;
+        boolean drawerOpen = hasDrawer && drawerContent != null && drawerLayout.isDrawerOpen(drawerContent);
+        boolean webBack = currentWebView != null && currentWebView.canGoBack();
+
+        BackNavigationPolicy.Action action = BackNavigationPolicy.resolve(
+                videoFs, pluginVis, pluginBack, pluginPeek,
+                hasDrawer, drawerOpen, webBack, fullscreen);
+        switch (action) {
+            case EXIT_CUSTOM_VIDEO:
+                exitCustomFullscreenVideo();
+                break;
+            case PLUGIN_GO_BACK:
+                if (activePluginWebView != null) activePluginWebView.goBack();
+                break;
+            case CLOSE_PLUGIN:
                 closeActivePlugin();
-            }
-        } else if (activePlugin != null && pluginPeekingMuse) {
-            exitPluginPeekMode();
-        } else if (drawerLayout == null) {
-            finish();
-        } else if (fullscreen) {
-            exitFullscreen();
-        } else if (drawerLayout.isDrawerOpen(drawerContent)) {
-            drawerLayout.closeDrawer(drawerContent);
-        } else if (currentWebView != null && currentWebView.canGoBack()) {
-            currentWebView.goBack();
-        } else {
-            moveTaskToBack(true);
+                break;
+            case EXIT_PLUGIN_PEEK:
+                exitPluginPeekMode();
+                break;
+            case FINISH:
+                finish();
+                break;
+            case CLOSE_DRAWER:
+                if (drawerLayout != null && drawerContent != null) {
+                    drawerLayout.closeDrawer(drawerContent);
+                }
+                break;
+            case WEB_GO_BACK:
+                if (currentWebView != null) currentWebView.goBack();
+                break;
+            case EXIT_FULLSCREEN:
+                exitFullscreen();
+                break;
+            case MOVE_TO_BACK:
+            default:
+                moveTaskToBack(true);
+                break;
         }
+    }
+
+    /**
+     * 强制重连指定账号：断开旧代理 Socket + 强制刷新 ProxyController + 销毁并重建该账号的 WebView。
+     * Profile 与 Cookie 完整保留，无需重新登录，可彻底恢复“连接错误 / 仍在发送中”僵死会话。
+     */
+    private void reconnectAccount(long id) {
+        if (store == null) return;
+        Account a = store.findById(id);
+        if (a == null) return;
+
+        WebView old = webViews.remove(id);
+        String targetUrl = START_URL;
+        if (old != null) {
+            try {
+                String curUrl = old.getUrl();
+                if (curUrl != null && (curUrl.startsWith("https://") || curUrl.startsWith("http://"))) {
+                    targetUrl = curUrl;
+                }
+            } catch (Exception ignored) {
+            }
+            if (old == currentWebView) currentWebView = null;
+            webLoaded.remove((int) id);
+            destroyWebView(old);
+        }
+        webErrored.put((int) id, false);
+        ProxyHelper.resetActiveConnections();
+        hideErrorOverlay();
+        if (standbyState != null) standbyState.setVisibility(View.GONE);
+
+        WebView rebuilt = getOrCreateWebView(a, targetUrl, true);
+        if (rebuilt == null) {
+            updateStandbyVisibility();
+            return;
+        }
+        store.setCurrent(id);
+        lastLoadedCurrentProxy = a.currentProxy().trim();
+        rebuilt.setVisibility(View.VISIBLE);
+        rebuilt.bringToFront();
+        rebuilt.onResume();
+        currentWebView = rebuilt;
+        syncWebViewPoolBridge(rebuilt, a.id);
+        rebuilt.evaluateJavascript(MergedPoolBridgeHelper.buildSetPausedScript(false), null);
+        for (Map.Entry<Long, WebView> en : webViews.snapshot().entrySet()) {
+            if (en.getValue() != rebuilt) {
+                en.getValue().setVisibility(
+                        shouldKeepInactiveWebViewAlive(en.getKey()) ? View.INVISIBLE : View.GONE);
+            }
+        }
+        renderAccounts();
+        refreshMergedPoolBar();
+        resetPageLoadProgress();
+        updateBackToMuseButton();
+        if (drawerLayout != null && drawerContent != null) {
+            drawerLayout.closeDrawer(drawerContent);
+        }
+        toast(getString(R.string.toast_reconnecting, a.name));
+    }
+
+    /**
+     * 移入休眠组（离线但保留登录态）：
+     * 1. 关闭并销毁该账号 WebView，彻底停止后台网络与资源占用；
+     * 2. 完整保留该账号独立 Profile 的 Cookie 与 WebStorage，后续唤醒无需重新输账密登录；
+     * 3. 标记 hibernated=true 并持久化，从左侧快捷栏隐藏、收纳到侧栏「休眠组」；
+     * 4. 若当前正在显示该账号，释放代理并切回待机选号页。
+     */
+    private void disconnectAccount(long id) {
+        if (store == null || isFinishing() || isDestroyed()) return;
+        Account a = store.findById(id);
+        if (a == null || a.hibernated) return;
+        performHibernateAccount(id);
+    }
+
+    private void performHibernateAccount(long id) {
+        if (store == null) return;
+        Account a = store.findById(id);
+        if (a == null) return;
+
+        WebView old = webViews.remove(id);
+        boolean wasCurrent = (old != null && old == currentWebView) || store.getCurrentId() == id;
+        if (old != null) {
+            webLoaded.remove((int) id);
+            webErrored.put((int) id, false);
+            destroyWebView(old);
+        }
+
+        // 保留独立 Profile 的 Cookie、WebStorage 与额度缓存，仅离线收纳到休眠组，唤醒时无需重新登录
+        a.hibernated = true;
+        store.save();
+
+        if (wasCurrent) {
+            currentWebView = null;
+            lastLoadedCurrentProxy = "";
+            store.setCurrent(-1L);
+            ProxyHelper.resetActiveConnections();
+            ProxyHelper.apply("");
+            hideErrorOverlay();
+            hideSplash();
+            resetPageLoadProgress();
+        }
+
+        hibernatedGroupExpanded = true;
+        renderAccounts();
+        refreshMergedPoolBar();
+        updateStandbyVisibility();
+        toast(getString(R.string.toast_account_disconnected, a.name));
+    }
+
+    /** 在「休眠组」中点击「启用」按钮：立即移出休眠组并直接以原登录态恢复上线。 */
+    private void wakeHibernatedAccount(long id) {
+        if (store == null) return;
+        Account a = store.findById(id);
+        if (a == null) return;
+        if (a.hibernated) {
+            a.hibernated = false;
+            store.save();
+        }
+        renderAccounts();
+        switchTo(id, true);
+        refreshLogged(true);
+        if (drawerLayout != null && drawerContent != null && drawerLayout.isDrawerOpen(drawerContent)) {
+            drawerLayout.closeDrawer(drawerContent);
+        }
+        toast(getString(R.string.toast_hibernate_woken, a.name));
+    }
+
+    private void updateStandbyVisibility() {
+        if (standbyState == null || store == null) return;
+        boolean showStandby = !store.all().isEmpty() && currentWebView == null;
+        standbyState.setVisibility(showStandby ? View.VISIBLE : View.GONE);
     }
 
     // ---------- 账号操作 ----------
@@ -4886,7 +5405,7 @@ public class MainActivity extends AppCompatActivity {
 
     private boolean switchTo(long id, boolean animate) {
         Account a = store.findById(id);
-        if (a == null) return false;
+        if (a == null || a.hibernated) return false;
         // 用户切号优先：取消待预载；正在预载别的账号则暂停它让出带宽，
         // 其页面已部分加载，后续预载会 onResume 续上（不重建）。
         mainHandler.removeCallbacks(preloadRunnable);
@@ -4917,6 +5436,8 @@ public class MainActivity extends AppCompatActivity {
         renderAccounts();
         renderSharedSpace(false);
         refreshMergedPoolBar();
+        lastLoadedCurrentProxy = a.currentProxy().trim();
+        if (standbyState != null) standbyState.setVisibility(View.GONE);
         if (currentWebView != null && currentWebView != target) {
             currentWebView.evaluateJavascript(MergedPoolBridgeHelper.buildSetPausedScript(true), null);
             if (previous == null || !shouldKeepInactiveWebViewAlive(previous.id)) {
@@ -4928,8 +5449,20 @@ public class MainActivity extends AppCompatActivity {
         target.bringToFront();
         target.onResume();
         currentWebView = target;
+        renderAccounts();
+        renderSharedSpace(false);
+        refreshMergedPoolBar();
         syncWebViewPoolBridge(target, a.id);
         target.evaluateJavascript(MergedPoolBridgeHelper.buildSetPausedScript(false), null);
+        if (existedBefore) {
+            dispatchOnlineRecovery(target);
+            if (mergedPools != null && mergedPools.findPoolForAccount(a.id) != null) {
+                target.evaluateJavascript(MergedPoolBridgeHelper.buildProbeQuotaScript(true), null);
+            } else {
+                target.evaluateJavascript(
+                        AccountProfileSyncHelper.buildStandaloneQuotaProbeScript(store.getSubscriptionActionId()), null);
+            }
+        }
         for (Map.Entry<Long, WebView> en : webViews.snapshot().entrySet()) {
             if (en.getValue() != target) {
                 // 已加载的非当前页保持 INVISIBLE（attached）而非 GONE：
@@ -4953,12 +5486,10 @@ public class MainActivity extends AppCompatActivity {
         }
         if (markedEvicted) renderTaskBoard();
 
-        // 目标页面若处于错误态：自动重新加载，避免停留在无法恢复的错误页（问题 1）
+        // 目标页面若处于错误态：直接强制重连并重建 WebView，彻底清理僵死连接与错误状态
         if (webErrored.get((int) a.id, false)) {
-            webErrored.put((int) a.id, false);
-            loadStartAt.put((int) a.id, SystemClock.uptimeMillis());
-            Log.i("MusePerf", "load reload-on-switch id=" + a.id);
-            target.reload();
+            reconnectAccount(a.id);
+            return true;
         }
         hideErrorOverlay();
         resetPageLoadProgress();
@@ -5003,15 +5534,27 @@ public class MainActivity extends AppCompatActivity {
             toast(getString(R.string.toast_config_save_failed));
             return;
         }
-        try {
-            Profile p = profileStore.getProfile(profileName(id));
-            if (p != null) {
-                p.getCookieManager().removeAllCookies(null);
-                p.getCookieManager().flush();
-                p.getWebStorage().deleteAllData();
+        if (multiProfileSupported && profileStore != null) {
+            try {
+                Profile p = profileStore.getProfile(profileName(id));
+                if (p != null) {
+                    p.getCookieManager().removeAllCookies(null);
+                    p.getCookieManager().flush();
+                    p.getWebStorage().deleteAllData();
+                }
+                profileStore.deleteProfile(profileName(id));
+            } catch (Exception ignored) {
             }
-            profileStore.deleteProfile(profileName(id));
-        } catch (Exception ignored) {
+        } else if (store.all().isEmpty()) {
+            // 兼容模式下仅当所有账号都被清空时才清共享 Cookie，避免误删其他账号登录态
+            try {
+                CookieManager cm = CookieManager.getInstance();
+                if (cm != null) {
+                    cm.removeAllCookies(null);
+                    cm.flush();
+                }
+            } catch (Exception ignored) {
+            }
         }
         // 销毁该账号的 WebView 实例
         WebView wv = webViews.remove(id);
@@ -5069,12 +5612,14 @@ public class MainActivity extends AppCompatActivity {
         int end = Math.min(probeIndex + PROBE_CHUNK, probeQueue.size());
         for (int i = probeIndex; i < end; i++) {
             Account a = probeQueue.get(i);
+            if (a.hibernated) {
+                continue;
+            }
             try {
-                Profile p = profileStore.getProfile(profileName(a.id));
+                CookieManager cm = getCookieManagerForAccount(a.id);
                 // 不能用 hasCookies()：匿名访问也会落下 Cloudflare/Meta 埋点 cookie，一律误判已登录。
                 // 只认 muse.ai 的登录会话 cookie hatch_sess。
-                String cookies = p != null
-                        ? p.getCookieManager().getCookie("https://muse.ai/") : null;
+                String cookies = cm != null ? cm.getCookie("https://muse.ai/") : null;
                 boolean logged = cookies != null && cookies.contains(AUTH_COOKIE_MARKER);
                 if (logged != a.logged) {
                     a.logged = logged;
@@ -5102,15 +5647,24 @@ public class MainActivity extends AppCompatActivity {
         int[] shownRef = new int[]{0};
         Set<Long> pooledIds = renderMergedPoolsInSidebar(tc, q, shownRef);
         int shown = shownRef[0];
+        List<Account> hibernatedList = new ArrayList<>();
         for (Account a : store.all()) {
             if (pooledIds.contains(a.id)) continue;
             if (!matches(a, q)) continue;
             shown++;
+            if (a.hibernated) {
+                hibernatedList.add(a);
+                continue;
+            }
             accountList.addView(makeDrawerRow(tc, a));
+        }
+        if (!hibernatedList.isEmpty()) {
+            accountList.addView(makeDrawerHibernatedGroupCard(tc, hibernatedList, !q.isEmpty()));
         }
         renderBottomAccountBar(tc);
         accCount.setText(getString(R.string.accounts_count_fmt, store.all().size()));
         emptyState.setVisibility(store.all().isEmpty() ? View.VISIBLE : View.GONE);
+        updateStandbyVisibility();
         drawerEmpty.setVisibility(!q.isEmpty() && shown == 0 ? View.VISIBLE : View.GONE);
         updateBackToMuseButton();
     }
@@ -5470,7 +6024,7 @@ public class MainActivity extends AppCompatActivity {
             entries.add(e);
         }
         for (Account a : store.all()) {
-            if (pooledIds.contains(a.id)) continue;
+            if (pooledIds.contains(a.id) || a.hibernated) continue;
             DockEntry e = new DockEntry();
             e.key = "acct:" + a.id;
             e.name = a.name;
@@ -6183,7 +6737,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private View makeRailAvatar(Context tc, Account a) {
-        boolean active = a.id == store.getCurrentId();
+        boolean active = currentWebView != null && a.id == store.getCurrentId();
 
         FrameLayout row = new FrameLayout(this);
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
@@ -6225,6 +6779,10 @@ public class MainActivity extends AppCompatActivity {
         wrap.addView(dot, dlp);
 
         row.setOnClickListener(v -> switchTo(a.id, true));
+        row.setOnLongClickListener(v -> {
+            showAccountRowMenu(v, a);
+            return true;
+        });
         return row;
     }
 
@@ -6309,10 +6867,17 @@ public class MainActivity extends AppCompatActivity {
             return row;
         }
 
-        // 常规态
-        row.setBackground(ContextCompat.getDrawable(tc, a.id == store.getCurrentId()
-                ? R.drawable.bg_row_active : R.drawable.bg_row));
-        row.addView(makeTile(tc, a, dp(40), 20f));
+        // 常规态：外层纵向卡片（上方为头像+标题+更多按钮，已登录账号在图标下方展示周额进度条与剩余词元）
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setGravity(Gravity.NO_GRAVITY);
+        row.setBackground(ContextCompat.getDrawable(tc,
+                (currentWebView != null && a.id == store.getCurrentId())
+                        ? R.drawable.bg_row_active : R.drawable.bg_row));
+
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+        topRow.addView(makeTile(tc, a, dp(40), 20f));
 
         LinearLayout info = new LinearLayout(this);
         info.setOrientation(LinearLayout.VERTICAL);
@@ -6343,9 +6908,17 @@ public class MainActivity extends AppCompatActivity {
         sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
         info.addView(sub);
 
-        row.addView(info);
-        row.addView(makeIconBtn(tc, R.drawable.ic_more, colorIcon, R.drawable.bg_rail_btn,
+        topRow.addView(info);
+        topRow.addView(makeIconBtn(tc, R.drawable.ic_more, colorIcon, R.drawable.bg_rail_btn,
                 getString(R.string.cd_more_actions), v -> showAccountRowMenu(v, a)));
+        row.addView(topRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        if (a.logged) {
+            AccountProfileSyncHelper.DrawerQuotaState qs = resolveDrawerQuotaState(
+                    a, null, System.currentTimeMillis());
+            row.addView(buildDrawerQuotaBar(tc, qs, false));
+        }
 
         // 长按拖动排序（拖动框架不可用或取消时弹出上移/下移菜单兜底）
         row.setTag(a.id);
@@ -6365,6 +6938,139 @@ public class MainActivity extends AppCompatActivity {
 
         row.setOnClickListener(v -> switchTo(a.id, true));
         return row;
+    }
+
+    private AccountProfileSyncHelper.DrawerQuotaState resolveDrawerQuotaState(
+            Account a, MergedPoolStore.PoolMemberStats st, long now) {
+        int weeklyPct = a != null ? a.weeklyPercentUsed : -1;
+        long resetAt = a != null ? a.weeklyResetAtMs : 0L;
+        boolean exhaustedOverride = false;
+        String topupLabel = a != null && a.topupLabel != null ? a.topupLabel : "";
+        long topupBalance = a != null ? a.topupBalance : -1L;
+        if (st != null) {
+            if (st.weeklyPercentUsed >= 0) {
+                weeklyPct = MergedPoolStore.effectiveWeeklyPercent(st, now);
+                // 保留未来刷新时间戳以便侧栏展示「M月d日刷新」；已过期则清零避免重复折算
+                long stReset = st.weeklyResetAtMs > now ? st.weeklyResetAtMs : 0L;
+                long acctReset = (a != null && a.weeklyResetAtMs > now) ? a.weeklyResetAtMs : 0L;
+                resetAt = stReset > 0L ? stReset : acctReset;
+                exhaustedOverride = MergedPoolStore.isWeeklyExhausted(st, now);
+            }
+            if (st.topupLabel != null && !st.topupLabel.trim().isEmpty()) {
+                topupLabel = st.topupLabel.trim();
+            }
+            if (st.topupBalance >= 0L) {
+                topupBalance = st.topupBalance;
+            }
+        }
+        return AccountProfileSyncHelper.buildDrawerQuotaState(
+                weeklyPct, resetAt, exhaustedOverride, topupLabel, topupBalance,
+                now, isEffectiveChinese());
+    }
+
+    /** 侧栏展开态：在已登录账号图标下方展示周额进度条、刷新日期与剩余词元。 */
+    private View buildDrawerQuotaBar(Context tc, AccountProfileSyncHelper.DrawerQuotaState qs, boolean compact) {
+        int colorText = ContextCompat.getColor(tc, R.color.text_primary);
+        int colorMuted = ContextCompat.getColor(tc, R.color.text_muted);
+        int colorDim = ContextCompat.getColor(tc, R.color.text_dim);
+        int colorBlue = ContextCompat.getColor(tc, R.color.blue);
+
+        LinearLayout wrap = new LinearLayout(tc);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        wlp.topMargin = dp(compact ? 6 : 8);
+        wrap.setLayoutParams(wlp);
+
+        // 顶部文字行：左为周额百分比 + 刷新日期，右为剩余词元（xxxB）
+        LinearLayout labels = new LinearLayout(tc);
+        labels.setOrientation(LinearLayout.HORIZONTAL);
+        labels.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView tvWeekly = new TextView(tc);
+        tvWeekly.setTextSize(compact ? 9.5f : 10.5f);
+        tvWeekly.setMaxLines(1);
+        tvWeekly.setEllipsize(TextUtils.TruncateAt.END);
+        int primaryWeeklyColor;
+        if (!qs.weeklyKnown) {
+            primaryWeeklyColor = colorDim;
+        } else if (qs.weeklyExhausted) {
+            primaryWeeklyColor = 0xFFF87171;
+        } else if (qs.weeklyRemainingPercent <= 20) {
+            primaryWeeklyColor = 0xFFF59E0B;
+        } else {
+            primaryWeeklyColor = colorText;
+        }
+        if (qs.weeklyKnown && !qs.resetDayLabel.isEmpty()) {
+            String suffix = " · " + qs.resetDayLabel;
+            int idx = qs.weeklyLabel.indexOf(suffix);
+            if (idx > 0) {
+                SpannableString wSpan = new SpannableString(qs.weeklyLabel);
+                wSpan.setSpan(new ForegroundColorSpan(primaryWeeklyColor), 0, idx, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                wSpan.setSpan(new android.text.style.StyleSpan(Typeface.BOLD), 0, idx, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                wSpan.setSpan(new ForegroundColorSpan(colorMuted), idx, qs.weeklyLabel.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                tvWeekly.setText(wSpan);
+            } else {
+                tvWeekly.setText(qs.weeklyLabel);
+                tvWeekly.setTextColor(primaryWeeklyColor);
+                tvWeekly.setTypeface(null, Typeface.BOLD);
+            }
+        } else {
+            tvWeekly.setText(qs.weeklyLabel);
+            tvWeekly.setTextColor(primaryWeeklyColor);
+            if (qs.weeklyKnown) {
+                tvWeekly.setTypeface(null, Typeface.BOLD);
+            }
+        }
+        labels.addView(tvWeekly, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView tvTokens = new TextView(tc);
+        tvTokens.setText(qs.tokenLabel);
+        tvTokens.setTextSize(compact ? 9.5f : 10.5f);
+        tvTokens.setMaxLines(1);
+        tvTokens.setEllipsize(TextUtils.TruncateAt.END);
+        if (!qs.extraQuotaB.isEmpty()) {
+            tvTokens.setTextColor(darkTheme ? 0xFF60A5FA : 0xFF2563EB);
+            tvTokens.setTypeface(null, Typeface.BOLD);
+        } else {
+            tvTokens.setTextColor(colorDim);
+        }
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.leftMargin = dp(8);
+        labels.addView(tvTokens, tlp);
+
+        wrap.addView(labels, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 底部圆角进度条（展示剩余周额比例）
+        int barHeight = dp(compact ? 4 : 5);
+        LinearLayout track = new LinearLayout(tc);
+        track.setOrientation(LinearLayout.HORIZONTAL);
+        track.setWeightSum(100f);
+        int trackColor = qs.weeklyExhausted
+                ? (darkTheme ? 0xFF3A2226 : 0xFFFDE8E8)
+                : (darkTheme ? 0xFF282C36 : 0xFFE2E6EE);
+        track.setBackground(makePillDrawable(trackColor, 3));
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, barHeight);
+        barLp.topMargin = dp(compact ? 3 : 4);
+        track.setLayoutParams(barLp);
+
+        if (qs.weeklyKnown && qs.weeklyRemainingPercent > 0) {
+            int rem = Math.min(100, qs.weeklyRemainingPercent);
+            int fillColor = rem <= 20 ? 0xFFF59E0B : colorBlue;
+            View fill = new View(tc);
+            fill.setBackground(makePillDrawable(fillColor, 3));
+            fill.setMinimumWidth(dp(4));
+            track.addView(fill, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, (float) rem));
+            if (rem < 100) {
+                View empty = new View(tc);
+                track.addView(empty, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, (float) (100 - rem)));
+            }
+        }
+        wrap.addView(track);
+        return wrap;
     }
 
     /** 抽屉账号列表的拖动落点处理（跳过非独立账号行，兼容联合工作组卡片）。 */
@@ -6637,15 +7343,234 @@ public class MainActivity extends AppCompatActivity {
         dialog.show();
     }
 
+    /** 侧栏「休眠组」折叠卡片：收纳已休眠并退出登录的账号，避免误触激活，点「登录」才移出休眠组。 */
+    private View makeDrawerHibernatedGroupCard(Context tc, List<Account> hibernatedList, boolean forceExpanded) {
+        int textPrimary = ContextCompat.getColor(tc, R.color.text_primary);
+        int textMuted = ContextCompat.getColor(tc, R.color.text_muted);
+        int colorDim = ContextCompat.getColor(tc, R.color.text_dim);
+        int grayText = ContextCompat.getColor(tc, R.color.btn_gray_text);
+        boolean expanded = forceExpanded || hibernatedGroupExpanded;
+
+        LinearLayout outer = new LinearLayout(tc);
+        outer.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        olp.topMargin = dp(6);
+        olp.bottomMargin = dp(6);
+        outer.setLayoutParams(olp);
+
+        LinearLayout header = new LinearLayout(tc);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_row));
+        header.setPadding(dp(10), dp(9), dp(8), dp(9));
+
+        TextView iconTile = new TextView(tc);
+        iconTile.setText("Zz");
+        iconTile.setTextColor(textMuted);
+        iconTile.setTextSize(14f);
+        iconTile.setTypeface(null, Typeface.BOLD);
+        iconTile.setGravity(Gravity.CENTER);
+        iconTile.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_editbtn));
+        header.addView(iconTile, new LinearLayout.LayoutParams(dp(40), dp(40)));
+
+        LinearLayout info = new LinearLayout(tc);
+        info.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        ilp.leftMargin = dp(10);
+        ilp.rightMargin = dp(4);
+        info.setLayoutParams(ilp);
+
+        TextView tvName = new TextView(tc);
+        tvName.setText(R.string.hibernate_group_title);
+        tvName.setTextColor(textMuted);
+        tvName.setTextSize(14f);
+        tvName.setTypeface(Typeface.DEFAULT_BOLD);
+        tvName.setMaxLines(1);
+        info.addView(tvName);
+
+        TextView tvSub = new TextView(tc);
+        tvSub.setText(getString(R.string.hibernate_group_sub_fmt, hibernatedList.size()));
+        tvSub.setTextColor(colorDim);
+        tvSub.setTextSize(11.5f);
+        tvSub.setPadding(0, dp(2), 0, 0);
+        tvSub.setMaxLines(1);
+        info.addView(tvSub);
+        header.addView(info);
+
+        TextView btnExpand = new TextView(tc);
+        btnExpand.setText(expanded ? "▾" : "▸");
+        btnExpand.setTextColor(grayText);
+        btnExpand.setTextSize(12f);
+        btnExpand.setGravity(Gravity.CENTER);
+        btnExpand.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_editbtn));
+        LinearLayout.LayoutParams expLp = new LinearLayout.LayoutParams(dp(26), dp(26));
+        expLp.leftMargin = dp(4);
+        btnExpand.setLayoutParams(expLp);
+        View.OnClickListener toggle = v -> {
+            hibernatedGroupExpanded = !hibernatedGroupExpanded;
+            renderAccounts();
+        };
+        btnExpand.setOnClickListener(toggle);
+        header.setOnClickListener(toggle);
+        header.addView(btnExpand);
+        outer.addView(header);
+
+        if (expanded) {
+            LinearLayout subWrap = new LinearLayout(tc);
+            subWrap.setOrientation(LinearLayout.VERTICAL);
+            subWrap.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_card));
+            subWrap.setPadding(dp(8), dp(6), dp(6), dp(6));
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            slp.leftMargin = dp(12);
+            slp.topMargin = dp(4);
+            subWrap.setLayoutParams(slp);
+
+            for (Account a : hibernatedList) {
+                subWrap.addView(makeHibernatedMemberRow(tc, a, textPrimary, textMuted, colorDim));
+            }
+            outer.addView(subWrap);
+        }
+        return outer;
+    }
+
+    private View makeHibernatedMemberRow(Context tc, Account a, int textPrimary, int textMuted, int colorDim) {
+        int colorIcon = ContextCompat.getColor(tc, R.color.icon_gray);
+
+        LinearLayout row = new LinearLayout(tc);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(6), dp(6), dp(4), dp(6));
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.bottomMargin = dp(3);
+        row.setLayoutParams(rlp);
+
+        // 删除确认态
+        if (confirmDelId == a.id) {
+            TextView msg = new TextView(tc);
+            msg.setText(getString(R.string.confirm_delete_fmt, a.name));
+            msg.setTextColor(textPrimary);
+            msg.setTextSize(12f);
+            row.addView(msg, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            row.addView(makeTextBtn(tc, getString(R.string.btn_delete), true, v -> deleteAccount(a.id)));
+            row.addView(makeTextBtn(tc, getString(R.string.btn_cancel), false, v -> {
+                confirmDelId = -1;
+                renderAccounts();
+            }));
+            return row;
+        }
+
+        // 重命名编辑态
+        if (editId == a.id) {
+            View tile = makeTile(tc, a, dp(30), 14f);
+            tile.setAlpha(0.65f);
+            row.addView(tile);
+
+            EditText input = new EditText(this);
+            input.setText(a.name);
+            input.setTextColor(textPrimary);
+            input.setHintTextColor(colorDim);
+            input.setHint(R.string.rename_hint);
+            input.setTextSize(13f);
+            input.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_rename));
+            input.setSingleLine(true);
+            input.setInputType(InputType.TYPE_CLASS_TEXT);
+            input.setImeOptions(EditorInfo.IME_ACTION_DONE);
+            input.setPadding(dp(8), dp(6), dp(8), dp(6));
+            LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            ilp.leftMargin = dp(8);
+            input.setLayoutParams(ilp);
+            input.setOnEditorActionListener((v, actionId, event) -> {
+                if (actionId == EditorInfo.IME_ACTION_DONE) {
+                    commitRename(a.id);
+                    return true;
+                }
+                return false;
+            });
+            row.addView(input);
+            renameInput = input;
+            row.addView(makeIconBtn(tc, R.drawable.ic_check, 0xFFFFFFFF, R.drawable.bg_editbtn_ok,
+                    getString(R.string.cd_rename), v -> commitRename(a.id)));
+            row.addView(makeIconBtn(tc, R.drawable.ic_close, colorIcon, R.drawable.bg_editbtn,
+                    getString(R.string.btn_cancel), v -> {
+                        editId = -1;
+                        renderAccounts();
+                    }));
+            row.post(() -> {
+                input.requestFocus();
+                input.selectAll();
+            });
+            return row;
+        }
+
+        View tile = makeTile(tc, a, dp(30), 14f);
+        tile.setAlpha(0.6f);
+        row.addView(tile);
+
+        LinearLayout info = new LinearLayout(tc);
+        info.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        ilp.leftMargin = dp(8);
+        ilp.rightMargin = dp(6);
+        info.setLayoutParams(ilp);
+
+        TextView tvName = new TextView(tc);
+        tvName.setText(a.name);
+        tvName.setTextColor(textMuted);
+        tvName.setTextSize(12.5f);
+        tvName.setTypeface(null, Typeface.BOLD);
+        tvName.setMaxLines(1);
+        tvName.setEllipsize(TextUtils.TruncateAt.END);
+        info.addView(tvName);
+
+        TextView tvSub = new TextView(tc);
+        tvSub.setText(R.string.hibernate_member_sub);
+        tvSub.setTextColor(colorDim);
+        tvSub.setTextSize(10f);
+        tvSub.setMaxLines(1);
+        tvSub.setEllipsize(TextUtils.TruncateAt.END);
+        info.addView(tvSub);
+        row.addView(info);
+
+        TextView btnLogin = new TextView(tc);
+        btnLogin.setText(R.string.hibernate_btn_login);
+        btnLogin.setTextColor(0xFFFFFFFF);
+        btnLogin.setTextSize(11f);
+        btnLogin.setTypeface(null, Typeface.BOLD);
+        btnLogin.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_blue_btn));
+        btnLogin.setPadding(dp(11), dp(5), dp(11), dp(5));
+        btnLogin.setOnClickListener(v -> wakeHibernatedAccount(a.id));
+        row.addView(btnLogin);
+
+        row.addView(makeIconBtn(tc, R.drawable.ic_more, colorIcon, R.drawable.bg_rail_btn,
+                getString(R.string.cd_more_actions), v -> showAccountRowMenu(v, a)));
+
+        // 点击休眠行本身不自动激活，避免误触，仅提示点击「登录」按钮
+        row.setOnClickListener(v -> toast(getString(R.string.toast_hibernate_tap_hint, a.name)));
+        return row;
+    }
 
     private void showAccountRowMenu(View anchor, Account a) {
         if (a == null) return;
         List<OverflowMenuItem> items = new ArrayList<>();
+        if (a.hibernated) {
+            items.add(new OverflowMenuItem(getString(R.string.hibernate_menu_login), null, false, false, false,
+                    () -> wakeHibernatedAccount(a.id)));
+        } else {
+            items.add(new OverflowMenuItem(getString(R.string.cd_reconnect), null, false, false, false,
+                    () -> reconnectAccount(a.id)));
+            items.add(new OverflowMenuItem(getString(R.string.cd_sync_profile), null, false, false, false,
+                    () -> syncAccountProfileOnline(a.id)));
+            items.add(new OverflowMenuItem(getString(R.string.cd_disconnect_account), null, false, false, false,
+                    () -> disconnectAccount(a.id)));
+        }
         items.add(new OverflowMenuItem(getString(R.string.cd_config), null, false, false, false,
                 () -> openConfig(a.id)));
         items.add(new OverflowMenuItem(getString(R.string.cd_rename), null, false, false, false,
                 () -> showRenameAccountDialog(a)));
-        if (store != null && store.all().size() > 1) {
+        if (!a.hibernated && store != null && store.all().size() > 1) {
             items.add(new OverflowMenuItem(getString(R.string.cd_reorder), null, false, false, false,
                     () -> showReorderMenu(a)));
         }
@@ -7989,10 +8914,12 @@ public class MainActivity extends AppCompatActivity {
         s.setLoadWithOverviewMode(true);
         s.setMediaPlaybackRequiresUserGesture(false);
 
-        // 独立沙箱 Profile，与所有 muse.ai 账号隔离（绝不共享 Cookie/Storage/Cache）
-        try {
-            WebViewCompat.setProfile(wv, PLUGIN_SANDBOX_PROFILE);
-        } catch (Exception ignored) {
+        // 独立沙箱 Profile，与所有 muse.ai 账号隔离（绝不共享 Cookie/Storage/Cache；兼容模式自动跳过）
+        if (multiProfileSupported) {
+            try {
+                WebViewCompat.setProfile(wv, PLUGIN_SANDBOX_PROFILE);
+            } catch (Exception ignored) {
+            }
         }
 
         wv.addJavascriptInterface(new PluginHostNativeBridge(plugin.manifest.id), "__MuseHostNative");
@@ -8438,12 +9365,18 @@ public class MainActivity extends AppCompatActivity {
 
     // ---------- 其他 ----------
 
-    private void showWebViewUpgradeDialog() {
+    /** 鸿蒙/卓易通或旧版系统 WebView 不支持 MULTI_PROFILE 时的友好提示（可继续以兼容模式使用，不再强退） */
+    private void showWebViewCompatDialog() {
+        if (isFinishing() || isDestroyed()) return;
         new AlertDialog.Builder(this)
-                .setTitle(R.string.webview_need_update_title)
-                .setMessage(R.string.webview_need_update_msg)
-                .setCancelable(false)
-                .setPositiveButton(R.string.webview_update_btn, (d, w) -> {
+                .setTitle(R.string.webview_compat_title)
+                .setMessage(R.string.webview_compat_msg)
+                .setCancelable(true)
+                .setPositiveButton(R.string.webview_compat_continue, (d, w) -> {
+                    if (store != null) store.setWebViewCompatNoticeDismissed(true);
+                })
+                .setNegativeButton(R.string.webview_update_btn, (d, w) -> {
+                    if (store != null) store.setWebViewCompatNoticeDismissed(true);
                     try {
                         startActivity(new Intent(Intent.ACTION_VIEW,
                                 Uri.parse("market://details?id=com.google.android.webview")));
@@ -8454,9 +9387,7 @@ public class MainActivity extends AppCompatActivity {
                         } catch (Exception ignored) {
                         }
                     }
-                    finish();
                 })
-                .setNegativeButton(R.string.btn_exit, (d, w) -> finish())
                 .show();
     }
 
@@ -10556,6 +11487,158 @@ public class MainActivity extends AppCompatActivity {
             if (revealToken == null || revealToken.isEmpty()) return;
             mainHandler.post(() -> runPendingReveal(revealToken));
         }
+
+        @JavascriptInterface
+        public void onProfileSync(String json) {
+            if (json == null || json.isEmpty()) return;
+            mainHandler.post(() -> handleProfileSyncResult(accountId, json));
+        }
+
+        @JavascriptInterface
+        public void onStandaloneQuota(String json) {
+            if (json == null || json.isEmpty()) return;
+            mainHandler.post(() -> handleStandaloneQuotaResult(accountId, json));
+        }
+    }
+
+    /** 仅在用户主动点击「同步头像与名称」按钮时触发：确保目标账号切到前台可见后再抓取其顶部 Muse 角色头像与自定义名称。 */
+    private void syncAccountProfileOnline(long accountId) {
+        if (store == null) return;
+        Account a = store.findById(accountId);
+        if (a == null) return;
+        toast(getString(R.string.toast_profile_syncing, a.name));
+        WebView wv = webViews.get(accountId);
+        boolean alreadyLoaded = wv != null && Boolean.TRUE.equals(webLoaded.get((int) accountId))
+                && MuseUrlHelper.isMusePage(wv.getUrl());
+        if (alreadyLoaded) {
+            if (wv != currentWebView) {
+                switchTo(accountId, false);
+                final WebView targetWv = webViews.get(accountId);
+                if (targetWv != null) {
+                    targetWv.postDelayed(() -> executeOnlineProfileSyncOnWebView(targetWv, accountId), 450L);
+                }
+            } else {
+                executeOnlineProfileSyncOnWebView(wv, accountId);
+            }
+            return;
+        }
+        pendingProfileSyncAccountId = accountId;
+        switchTo(accountId, false);
+    }
+
+    private void executeOnlineProfileSyncOnWebView(WebView wv, long accountId) {
+        if (wv == null || isFinishing() || isDestroyed()) return;
+        try {
+            wv.evaluateJavascript(AccountProfileSyncHelper.buildExtractOnlineProfileScript(), null);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void handleProfileSyncResult(long accountId, String rawJson) {
+        if (isFinishing() || isDestroyed() || store == null) return;
+        Account a = store.findById(accountId);
+        if (a == null) return;
+        AccountProfileSyncHelper.SyncedProfile synced = AccountProfileSyncHelper.parseProfileSyncJson(rawJson);
+        if (synced == null || !synced.hasAnyData()) {
+            toast(getString(R.string.toast_profile_sync_empty));
+            return;
+        }
+        final String newName = synced.name;
+        final String avatarDataUrl = synced.avatarDataUrl;
+        downloadExecutor.execute(() -> {
+            boolean savedAvatar = false;
+            if (!avatarDataUrl.isEmpty()) {
+                try {
+                    int comma = avatarDataUrl.indexOf(',');
+                    if (comma > 0) {
+                        byte[] rawImg = Base64.decode(avatarDataUrl.substring(comma + 1), Base64.DEFAULT);
+                        byte[] png = AvatarStore.convertBytesToPng(rawImg);
+                        if (png != null && AvatarStore.persist(MainActivity.this, accountId, png)) {
+                            savedAvatar = true;
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            final boolean finalSavedAvatar = savedAvatar;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || store == null) return;
+                Account target = store.findById(accountId);
+                if (target == null) return;
+                boolean nameChanged = false;
+                if (!newName.isEmpty() && !newName.equals(target.name)) {
+                    target.name = newName;
+                    nameChanged = true;
+                }
+                if (finalSavedAvatar) {
+                    target.hasImage = true;
+                    AvatarStore.evict(accountId);
+                }
+                if (nameChanged || finalSavedAvatar) {
+                    store.save();
+                    ShortcutsHelper.refresh(MainActivity.this, target,
+                            AvatarStore.shortcutIcon(MainActivity.this, target));
+                    renderAccounts();
+                    refreshMergedPoolBar();
+                    if (nameChanged && finalSavedAvatar) {
+                        toast(getString(R.string.toast_profile_synced, target.name));
+                    } else if (finalSavedAvatar) {
+                        toast(getString(R.string.toast_profile_synced_avatar, target.name));
+                    } else {
+                        toast(getString(R.string.toast_profile_synced, target.name));
+                    }
+                } else {
+                    toast(getString(R.string.toast_profile_sync_empty));
+                }
+            });
+        });
+    }
+
+    private void handleStandaloneQuotaResult(long accountId, String rawJson) {
+        if (isFinishing() || isDestroyed() || store == null) return;
+        AccountProfileSyncHelper.QuotaSnapshot snap = AccountProfileSyncHelper.parseStandaloneQuotaJson(rawJson);
+        if (snap == null) return;
+        if (!snap.discoveredActionId.isEmpty()) {
+            store.setSubscriptionActionId(snap.discoveredActionId);
+        }
+        if (applyQuotaToAccount(accountId, snap.weeklyPercentUsed, snap.weeklyResetAtMs,
+                snap.topupBalance, snap.topupLabel)) {
+            renderAccounts();
+            refreshMergedPoolBar();
+        }
+    }
+
+    private boolean applyQuotaToAccount(long accountId, int weeklyPercentUsed, long weeklyResetAtMs,
+                                        long topupBalance, String topupLabel) {
+        if (store == null) return false;
+        Account a = store.findById(accountId);
+        if (a == null) return false;
+        boolean changed = false;
+        if (weeklyPercentUsed >= 0 && a.weeklyPercentUsed != weeklyPercentUsed) {
+            a.weeklyPercentUsed = Math.min(100, weeklyPercentUsed);
+            changed = true;
+        }
+        long now = System.currentTimeMillis();
+        if (weeklyResetAtMs > now && a.weeklyResetAtMs != weeklyResetAtMs) {
+            a.weeklyResetAtMs = weeklyResetAtMs;
+            changed = true;
+        } else if (a.weeklyResetAtMs > 0L && a.weeklyResetAtMs <= now) {
+            a.weeklyResetAtMs = 0L;
+            changed = true;
+        }
+        if (topupBalance >= 0L && a.topupBalance != topupBalance) {
+            a.topupBalance = topupBalance;
+            changed = true;
+        }
+        if (topupLabel != null && !topupLabel.trim().isEmpty()
+                && !topupLabel.trim().equals(a.topupLabel)) {
+            a.topupLabel = topupLabel.trim();
+            changed = true;
+        }
+        if (changed) {
+            store.save();
+        }
+        return changed;
     }
 
     private void runPendingReveal(String revealToken) {
@@ -10876,10 +11959,13 @@ public class MainActivity extends AppCompatActivity {
         outer.setLayoutParams(olp);
 
         LinearLayout header = new LinearLayout(tc);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setOrientation(LinearLayout.VERTICAL);
         header.setBackground(ContextCompat.getDrawable(tc, isActive ? R.drawable.bg_row_active : R.drawable.bg_row));
         header.setPadding(dp(10), dp(9), dp(8), dp(9));
+
+        LinearLayout headerTop = new LinearLayout(tc);
+        headerTop.setOrientation(LinearLayout.HORIZONTAL);
+        headerTop.setGravity(Gravity.CENTER_VERTICAL);
 
         FrameLayout avatarWrap = new FrameLayout(tc);
         avatarWrap.setLayoutParams(new LinearLayout.LayoutParams(dp(40), dp(40)));
@@ -10893,7 +11979,7 @@ public class MainActivity extends AppCompatActivity {
         countPill.setBackground(makePillDrawable(blue, 7));
         avatarWrap.addView(countPill, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(14), Gravity.BOTTOM | Gravity.END));
-        header.addView(avatarWrap);
+        headerTop.addView(avatarWrap);
 
         if (pool.id.equals(editPoolId)) {
             EditText input = new EditText(this);
@@ -10917,20 +12003,22 @@ public class MainActivity extends AppCompatActivity {
                 }
                 return false;
             });
-            header.addView(input);
+            headerTop.addView(input);
             renamePoolInput = input;
-            header.addView(makeIconBtn(tc, R.drawable.ic_check, 0xFFFFFFFF, R.drawable.bg_editbtn_ok,
+            headerTop.addView(makeIconBtn(tc, R.drawable.ic_check, 0xFFFFFFFF, R.drawable.bg_editbtn_ok,
                     getString(R.string.cd_rename), v -> commitPoolRename(pool.id)));
-            header.addView(makeIconBtn(tc, R.drawable.ic_close, colorIcon, R.drawable.bg_editbtn,
+            headerTop.addView(makeIconBtn(tc, R.drawable.ic_close, colorIcon, R.drawable.bg_editbtn,
                     getString(R.string.btn_cancel), v -> {
                         editPoolId = null;
                         renamePoolInput = null;
                         renderAccounts();
                     }));
-            header.post(() -> {
+            headerTop.post(() -> {
                 input.requestFocus();
                 input.selectAll();
             });
+            header.addView(headerTop, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             outer.addView(header);
             return outer;
         }
@@ -10957,11 +12045,6 @@ public class MainActivity extends AppCompatActivity {
             subLine = activeMember.name + getString(R.string.pool_sub_unavail_fmt, unavailThreads);
         } else if (MergedPoolStore.areAllWeeklyQuotasExhausted(pool, now) && MergedPoolStore.isBalanceApproved(pool, now)) {
             subLine = getString(R.string.pool_sub_balance_fmt, activeMember.name);
-        } else if (activeSt != null && activeSt.weeklyPercentUsed >= 0) {
-            subLine = MergedPoolStore.isWeeklyExhausted(activeSt, now)
-                    ? getString(R.string.pool_bar_empty_short_fmt, activeMember.name)
-                    : getString(R.string.pool_sub_weekly_fmt, activeMember.name,
-                            Math.max(0, 100 - MergedPoolStore.effectiveWeeklyPercent(activeSt, now)));
         } else if (cooled > 0) {
             subLine = getString(R.string.pool_sub_cool_short_fmt, activeMember.name, cooled);
         } else {
@@ -10975,7 +12058,7 @@ public class MainActivity extends AppCompatActivity {
         tvSub.setMaxLines(1);
         tvSub.setEllipsize(TextUtils.TruncateAt.END);
         info.addView(tvSub);
-        header.addView(info);
+        headerTop.addView(info);
 
         TextView btnExpand = new TextView(tc);
         btnExpand.setText(expanded ? "▾" : "▸");
@@ -10987,14 +12070,22 @@ public class MainActivity extends AppCompatActivity {
         expLp.leftMargin = dp(4);
         btnExpand.setLayoutParams(expLp);
         btnExpand.setOnClickListener(v -> togglePoolExpanded(pool.id));
-        header.addView(btnExpand);
+        headerTop.addView(btnExpand);
 
         ImageButton btnMore = makeIconBtn(tc, R.drawable.ic_more, colorIcon, R.drawable.bg_rail_btn,
                 getString(R.string.cd_more_actions), v -> showPoolCardMenu(v, pool));
         LinearLayout.LayoutParams moreLp = new LinearLayout.LayoutParams(dp(28), dp(28));
         moreLp.leftMargin = dp(4);
         btnMore.setLayoutParams(moreLp);
-        header.addView(btnMore);
+        headerTop.addView(btnMore);
+
+        header.addView(headerTop, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        AccountProfileSyncHelper.DrawerQuotaState activeQs = resolveDrawerQuotaState(activeMember, activeSt, now);
+        if (activeMember.logged || activeQs.weeklyKnown || !activeQs.extraQuotaB.isEmpty()) {
+            header.addView(buildDrawerQuotaBar(tc, activeQs, false));
+        }
 
         header.setOnClickListener(v -> activateMergedPool(pool.id));
         header.setOnLongClickListener(v -> {
@@ -11065,16 +12156,18 @@ public class MainActivity extends AppCompatActivity {
         int uses = st != null ? st.dispatchCount : 0;
 
         LinearLayout row = new LinearLayout(tc);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setOrientation(LinearLayout.VERTICAL);
         if (isCur) row.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_row_active));
-        row.setPadding(dp(6), dp(5), dp(4), dp(5));
+        row.setPadding(dp(6), dp(6), dp(6), dp(6));
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rlp.bottomMargin = dp(3);
+        rlp.bottomMargin = dp(4);
         row.setLayoutParams(rlp);
 
-        row.addView(makeTile(tc, m, dp(26), 12f));
+        LinearLayout topRow = new LinearLayout(tc);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+        topRow.addView(makeTile(tc, m, dp(26), 12f));
 
         LinearLayout info = new LinearLayout(tc);
         info.setOrientation(LinearLayout.VERTICAL);
@@ -11096,29 +12189,18 @@ public class MainActivity extends AppCompatActivity {
         String dot = tier == MergedPoolStore.TIER_EXHAUSTED ? ("🔴 " + getString(R.string.pool_member_cool))
                 : (tier == MergedPoolStore.TIER_BALANCE_ONLY ? ("🟡 " + (isCur ? getString(R.string.pool_member_active) : getString(R.string.pool_member_idle)))
                 : (isCur ? ("🔵 " + getString(R.string.pool_member_active)) : ("🟢 " + getString(R.string.pool_member_idle))));
-        StringBuilder meta = new StringBuilder(dot);
-        if (st != null && st.weeklyPercentUsed >= 0) {
-            if (MergedPoolStore.isWeeklyExhausted(st, now)) {
-                meta.append(" · ").append(getString(R.string.pool_member_weekly_done));
-            } else {
-                int rem = Math.max(0, 100 - MergedPoolStore.effectiveWeeklyPercent(st, now));
-                meta.append(" · ").append(getString(R.string.pool_member_weekly_rem_fmt, rem));
-            }
-            if (st.topupBalance > 0L) {
-                meta.append(" · ").append(getString(R.string.pool_member_has_balance));
-            }
-        } else {
-            meta.append(" · ").append(getString(R.string.pool_member_uses_fmt, uses));
-        }
+        AccountProfileSyncHelper.DrawerQuotaState memberQs = resolveDrawerQuotaState(m, st, now);
+        boolean showQuotaBar = m.logged || memberQs.weeklyKnown || !memberQs.extraQuotaB.isEmpty();
+        String metaText = showQuotaBar ? dot : (dot + " · " + getString(R.string.pool_member_uses_fmt, uses));
         TextView tvMeta = new TextView(tc);
-        tvMeta.setText(meta.toString());
+        tvMeta.setText(metaText);
         tvMeta.setTextColor(tier == MergedPoolStore.TIER_EXHAUSTED ? 0xFFF87171
                 : (tier == MergedPoolStore.TIER_BALANCE_ONLY ? 0xFFF59E0B : textMuted));
         tvMeta.setTextSize(10f);
         tvMeta.setMaxLines(1);
         tvMeta.setEllipsize(TextUtils.TruncateAt.END);
         info.addView(tvMeta);
-        row.addView(info);
+        topRow.addView(info);
 
         if (cooled) {
             TextView btnUncool = new TextView(tc);
@@ -11136,12 +12218,18 @@ public class MainActivity extends AppCompatActivity {
                 if (fp != null && currentWebView != null) syncQuotaGuardForWebView(currentWebView, fp, store.getCurrentId());
                 toast(getString(R.string.toast_pool_cool_cleared_fmt, m.name));
             });
-            row.addView(btnUncool);
+            topRow.addView(btnUncool);
         }
 
         int colorIcon = ContextCompat.getColor(tc, R.color.icon_primary);
-        row.addView(makeIconBtn(tc, R.drawable.ic_settings, colorIcon, R.drawable.bg_rail_btn,
+        topRow.addView(makeIconBtn(tc, R.drawable.ic_settings, colorIcon, R.drawable.bg_rail_btn,
                 getString(R.string.cd_config), v -> openConfig(m.id)));
+        row.addView(topRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        if (showQuotaBar) {
+            row.addView(buildDrawerQuotaBar(tc, memberQs, true));
+        }
 
         row.setOnClickListener(v -> {
             mergedPools.setActivePoolId(pool.id);
@@ -11176,7 +12264,7 @@ public class MainActivity extends AppCompatActivity {
     private void refreshMergedPoolBar() {
         if (mergedPoolBar == null) return;
         MergedPoolStore.MergedAccountPool pool = getCurrentMergedPool();
-        if (pool == null) {
+        if (pool == null || currentWebView == null) {
             mergedPoolBar.setVisibility(View.GONE);
             if (mergedQuotaBanner != null) mergedQuotaBanner.setVisibility(View.GONE);
             return;
@@ -11190,15 +12278,25 @@ public class MainActivity extends AppCompatActivity {
         if (btnPoolActiveMember != null) {
             String acctName = acct != null ? acct.name : ("Muse " + curId);
             MergedPoolStore.PoolMemberStats curSt = pool.memberStats.get(String.valueOf(curId));
-            if (MergedPoolStore.areAllWeeklyQuotasExhausted(pool, now) && MergedPoolStore.isBalanceApproved(pool, now)) {
-                btnPoolActiveMember.setText(getString(R.string.pool_bar_balance_short_fmt, acctName));
-            } else if (curSt != null && curSt.weeklyPercentUsed >= 0) {
-                if (MergedPoolStore.isWeeklyExhausted(curSt, now)) {
-                    btnPoolActiveMember.setText(getString(R.string.pool_bar_empty_short_fmt, acctName));
-                } else {
-                    int rem = Math.max(0, 100 - MergedPoolStore.effectiveWeeklyPercent(curSt, now));
-                    btnPoolActiveMember.setText(getString(R.string.pool_bar_weekly_short_fmt, acctName, rem));
-                }
+            boolean weeklyKnown = (curSt != null && curSt.weeklyPercentUsed >= 0)
+                    || (acct != null && acct.weeklyPercentUsed >= 0);
+            boolean weeklyExhausted = curSt != null && MergedPoolStore.isWeeklyExhausted(curSt, now);
+            int weeklyRemainPct = 0;
+            if (curSt != null && curSt.weeklyPercentUsed >= 0) {
+                weeklyRemainPct = Math.max(0, 100 - MergedPoolStore.effectiveWeeklyPercent(curSt, now));
+            } else if (acct != null && acct.weeklyPercentUsed >= 0) {
+                int eff = (acct.weeklyResetAtMs > 0L && now >= acct.weeklyResetAtMs) ? 0 : acct.weeklyPercentUsed;
+                weeklyRemainPct = Math.max(0, 100 - eff);
+            }
+            String topupLabel = (curSt != null && curSt.topupLabel != null && !curSt.topupLabel.isEmpty())
+                    ? curSt.topupLabel : (acct != null ? acct.topupLabel : "");
+            long topupBal = (curSt != null && curSt.topupBalance >= 0L)
+                    ? curSt.topupBalance : (acct != null ? acct.topupBalance : -1L);
+            String extraB = AccountProfileSyncHelper.formatExtraQuotaB(topupLabel, topupBal);
+            String formatted = AccountProfileSyncHelper.formatPoolBarMemberLabel(
+                    acctName, weeklyRemainPct, extraB, weeklyKnown, weeklyExhausted, isEffectiveChinese());
+            if (formatted != null) {
+                btnPoolActiveMember.setText(formatted);
             } else {
                 btnPoolActiveMember.setText(getString(R.string.pool_bar_active_fmt,
                         acctName, healthy, pool.memberAccountIds.size()));
@@ -11295,7 +12393,12 @@ public class MainActivity extends AppCompatActivity {
             applyProxyForAccount(targetAcct.id, tgtProxy);
         }
         WebView targetWv = getOrCreateWebView(targetAcct);
-        if (targetWv == null) return null;
+        if (targetWv == null) {
+            if (!tgtProxy.equals(curProxy) && curAcct != null) {
+                ProxyHelper.applyForAccount(curAcct.id, curProxy);
+            }
+            return null;
+        }
         if (targetWv != currentWebView) {
             targetWv.setVisibility(View.INVISIBLE);
             if (currentWebView != null) {
@@ -11405,6 +12508,12 @@ public class MainActivity extends AppCompatActivity {
             }, 4000L);
             return;
         }
+        if (store != null) {
+            String cachedAct = store.getSubscriptionActionId();
+            if (!cachedAct.isEmpty()) {
+                wv.evaluateJavascript("if(!window.__museSubActionId)window.__museSubActionId='" + cachedAct + "';", null);
+            }
+        }
         wv.evaluateJavascript(MergedPoolBridgeHelper.buildStartBridgeScript(
                 pool.id, pool.name, accountId, grant.seed, grant.allowScan), null);
         wv.evaluateJavascript(MergedPoolBridgeHelper.buildUsageProbeScript(accountId), null);
@@ -11501,6 +12610,8 @@ public class MainActivity extends AppCompatActivity {
             mergedPools.updateMemberQuota(pool.id, accountId,
                     ev.weeklyPercentUsed, ev.weeklyQuotaStatus, ev.weeklyResetAtMs,
                     ev.topupBalance, ev.topupTotal, ev.usageLabel, ev.topupLabel, now);
+            applyQuotaToAccount(accountId, ev.weeklyPercentUsed, ev.weeklyResetAtMs,
+                    ev.topupBalance, ev.topupLabel);
             MergedPoolStore.MergedAccountPool fresh = mergedPools.getPool(pool.id);
             if (fresh == null) return;
             // 剩余% 无变化不刷新 UI（同值事件高频到达，是 Dock 闪烁源头之一）
@@ -12290,7 +13401,7 @@ public class MainActivity extends AppCompatActivity {
         if (mergedPools == null || store == null) return;
         List<Account> eligible = new ArrayList<>();
         for (Account a : store.all()) {
-            if (mergedPools.findPoolForAccount(a.id) == null) eligible.add(a);
+            if (!a.hibernated && mergedPools.findPoolForAccount(a.id) == null) eligible.add(a);
         }
         if (eligible.size() < 2) {
             toast(getString(R.string.toast_pool_need_two));

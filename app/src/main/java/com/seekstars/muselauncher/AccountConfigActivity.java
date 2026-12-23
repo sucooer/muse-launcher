@@ -164,6 +164,21 @@ public class AccountConfigActivity extends AppCompatActivity {
             updateTile();
         });
         findViewById(R.id.cfgShortcut).setOnClickListener(v -> createShortcut());
+        View syncOnlineBtn = findViewById(R.id.cfgSyncOnline);
+        if (syncOnlineBtn != null) {
+            if (isPoolMode) {
+                syncOnlineBtn.setVisibility(View.GONE);
+            } else {
+                syncOnlineBtn.setOnClickListener(v -> {
+                    if (persist()) {
+                        setResult(RESULT_OK, new Intent()
+                                .putExtra("account_id", account.id)
+                                .putExtra("sync_online_profile", true));
+                        finish();
+                    }
+                });
+            }
+        }
 
         if (isPoolMode) {
             Account activeMember = store.findById(pool.activeAccountId);
@@ -592,7 +607,7 @@ public class AccountConfigActivity extends AppCompatActivity {
     private void startProxyTest(String proxy) {
         // 临时应用被测代理（显式链接，绕过账号/全局优先级）
         ProxyHelper.applyExplicit(proxy);
-        testCreds = parseProxyCreds(proxy);
+        testCreds = ProxyHelper.parseCredentials(proxy);
         final long start = SystemClock.uptimeMillis();
         ipLookupStage = false;
 
@@ -630,7 +645,7 @@ public class AccountConfigActivity extends AppCompatActivity {
             @Override
             public void onReceivedHttpAuthRequest(WebView v, HttpAuthHandler handler,
                                                   String host, String realm) {
-                // 代理 407 挑战：用 URL 内嵌账密应答（ProxyConfig 不支持内嵌凭证时的兜底）
+                // 代理 407 挑战：用 URL 内嵌账密应答（本地转发层未启用时的兜底）
                 if (testCreds != null) {
                     handler.proceed(testCreds[0], testCreds[1]);
                 } else {
@@ -646,7 +661,11 @@ public class AccountConfigActivity extends AppCompatActivity {
             }
         };
         handler.postDelayed(timeoutRunnable, TEST_TIMEOUT_MS);
-        testWebView.loadUrl(TEST_URL);
+        ProxyHelper.applyExplicit(proxy, true, () -> runOnUiThread(() -> {
+            if (testing && testWebView != null) {
+                testWebView.loadUrl(TEST_URL);
+            }
+        }));
     }
 
     /** evaluateJavascript 回调值是 JSON 字符串字面量（带双引号、转义），还原成原文 */
@@ -687,18 +706,6 @@ public class AccountConfigActivity extends AppCompatActivity {
         }
     }
 
-    /** 从代理地址解析 [user, pass]，无凭证返回 null */
-    private static String[] parseProxyCreds(String p) {
-        int at = p.indexOf('@');
-        if (at < 0) return null;
-        String head = p.substring(0, at);
-        int si = head.indexOf("://");
-        String creds = si >= 0 ? head.substring(si + 3) : head;
-        if (creds.isEmpty()) return null;
-        int c = creds.indexOf(':');
-        if (c < 0) return new String[]{creds, ""};
-        return new String[]{creds.substring(0, c), creds.substring(c + 1)};
-    }
 
     // ---------- Clash 端口探测 ----------
 

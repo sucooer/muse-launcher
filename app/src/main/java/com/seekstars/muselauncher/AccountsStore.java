@@ -38,6 +38,9 @@ public class AccountsStore {
     private static final String KEY_GLOBAL_PROXY_VPN = "global_proxy_vpn";
     private static final String KEY_LAST_SEEN_VERSION = "last_seen_version_code";
     private static final String KEY_INCOMPLETE_STARTUPS = "incomplete_startup_streak";
+    private static final String KEY_AUTO_LOAD_ON_STARTUP = "auto_load_on_startup";
+    private static final String KEY_WEBVIEW_COMPAT_DISMISSED = "webview_compat_dismissed";
+    private static final String KEY_SUBSCRIPTION_ACTION_ID = "muse_sub_action_id";
 
     private final KeyValueStore prefs;
     private final ProxyCrypto proxyCrypto;
@@ -153,6 +156,10 @@ public class AccountsStore {
             c.proxySubscription = a.proxySubscription;
             c.proxySource = a.proxySource;
             c.tags = a.tags != null ? new ArrayList<>(a.tags) : new ArrayList<>();
+            c.weeklyPercentUsed = a.weeklyPercentUsed;
+            c.weeklyResetAtMs = a.weeklyResetAtMs;
+            c.topupBalance = a.topupBalance;
+            c.topupLabel = a.topupLabel != null ? a.topupLabel : "";
             copies.add(c);
         }
         return AccountJsonCodec.toJson(copies);
@@ -564,5 +571,43 @@ public class AccountsStore {
         Map<String, Object> vals = new HashMap<>();
         vals.put(KEY_INCOMPLETE_STARTUPS, 0L);
         prefs.commitAll(vals);
+    /** 启动 App 时是否自动加载上次账号（默认 true 保持老版本习惯；关闭后进入待机选号页，防止误操作与自动全量上线） */
+    public synchronized boolean isAutoLoadOnStartup() {
+        return prefs.getBoolean(KEY_AUTO_LOAD_ON_STARTUP, true);
+    }
+
+    public synchronized void setAutoLoadOnStartup(boolean enabled) {
+        prefs.putBoolean(KEY_AUTO_LOAD_ON_STARTUP, enabled);
+    }
+
+    /** 鸿蒙/旧版 WebView 兼容模式提示是否已确认不再重复弹出 */
+    public synchronized boolean isWebViewCompatNoticeDismissed() {
+        return prefs.getBoolean(KEY_WEBVIEW_COMPAT_DISMISSED, false);
+    }
+
+    public synchronized void setWebViewCompatNoticeDismissed(boolean dismissed) {
+        prefs.putBoolean(KEY_WEBVIEW_COMPAT_DISMISSED, dismissed);
+    }
+
+    /** 缓存最新实测可用的 Muse fetchSubscriptionAction Next-Action 哈希，供全部账号共享探测额度。 */
+    public synchronized String getSubscriptionActionId() {
+        String v = prefs.getString(KEY_SUBSCRIPTION_ACTION_ID, "");
+        return v == null ? "" : v.trim();
+    }
+
+    public synchronized void setSubscriptionActionId(String actionId) {
+        if (actionId == null) return;
+        String clean = actionId.trim();
+        if (clean.matches("^[0-9a-fA-F]{32,64}$")) {
+            prefs.putString(KEY_SUBSCRIPTION_ACTION_ID, clean);
+        }
+    }
+
+    /** 返回首个未休眠的活跃账号；若全部处于休眠组或列表为空则返回 null。 */
+    public synchronized Account firstActiveAccount() {
+        for (Account a : accounts) {
+            if (!a.hibernated) return a;
+        }
+        return null;
     }
 }

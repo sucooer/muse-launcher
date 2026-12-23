@@ -610,4 +610,39 @@
     <string name="reorder_move_right">右移</string>
     <string name="reorder_move_start">移到最前</string>
     <string name="reorder_move_end">移到最后</string>
+
+    <!-- 强制重连、启动待机与鸿蒙兼容模式 -->
+    <string name="cd_reconnect">重新连接</string>
+    <string name="cd_disconnect_account">移入休眠组</string>
+    <string name="toast_reconnecting">正在重新连接「%s」…</string>
+    <string name="toast_account_disconnected">已将「%s」移入休眠组（已离线，登录态已保留）</string>
+    <string name="hibernate_group_title">休眠组</string>
+    <string name="hibernate_group_sub_fmt">%d 个账号 · 已离线（保留登录态）</string>
+    <string name="hibernate_member_sub">已休眠 · 登录态已保留</string>
+    <string name="hibernate_btn_login">启用</string>
+    <string name="hibernate_menu_login">启用并移出休眠组</string>
+    <string name="toast_hibernate_tap_hint">「%s」处于休眠组，点击右侧「启用」按钮即可移出并恢复上线</string>
+    <string name="toast_hibernate_woken">已将「%s」移出休眠组并恢复上线</string>
+    <string name="gs_auto_load_title">启动时自动加载账号</string>
+    <string name="gs_auto_load_sub_on">已开启 · 打开应用时自动进入上次使用的账号</string>
+    <string name="gs_auto_load_sub_off">已关闭 · 启动后进入待机页，由你按需点选启用哪个账号</string>
+    <string name="standby_title">当前未启用任何账号</string>
+    <string name="standby_sub">点击左侧栏账号头像，按需连接你想使用的 Muse</string>
+    <string name="standby_pick_btn">选择账号</string>
+    <string name="webview_compat_title">已启用兼容模式</string>
+    <string name="webview_compat_msg">当前系统 WebView（常见于华为鸿蒙 / 卓易通或旧版系统 WebView）不支持多 Profile 原生隔离（需 WebView 115+）。\n\n应用将继续以兼容模式运行：可正常访问 Muse 及使用代理，但多账号之间会共享登录态。若需独立多号隔离，请更新系统 WebView 组件。</string>
+    <string name="webview_compat_continue">继续使用（兼容模式）</string>
+    <string name="cd_sync_profile">同步头像与名称</string>
+    <string name="config_sync_online">在线同步</string>
+    <string name="toast_profile_syncing">正在同步「%s」的在线头像与名称…</string>
+    <string name="toast_profile_synced">已同步 Muse 角色头像与名称：%s</string>
+    <string name="toast_profile_synced_avatar">已同步 Muse 角色头像（%s）</string>
+    <string name="toast_profile_sync_empty">当前页面未显示 Muse 角色头像（如在旁聊页请先切回主对话页后再同步）</string>
+    <string name="error_proxy_auth_msg_fmt">代理鉴权失败（407）：%s</string>
+    <string name="error_proxy_auth_hint">该账号配置的代理账密已失效或过期，重试无法恢复。\n请更换有效代理，或清空代理改走系统网络。</string>
+    <string name="error_proxy_connect_msg_fmt">无法连接代理：%s</string>
+    <string name="error_proxy_connect_hint">该账号配置的代理服务器不可达或超时。\n请更换有效代理，或清空代理改走系统网络。</string>
+    <string name="error_btn_config_proxy">修改代理配置</string>
+    <string name="error_btn_clear_proxy">清空代理并直连</string>
+    <string name="toast_proxy_cleared_reconnecting">已清空「%s」的失效代理，正在通过系统网络重连…</string>
 </resources>

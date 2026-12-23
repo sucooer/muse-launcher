@@ -186,15 +186,24 @@ final class AvatarStore {
 
     /** 网页自动同步头像：任意图片字节标准化为 256x256 PNG，失败返回 null。 */
     static byte[] convertImageBytes(byte[] raw) {
+        return convertBytesToPng(raw);
+    }
+
+    /** 将内存中的原始图片字节（如在线同步拉取的头像）裁方为标准 256×256 PNG。 */
+    static byte[] convertBytesToPng(byte[] raw) {
         if (raw == null || raw.length == 0 || raw.length > MAX_INPUT_BYTES) return null;
-        Bitmap bmp = decode(raw, OUT_SIZE);
-        if (bmp == null) return null;
         try {
-            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-            return bmp.compress(Bitmap.CompressFormat.PNG, 100, bytes)
-                    ? bytes.toByteArray() : null;
-        } finally {
-            bmp.recycle();
+            Bitmap bmp = decode(raw, OUT_SIZE);
+            if (bmp == null) return null;
+            try {
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                return bmp.compress(Bitmap.CompressFormat.PNG, 100, bytes)
+                        ? bytes.toByteArray() : null;
+            } finally {
+                bmp.recycle();
+            }
+        } catch (RuntimeException e) {
+            return null;
         }
     }
 

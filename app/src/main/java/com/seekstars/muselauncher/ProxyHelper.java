@@ -1,6 +1,7 @@
 package com.seekstars.muselauncher;
 
 import android.content.Context;
+import android.util.Log;
 import androidx.webkit.ProxyConfig;
 import androidx.webkit.ProxyController;
 import androidx.webkit.WebViewFeature;
@@ -8,24 +9,41 @@ import androidx.webkit.WebViewFeature;
 import java.util.concurrent.Executor;
 
 /**
- * 按账号应用/清除 WebView 代理。
- * ProxyController 是 App 级全局开关，本应用同一时刻只有一个账号在前台，切换时应用对应代理即可。
- * proxy 为空表示清除覆盖，走系统网络。
+ * 按账号应用/清除 WebView 代理（fork 与上游 v1.7.1 合并版）。
  *
- * 优先级（ProxySelection 统一决策，apply/原生/autostart 共用）：
- * 本应用模式账号代理 > 全局代理 > 直连，账号核心失败绝不回退全局/直连；
- * VPN 模式单核心单端口，保持全局，账号代理忽略并记日志。
+ * 决策（fork，ProxySelection 统一）：本应用模式账号代理 > 全局代理 > 直连，
+ * 账号核心失败绝不回退全局/直连；VPN 模式单核心单端口，保持全局，
+ * 账号代理忽略并记日志。
  *
- * 隔离纪律：
- * 1. 任何账号的 WebView 被激活 / 加载前，优先通过 applyForAccount() 按该账号重设代理；
- * 2. 每次应用代理记录脱敏日志（账号 id + 协议/主机/端口，绝不含账密）。
+ * 落地分工：
+ * 1. 核心类链接（vless/vmess/ss/trojan/hysteria2/tuic/anytls/https、
+ *    带认证 http/socks5、订阅引用，以及一切全局代理）走内置 mihomo
+ *    核心本机口，fail-closed，绝不 addDirect()；
+ * 2. 账号的普通 http/https/socks5/socks4（无认证，认证类已归核心）
+ *    走上游的进程内 {@link LocalProxyRelay}：WebView 只连无认证本地
+ *    HTTP 转发口，获得 force 强制刷新、生效回调、resetActiveConnections
+ *    断僵死 Socket 与 407/连不通失败诊断；relay 起不来时退回直连规则
+ *    （保留 fork 旧行为的 addDirect()，见 proxyConfig）；
+ * 3. 直连清除 ProxyController 覆盖并清空 relay 上游。
+ *
+ * 隔离纪律：任何账号的 WebView 被激活/加载前，先 applyForAccount()
+ * 按该账号重设代理；日志只记账号 id + 脱敏协议/主机/端口，绝不含账密。
  */
 public class ProxyHelper {
 
     private static ProxyController controller;
     private static final Executor EXEC = Runnable::run;
-    /** 记录最近一次已下发给 ProxyController 的归一化值，避免 onResume 重复重置网络栈 */
+    /** 进程内共享的轻量转发代理实例（懒启动，仅普通代理使用） */
+    private static final LocalProxyRelay RELAY = new LocalProxyRelay();
+    static {
+        RELAY.setLogger(msg -> Log.w("MuseProxy", "relay: " + msg));
+    }
+    /** 最近一次决策的逻辑上游链接（applyExplicit 后为 null，强制下次重设） */
     private static String lastApplied;
+    /** 最近一次实际下发给 ProxyController 的地址（核心口/relay 口/直连规则/空串） */
+    private static String lastEffectiveProxy;
+    /** relay 当前上游（归一化普通代理），非 relay 路径时为 "" */
+    private static String lastRelayUpstream = "";
     /** 最近一次应用代理的账号 id（-1 表示未指定账号的通用调用） */
     private static long lastAppliedAccountId = -1;
 
@@ -46,21 +64,6 @@ public class ProxyHelper {
     }
 
     /**
-     * 把一条代理链接变成 WebView 能用的地址：无认证 http/socks 直连原样；
-     * 认证/https/vless/vmess 先桥接到内置核心，返回本机 mixed 口。
-     * 核心起不来也返回本机口（fail-closed，不悄悄直连泄漏）。
-     */
-    static String bridge(String proxy) {
-        // UI 路径：异步启动核心、立即返回本机口，绝不在主线程等核心
-        // （旧代码同步 ensure 最长阻塞主线程 4 秒）。失败进 AppLog/lastError。
-        String t = proxy == null ? "" : proxy.trim();
-        if (t.isEmpty()) return "";
-        if (!ProxyLink.needsCore(t)) return normalize(t);
-        ProxyCore.ensureAsync(t);
-        return ProxyCore.LOCAL_PROXY;
-    }
-
-    /**
      * 当前决策：账号优先/VPN 模式全局，见 ProxySelection。
      * VPN 已选但未授权/未运行也按 VPN 模式：单核心单端口，先起账号核心
      * 再起 VPN（或 onResume 重新 apply）会 flip-flop 打架；未授权时
@@ -69,8 +72,6 @@ public class ProxyHelper {
      * 直到 VPN 真停。
      */
     private static ProxySelection.Decision resolveCurrent(String accountProxy) {
-        // STARTING 也算 VPN 模式：scope 只在 TUN+hev 真起来后才落盘，
-        // 启动窗口里 apply 不能把单核心翻回账号链接
         boolean vpnMode = (store != null && store.isGlobalProxyVpn())
                 || GlobalProxyVpnService.isRunningOrStarting();
         return ProxySelection.resolve(accountProxy, globalProxy(), vpnMode);
@@ -90,6 +91,7 @@ public class ProxyHelper {
      * 原生网络（下载/更新/插件）该用的代理：与 apply 同一决策（账号优先，
      * VPN 模式全局）。用核心时后台线程阻塞等核心起来（15 秒超时），
      * 主线程只异步启动、立即返回；核心失败一律本机口，不回退全局/直连。
+     * 普通代理返回归一化原样（调用方可用 getLocalRelayUrlFor 复用 relay）。
      */
     public static String effectiveNativeProxy(String accountProxy) {
         ProxySelection.Decision d = resolveCurrent(accountProxy);
@@ -98,7 +100,6 @@ public class ProxyHelper {
             return normalize(d.link);
         }
         if (d.accountIgnoredForVpn) {
-            // 上层有 60 秒缓存，频率可控；保留便于排查账号代理为何没生效
             AppLog.log("Proxy", "native source=global vpn-mode account proxy ignored="
                     + sanitizeForLog(accountProxy));
         }
@@ -127,94 +128,191 @@ public class ProxyHelper {
     }
 
     public static void apply(String proxy) {
-        applyForAccount(-1L, proxy);
+        applyForAccount(-1L, proxy, false, null);
+    }
+
+    public static void apply(String proxy, boolean force, Runnable onApplied) {
+        applyForAccount(-1L, proxy, force, onApplied);
+    }
+
+    /** 按账号应用代理：先设代理，再由调用方加载/激活该账号的 WebView。 */
+    public static void applyForAccount(long accountId, String proxy) {
+        applyForAccount(accountId, proxy, false, null);
     }
 
     /**
-     * 按账号应用代理：先设代理，再由调用方加载/激活该账号的 WebView。
-     * 记一条脱敏日志（账号 id + 协议/主机/端口，绝不含账密）。
+     * 按账号应用代理（支持强制刷新网络栈与异步生效回调，上游 v1.7.1）。
+     *
+     * @param force     true 时绕过 dedup，断开 relay 旧连接并重新下发
+     *                  ProxyController（强制重连/网络切换恢复用）
+     * @param onApplied ProxyController 生效后触发的回调（可为 null）；
+     *                  不支持代理覆盖时也触发，避免调用方等不到加载时机
      */
-    public static void applyForAccount(long accountId, String proxy) {
-        if (!supportedOrLog()) return;
-        // 优先级：账号 > 全局 > 直连；VPN 模式保持全局（ProxySelection）
-        ProxySelection.Decision d = resolveCurrent(proxy);
-        String target;
-        if ("direct".equals(d.source)) {
-            target = "";
-        } else if (ProxySelection.usesCore(d, ProxyLink.needsCore(d.link))) {
-            // 先触发核心再 dedup：不同核心链接的 target 都是本机口，
-            // 顺序反了切账号/改链接时 ensureAsync 会被 dedup 吞掉
-            ProxyCore.ensureAsync(d.link);
-            target = ProxyCore.LOCAL_PROXY;
-        } else {
-            target = normalize(d.link);
+    public static void applyForAccount(long accountId, String proxy, boolean force,
+                                       Runnable onApplied) {
+        if (!supportedOrLog()) {
+            runSafe(onApplied);
+            return;
         }
-        // 同一代理目标切账号不重复下发：setProxyOverride 会重置网络栈，
-        // 8 个账号共用同一代理时每次切号都重设是切号慢的主因之一。
-        if (target.equals(lastApplied)) { lastAppliedAccountId = accountId; return; }
+        ProxySelection.Decision d = resolveCurrent(proxy);
+        applyDecision(accountId, d.link, d.source,
+                ProxySelection.usesCore(d, ProxyLink.needsCore(d.link)),
+                force, onApplied,
+                d.accountIgnoredForVpn
+                        ? " vpn-mode account proxy ignored=" + sanitizeForLog(proxy) : "");
+    }
+
+    /** 测活等场景临时应用指定代理，绕过账号/全局优先级。 */
+    public static void applyExplicit(String proxy) {
+        applyExplicit(proxy, false, null);
+    }
+
+    /** applyExplicit 的 force/回调版：回调在 ProxyController 生效后触发。 */
+    public static void applyExplicit(String proxy, boolean force, Runnable onApplied) {
+        if (!supportedOrLog()) {
+            runSafe(onApplied);
+            return;
+        }
+        String link = proxy == null ? "" : proxy.trim();
+        applyDecision(-1L, link, "explicit", ProxyLink.needsCore(link),
+                force, onApplied, "");
+        // explicit 不进 dedup 键：下次按账号应用强制重设
+        lastApplied = null;
+        lastAppliedAccountId = -1;
+    }
+
+    /**
+     * 把一条已决策链接落地到 ProxyController：核心类走 mihomo 本机口，
+     * 普通代理走 relay，直连清覆盖。先触发核心/relay 再 dedup：不同
+     * 核心链接的 target 都是本机口，顺序反了切账号/改链接时
+     * ensureAsync/setUpstream 会被 dedup 吞掉。
+     */
+    private static void applyDecision(long accountId, String link, String source,
+                                      boolean usesCore, boolean force,
+                                      Runnable onApplied, String logSuffix) {
         try {
             if (controller == null) controller = ProxyController.getInstance();
-            if (target.isEmpty()) {
-                controller.clearProxyOverride(EXEC, () -> {
-                });
+            if (link.isEmpty()) {
+                if (!force && "".equals(lastApplied) && "".equals(lastEffectiveProxy)) {
+                    lastAppliedAccountId = accountId;
+                    runSafe(onApplied);
+                    return;
+                }
+                if (RELAY.isRunning()) RELAY.setUpstream("", force);
+                lastRelayUpstream = "";
                 lastApplied = "";
-            } else {
-                ProxyConfig config = proxyConfig(target);
-                controller.setProxyOverride(config, EXEC, () -> {
-                });
-                lastApplied = target;
+                lastEffectiveProxy = "";
+                lastAppliedAccountId = accountId;
+                AppLog.log("Proxy", "apply id=" + accountId + " source=" + source
+                        + " proxy=(direct)" + (force ? " [force]" : "") + logSuffix);
+                controller.clearProxyOverride(EXEC, () -> runSafe(onApplied));
+                return;
             }
+
+            String effective;
+            boolean viaRelay = false;
+            if (usesCore) {
+                ProxyCore.ensureAsync(link);
+                if (RELAY.isRunning()) RELAY.setUpstream("", force);
+                lastRelayUpstream = "";
+                effective = ProxyCore.LOCAL_PROXY;
+            } else {
+                String target = normalize(link);
+                boolean relayReady = RELAY.start() && RELAY.setUpstream(target, force);
+                if (relayReady && RELAY.getLocalProxyUrl() != null) {
+                    effective = RELAY.getLocalProxyUrl();
+                    viaRelay = true;
+                    lastRelayUpstream = target;
+                } else {
+                    effective = target;
+                    lastRelayUpstream = "";
+                }
+            }
+
+            if (!force && link.equals(lastApplied) && effective.equals(lastEffectiveProxy)) {
+                lastAppliedAccountId = accountId;
+                runSafe(onApplied);
+                return;
+            }
+            lastApplied = link;
             lastAppliedAccountId = accountId;
             AppLog.log("Proxy", "apply id=" + accountId
-                    + " source=" + d.source
-                    + " upstream=" + sanitizeForLog(d.link)
-                    + " target=" + sanitizeForLog(target)
+                    + " source=" + source
+                    + " upstream=" + sanitizeForLog(link)
+                    + " target=" + sanitizeForLog(effective)
+                    + (viaRelay ? " via=relay" : "")
                     + " coreRunning=" + ProxyCore.isRunning()
-                    + (d.accountIgnoredForVpn
-                            ? " vpn-mode account proxy ignored=" + sanitizeForLog(proxy)
-                            : ""));
+                    + (force ? " [force]" : "") + logSuffix);
+            final String finalEffective = effective;
+            controller.setProxyOverride(proxyConfig(finalEffective), EXEC, () -> {
+                lastEffectiveProxy = finalEffective;
+                runSafe(onApplied);
+            });
         } catch (Exception e) {
             AppLog.log("Proxy", "apply failed id=" + accountId + " "
                     + e.getClass().getSimpleName());
-        }
-    }
-
-    /** 测活等场景临时应用指定代理，绕过全局代理。 */
-    public static void applyExplicit(String proxy) {
-        if (!supportedOrLog()) return;
-        String target = bridge(proxy);
-        try {
-            if (controller == null) controller = ProxyController.getInstance();
-            if (target.isEmpty()) {
-                controller.clearProxyOverride(EXEC, () -> {
-                });
-            } else {
-                controller.setProxyOverride(proxyConfig(target), EXEC, () -> {
-                });
-            }
-            lastApplied = null; // 下次按账号应用时强制重设
-            lastAppliedAccountId = -1;
-            AppLog.log("Proxy", "apply explicit upstream="
-                    + sanitizeForLog(proxy) + " target=" + sanitizeForLog(target)
-                    + " coreRunning=" + ProxyCore.isRunning());
-        } catch (Exception e) {
-            AppLog.log("Proxy", "apply explicit failed " + e.getClass().getSimpleName());
+            runSafe(onApplied);
         }
     }
 
     /**
-     * 核心本机口绝不带 addDirect()：那是「代理失败就直连」的回退，违背
-     * fail-closed，还可能直连挂几十秒掩盖核心未就绪。无认证直连代理
-     * （旧行为，目标不是本机核心口）保留 addDirect 不误伤。
+     * 核心本机口与 relay 本机口绝不带 addDirect()：那是「代理失败就
+     * 直连」的回退，违背 fail-closed。只有 relay 起不来时退回的
+     * 无认证直连规则保留 addDirect（fork 旧行为）。
      */
     private static ProxyConfig proxyConfig(String target) {
         ProxyConfig.Builder b = new ProxyConfig.Builder().addProxyRule(target);
-        if (allowsDirectFallback(target)) b.addDirect();
+        if (allowsDirectFallback(target) && !isRelayLocal(target)) b.addDirect();
         return b.build();
     }
 
     static boolean allowsDirectFallback(String target) {
         return target != null && !ProxyCore.LOCAL_PROXY.equals(target.trim());
+    }
+
+    private static boolean isRelayLocal(String target) {
+        String local = RELAY.getLocalProxyUrl();
+        return local != null && local.equals(target == null ? "" : target.trim());
+    }
+
+    /**
+     * 立即断开 relay 的全部活跃 Socket（5G/Wi-Fi/VPN 切换或手动强制
+     * 重连）。核心路径的连接由 mihomo 管理，不在此断开。
+     */
+    public static void resetActiveConnections() {
+        RELAY.resetConnections();
+    }
+
+    /** 最近一次 relay 失败原因（407 过期/连不通）；非 relay 路径返回 null。 */
+    public static LocalProxyRelay.RelayFailure getRecentRelayFailure(long maxAgeMs) {
+        if (lastRelayUpstream.isEmpty() || !RELAY.isRunning()) return null;
+        return RELAY.getLastFailure(maxAgeMs);
+    }
+
+    /** 供原生 HttpURLConnection（检查更新、下载）复用的 relay 地址；未启用时返回 null。 */
+    public static String getLocalRelayUrlFor(String proxyUrl) {
+        if (proxyUrl == null || proxyUrl.trim().isEmpty()) return null;
+        String normalized = normalize(proxyUrl.trim());
+        if (RELAY.isRunning() && normalized.equals(lastRelayUpstream)) {
+            return RELAY.getLocalProxyUrl();
+        }
+        return null;
+    }
+
+    /** 停止 relay 并清理状态（Activity 彻底退出时调用）。 */
+    public static void shutdownRelay() {
+        RELAY.stop();
+        lastRelayUpstream = "";
+        lastEffectiveProxy = null;
+        lastApplied = null;
+        lastAppliedAccountId = -1L;
+    }
+
+    /** 解析代理 URL 中的 [user, pass]，无凭证返回 null（供 WebView 407 兜底使用）。 */
+    public static String[] parseCredentials(String proxy) {
+        LocalProxyRelay.UpstreamSpec spec = LocalProxyRelay.UpstreamSpec.parse(proxy);
+        if (spec == null || !spec.hasCredentials()) return null;
+        return new String[]{spec.user, spec.pass == null ? "" : spec.pass};
     }
 
     /** 最近一次应用代理的账号 id（测试/日志用）。 */
@@ -227,7 +325,7 @@ public class ProxyHelper {
         if (proxy == null || proxy.trim().isEmpty()) return "(direct)";
         String p = proxy.trim();
         if (ProxyLink.needsCore(p)) return ProxyLink.redacted(p);
-        int at = p.indexOf('@');
+        int at = p.lastIndexOf('@');
         if (at < 0) return p;
         int scheme = p.indexOf("://");
         String head = scheme >= 0 ? p.substring(0, scheme + 3) : "";
@@ -239,9 +337,24 @@ public class ProxyHelper {
         String lower = p.toLowerCase();
         if (lower.startsWith("http://") || lower.startsWith("https://")
                 || lower.startsWith("socks5://") || lower.startsWith("socks4://")
-                || lower.startsWith("vless://") || lower.startsWith("vmess://")) {
+                || lower.startsWith("socks4a://") || lower.startsWith("socks://")
+                || lower.startsWith("vless://") || lower.startsWith("vmess://")
+                || lower.startsWith("ss://") || lower.startsWith("ssr://")
+                || lower.startsWith("trojan://") || lower.startsWith("hysteria://")
+                || lower.startsWith("hysteria2://") || lower.startsWith("hy2://")
+                || lower.startsWith("tuic://") || lower.startsWith("anytls://")
+                || lower.startsWith("sub://")) {
             return p;
         }
         return "http://" + p;
+    }
+
+    private static void runSafe(Runnable r) {
+        if (r != null) {
+            try {
+                r.run();
+            } catch (Exception ignored) {
+            }
+        }
     }
 }
