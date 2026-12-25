@@ -28,6 +28,17 @@ public class AutoApproveHelperTest {
         assertTrue(fg.contains("onMutations"));
         assertTrue(fg.contains("RE_APPROVAL_ARIA"));
         assertTrue(fg.contains("RE_RECORD_ARIA"));
+        assertTrue(fg.contains("2.7-launcher"));
+        assertTrue(fg.contains("RPC_TRANSPORT_WAKE_MS"));
+        assertTrue(fg.contains("ensureLiveConnection"));
+        assertTrue(fg.contains("pollRpcPeerApprovals"));
+        assertTrue(fg.contains("pending_approvals"));
+        assertTrue(fg.contains("allow_always"));
+        assertTrue(fg.contains("allow_once"));
+        assertTrue(fg.contains("receive\\s+files?\\s+(?:from|sent\\s+by)\\s+a\\s+contact"));
+        assertTrue(fg.contains("outgoing_media"));
+        assertTrue(fg.contains("'接受'"));
+        assertTrue(fg.contains("'接收'"));
         assertFalse(fg.contains("new Worker"));
         assertFalse(fg.contains("innerText"));
 

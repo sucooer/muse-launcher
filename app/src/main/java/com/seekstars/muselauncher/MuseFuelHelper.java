@@ -1,6 +1,9 @@
 package com.seekstars.muselauncher;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
+
+import java.util.List;
 
 /**
  * Muse 账号燃料桥接脚本 & 沙箱插件宿主 API（window.MusePluginHost）生成器。
@@ -14,8 +17,9 @@ import org.json.JSONObject;
  */
 public final class MuseFuelHelper {
 
-    public static final String FUEL_SCRIPT_VERSION = "1.2-fuel";
-    public static final String HOST_SHIM_VERSION = "1.1-host";
+    public static final String FUEL_SCRIPT_VERSION = "1.4-fuel";
+    public static final String HOST_SHIM_VERSION = "1.2-host";
+    public static final String SIDE_CHAT_NEW_URL = "https://muse.ai/thread/new";
 
     private MuseFuelHelper() {
     }
@@ -136,10 +140,11 @@ public final class MuseFuelHelper {
 
         sb.append("  function isVisible(el) {\n");
         sb.append("    if (!el || !el.isConnected || !el.getBoundingClientRect) return false;\n");
-        sb.append("    var r = el.getBoundingClientRect();\n");
-        sb.append("    if (!r || r.width < 4 || r.height < 4) return false;\n");
         sb.append("    var st = window.getComputedStyle ? window.getComputedStyle(el) : null;\n");
         sb.append("    if (st && (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0)) return false;\n");
+        sb.append("    if (document.visibilityState === 'hidden') return true;\n");
+        sb.append("    var r = el.getBoundingClientRect();\n");
+        sb.append("    if (!r || r.width < 4 || r.height < 4) return false;\n");
         sb.append("    return true;\n");
         sb.append("  }\n\n");
 
@@ -453,6 +458,24 @@ public final class MuseFuelHelper {
         sb.append("    });\n");
         sb.append("  }\n\n");
 
+        sb.append("  function isSideChatPath(p) {\n");
+        sb.append("    return /^\\/thread\\/[^/]+/i.test(String(p || ''));\n");
+        sb.append("  }\n");
+        sb.append("  function isNewSideChatDraft(p) {\n");
+        sb.append("    return /^\\/thread\\/new\\/?$/i.test(String(p || ''));\n");
+        sb.append("  }\n\n");
+
+        sb.append("  function startNewSideChat() {\n");
+        sb.append("    cancelActive();\n");
+        sb.append("    var p = (window.location && window.location.pathname) || '/';\n");
+        sb.append("    if (isNewSideChatDraft(p)) {\n");
+        sb.append("      var existing = collectMuseLogItems();\n");
+        sb.append("      if (!existing || existing.length === 0) return 'stay';\n");
+        sb.append("    }\n");
+        sb.append("    window.location.href = '").append(SIDE_CHAT_NEW_URL).append("';\n");
+        sb.append("    return 'navigated';\n");
+        sb.append("  }\n\n");
+
         sb.append("  function startNewChat() {\n");
         sb.append("    cancelActive();\n");
         sb.append("    var links = document.querySelectorAll('a, button, [role=\"button\"]');\n");
@@ -471,7 +494,7 @@ public final class MuseFuelHelper {
         sb.append("    return 'stay';\n");
         sb.append("  }\n\n");
 
-        sb.append("  function sendPrompt(requestId, promptText, stopMarker) {\n");
+        sb.append("  function sendPrompt(requestId, promptText, stopMarker, requireSideChat) {\n");
         sb.append("    cancelActive();\n");
         sb.append("    wrapNetworkOnce();\n");
         sb.append("    var cleanPrompt = String(promptText || '').trim();\n");
@@ -486,6 +509,7 @@ public final class MuseFuelHelper {
         sb.append("      id: requestId,\n");
         sb.append("      prompt: cleanPrompt,\n");
         sb.append("      stopMarker: String(stopMarker || ''),\n");
+        sb.append("      requireSideChat: !!requireSideChat,\n");
         sb.append("      sentCompact: sentCompact,\n");
         sb.append("      fingerprint: fp,\n");
         sb.append("      startedAt: Date.now(),\n");
@@ -583,6 +607,24 @@ public final class MuseFuelHelper {
 
         sb.append("    function trySubmit() {\n");
         sb.append("      if (activeReq !== req) return;\n");
+        sb.append("      if (req.requireSideChat) {\n");
+        sb.append("        var curPath = (window.location && window.location.pathname) || '/';\n");
+        sb.append("        if (!isSideChatPath(curPath)) {\n");
+        sb.append("          if (isLikelyLoginWall()) {\n");
+        sb.append("            cancelActive();\n");
+        sb.append("            emit({ type: 'error', requestId: req.id, code: 'NOT_LOGGED_IN', message: 'Please sign in to Muse account first', debug: diagnose() });\n");
+        sb.append("            return;\n");
+        sb.append("          }\n");
+        sb.append("          waitAttempts++;\n");
+        sb.append("          if (waitAttempts < 10) {\n");
+        sb.append("            req.retryTimer = setTimeout(trySubmit, 250);\n");
+        sb.append("            return;\n");
+        sb.append("          }\n");
+        sb.append("          cancelActive();\n");
+        sb.append("          emit({ type: 'error', requestId: req.id, code: 'NOT_IN_SIDE_CHAT', message: 'Refused to send in main chat; side chat (/thread/...) required', debug: diagnose() });\n");
+        sb.append("          return;\n");
+        sb.append("        }\n");
+        sb.append("      }\n");
         sb.append("      var composer = findComposer();\n");
         sb.append("      if (!composer) {\n");
         sb.append("        if (isLikelyLoginWall()) {\n");
@@ -643,6 +685,8 @@ public final class MuseFuelHelper {
         sb.append("    version: VERSION,\n");
         sb.append("    sendPrompt: sendPrompt,\n");
         sb.append("    startNewChat: startNewChat,\n");
+        sb.append("    startNewSideChat: startNewSideChat,\n");
+        sb.append("    isSideChat: function() { return isSideChatPath((window.location && window.location.pathname) || '/'); },\n");
         sb.append("    cancel: cancelActive,\n");
         sb.append("    stop: cancelActive,\n");
         sb.append("    diagnose: diagnose\n");
@@ -656,13 +700,18 @@ public final class MuseFuelHelper {
     }
 
     public static String buildFuelSendCall(String requestId, String promptText) {
-        return buildFuelSendCall(requestId, promptText, "");
+        return buildFuelSendCall(requestId, promptText, "", false);
     }
 
     public static String buildFuelSendCall(String requestId, String promptText, String stopMarker) {
+        return buildFuelSendCall(requestId, promptText, stopMarker, false);
+    }
+
+    public static String buildFuelSendCall(String requestId, String promptText, String stopMarker, boolean requireSideChat) {
         return ";(function(){try{if(window.__museFuelBridge)window.__museFuelBridge.sendPrompt("
                 + JSONObject.quote(requestId) + "," + JSONObject.quote(promptText)
                 + "," + JSONObject.quote(stopMarker == null ? "" : stopMarker)
+                + "," + (requireSideChat ? "true" : "false")
                 + ");}catch(e){if(window.MuseFuelNative)window.MuseFuelNative.onFuelEvent("
                 + "JSON.stringify({type:'error',requestId:" + JSONObject.quote(requestId)
                 + ",code:'JS_ERR',message:String(e)}));}})();";
@@ -670,6 +719,10 @@ public final class MuseFuelHelper {
 
     public static String buildFuelNewChatCall() {
         return ";(function(){try{return window.__museFuelBridge?window.__museFuelBridge.startNewChat():'missing';}catch(e){return 'err:'+e;}})();";
+    }
+
+    public static String buildFuelNewSideChatCall() {
+        return ";(function(){try{return window.__museFuelBridge?window.__museFuelBridge.startNewSideChat():'missing';}catch(e){return 'err:'+e;}})();";
     }
 
     /**
@@ -720,7 +773,7 @@ public final class MuseFuelHelper {
         sb.append("      var p2 = pending[msg.requestId];\n");
         sb.append("      if (p2) {\n");
         sb.append("        delete pending[msg.requestId];\n");
-        sb.append("        p2.resolve({ text: msg.text || '', fuelMode: msg.fuelMode || 'live', durationMs: msg.durationMs || 0, truncated: !!msg.truncated });\n");
+        sb.append("        p2.resolve({ text: msg.text || '', accountId: msg.accountId || p2.accountId || -1, fuelMode: msg.fuelMode || 'live', durationMs: msg.durationMs || 0, truncated: !!msg.truncated });\n");
         sb.append("      }\n");
         sb.append("      emitEvent('fuelDone', msg);\n");
         sb.append("      return;\n");
@@ -783,13 +836,16 @@ public final class MuseFuelHelper {
         sb.append("    },\n");
         sb.append("    sendTurn: function(prompt, opts) {\n");
         sb.append("      opts = opts || {};\n");
+        sb.append("      if (opts.accountId && Number(opts.accountId) > 0 && host.textChannel && host.textChannel.isSupported()) {\n");
+        sb.append("        return host.textChannel.send(Number(opts.accountId), prompt, opts);\n");
+        sb.append("      }\n");
         sb.append("      var nb = nativeBridge();\n");
         sb.append("      if (!nb || typeof nb.sendTurn !== 'function') {\n");
         sb.append("        return Promise.reject(new Error('Native host bridge unavailable'));\n");
         sb.append("      }\n");
         sb.append("      var reqId = 'req_' + (seq++) + '_' + Date.now();\n");
-        sb.append("      return new Promise(function(resolve, reject) {\n");
-        sb.append("        pending[reqId] = { resolve: resolve, reject: reject, onChunk: opts.onChunk || null };\n");
+        sb.append("      var prom = new Promise(function(resolve, reject) {\n");
+        sb.append("        pending[reqId] = { resolve: resolve, reject: reject, onChunk: opts.onChunk || null, accountId: -1 };\n");
         sb.append("        try {\n");
         sb.append("          if (typeof nb.sendTurnWithMarker === 'function') {\n");
         sb.append("            nb.sendTurnWithMarker(reqId, String(prompt || ''), !!opts.newChat, String(opts.stopMarker || ''));\n");
@@ -801,6 +857,85 @@ public final class MuseFuelHelper {
         sb.append("          reject(e);\n");
         sb.append("        }\n");
         sb.append("      });\n");
+        sb.append("      prom.requestId = reqId;\n");
+        sb.append("      return prom;\n");
+        sb.append("    },\n");
+        sb.append("    textChannel: {\n");
+        sb.append("      isSupported: function() {\n");
+        sb.append("        var nb = nativeBridge();\n");
+        sb.append("        return !!(nb && typeof nb.sendTurnToAccount === 'function' && typeof nb.listTextChannelAccountsJson === 'function');\n");
+        sb.append("      },\n");
+        sb.append("      listAccounts: function() {\n");
+        sb.append("        var nb = nativeBridge();\n");
+        sb.append("        if (!nb || typeof nb.listTextChannelAccountsJson !== 'function') return [];\n");
+        sb.append("        try { return JSON.parse(nb.listTextChannelAccountsJson()) || []; } catch (e) { return []; }\n");
+        sb.append("      },\n");
+        sb.append("      warmUp: function(accountIds) {\n");
+        sb.append("        var nb = nativeBridge();\n");
+        sb.append("        if (!nb || typeof nb.warmUpTextChannel !== 'function') return Promise.resolve({ ok: false, count: 0 });\n");
+        sb.append("        var list = Array.isArray(accountIds) ? accountIds.map(Number).filter(function(x){ return x > 0; }) : [];\n");
+        sb.append("        try {\n");
+        sb.append("          var raw = nb.warmUpTextChannel(JSON.stringify(list));\n");
+        sb.append("          return Promise.resolve(JSON.parse(raw || '{\"ok\":true,\"count\":0}'));\n");
+        sb.append("        } catch (e) { return Promise.reject(e); }\n");
+        sb.append("      },\n");
+        sb.append("      send: function(accountId, prompt, opts) {\n");
+        sb.append("        opts = opts || {};\n");
+        sb.append("        var nb = nativeBridge();\n");
+        sb.append("        var accId = Number(accountId);\n");
+        sb.append("        if (!nb || typeof nb.sendTurnToAccount !== 'function') {\n");
+        sb.append("          return Promise.reject(new Error('Multi-account text channel unavailable'));\n");
+        sb.append("        }\n");
+        sb.append("        if (!(accId > 0)) {\n");
+        sb.append("          return Promise.reject(new Error('Invalid accountId'));\n");
+        sb.append("        }\n");
+        sb.append("        var reqId = 'tc_' + accId + '_' + (seq++) + '_' + Date.now();\n");
+        sb.append("        var prom = new Promise(function(resolve, reject) {\n");
+        sb.append("          pending[reqId] = { resolve: resolve, reject: reject, onChunk: opts.onChunk || null, accountId: accId };\n");
+        sb.append("          try {\n");
+        sb.append("            nb.sendTurnToAccount(reqId, accId, String(prompt || ''), !!opts.newChat, String(opts.stopMarker || ''));\n");
+        sb.append("          } catch (e) {\n");
+        sb.append("            delete pending[reqId];\n");
+        sb.append("            reject(e);\n");
+        sb.append("          }\n");
+        sb.append("        });\n");
+        sb.append("        prom.requestId = reqId;\n");
+        sb.append("        return prom;\n");
+        sb.append("      },\n");
+        sb.append("      cancel: function(requestId) {\n");
+        sb.append("        var nb = nativeBridge();\n");
+        sb.append("        if (nb && typeof nb.cancelTextChannelRequest === 'function' && requestId) {\n");
+        sb.append("          nb.cancelTextChannelRequest(String(requestId));\n");
+        sb.append("        }\n");
+        sb.append("        var p = requestId ? pending[requestId] : null;\n");
+        sb.append("        if (p) {\n");
+        sb.append("          delete pending[requestId];\n");
+        sb.append("          var err = new Error('Cancelled'); err.code = 'CANCELLED'; p.reject(err);\n");
+        sb.append("        }\n");
+        sb.append("      },\n");
+        sb.append("      cancelAccount: function(accountId) {\n");
+        sb.append("        var accId = Number(accountId);\n");
+        sb.append("        var nb = nativeBridge();\n");
+        sb.append("        if (nb && typeof nb.cancelTextChannelAccount === 'function' && accId > 0) {\n");
+        sb.append("          nb.cancelTextChannelAccount(accId);\n");
+        sb.append("        }\n");
+        sb.append("        Object.keys(pending).forEach(function(k){\n");
+        sb.append("          var p = pending[k];\n");
+        sb.append("          if (p && p.accountId === accId) {\n");
+        sb.append("            delete pending[k];\n");
+        sb.append("            var err = new Error('Cancelled'); err.code = 'CANCELLED'; p.reject(err);\n");
+        sb.append("          }\n");
+        sb.append("        });\n");
+        sb.append("      },\n");
+        sb.append("      release: function() {\n");
+        sb.append("        var nb = nativeBridge();\n");
+        sb.append("        if (nb && typeof nb.releaseTextChannel === 'function') nb.releaseTextChannel();\n");
+        sb.append("      },\n");
+        sb.append("      peek: function(accountId) {\n");
+        sb.append("        var accId = Number(accountId);\n");
+        sb.append("        var nb = nativeBridge();\n");
+        sb.append("        if (nb && typeof nb.peekAccountChat === 'function' && accId > 0) nb.peekAccountChat(accId);\n");
+        sb.append("      }\n");
         sb.append("    },\n");
         sb.append("    cancelTurn: function() {\n");
         sb.append("      var nb = nativeBridge();\n");
@@ -882,6 +1017,30 @@ public final class MuseFuelHelper {
     public static String buildDispatchToPluginScript(String eventJson) {
         return ";(function(){try{if(window.__MuseHostReceive)window.__MuseHostReceive("
                 + JSONObject.quote(eventJson) + ");}catch(e){}})();";
+    }
+
+    /**
+     * 生成供纯文字快速通道暴露的安全账号元信息 JSON（严禁包含 Cookie / 代理 / 凭据 / 休眠账号）。
+     */
+    public static String buildTextChannelAccountsJson(List<Account> accounts, long currentId, long defaultFuelId) {
+        JSONArray arr = new JSONArray();
+        if (accounts != null) {
+            for (Account a : accounts) {
+                if (a == null || a.hibernated || a.id <= 0L) continue;
+                JSONObject o = new JSONObject();
+                try {
+                    o.put("id", a.id);
+                    o.put("name", a.name != null ? a.name : ("Account " + a.id));
+                    o.put("avatar", a.avatar != null ? a.avatar : "m");
+                    o.put("logged", a.logged);
+                    o.put("isCurrent", a.id == currentId);
+                    o.put("isDefaultFuel", a.id == defaultFuelId);
+                    arr.put(o);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return arr.toString();
     }
 
     /**

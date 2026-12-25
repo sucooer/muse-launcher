@@ -5,6 +5,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 按账号 id 保存重资源的注册表（WebView 等），带 LRU 容量上限：
@@ -60,14 +61,28 @@ public class LruAccountRegistry<T> {
      * 从最久未用的开始返回应驱逐的 id。返回列表永远不包含 id 本身。
      */
     public List<Long> touchAndEvict(long id, T value) {
+        return touchAndEvict(id, value, null);
+    }
+
+    /**
+     * 放入（或刷新）id 对应的资源并标记为最近使用；若总量超出 maxAlive，
+     * 从最久未用的非受保护项开始返回应驱逐的 id。受保护项（如当前激活工作组成员）和 id 本身绝不会被驱逐。
+     */
+    public List<Long> touchAndEvict(long id, T value, Set<Long> protectedIds) {
         map.put(id, value); // accessOrder=true：put 同时刷新为最新
         List<Long> evict = new ArrayList<>();
-        while (map.size() > maxAlive) {
-            Long eldest = map.keySet().iterator().next();
-            if (eldest == null) break;
-            if (eldest == id) break; // 理论不可达（刚 put 的 id 最新），防御性保护
-            evict.add(eldest);
-            map.remove(eldest);
+        if (map.size() <= maxAlive) return evict;
+        List<Long> candidates = new ArrayList<>();
+        for (Long key : map.keySet()) {
+            if (key == null || key == id) continue;
+            if (protectedIds != null && protectedIds.contains(key)) continue;
+            candidates.add(key);
+        }
+        int excess = map.size() - maxAlive;
+        for (int i = 0; i < candidates.size() && evict.size() < excess; i++) {
+            Long key = candidates.get(i);
+            evict.add(key);
+            map.remove(key);
         }
         return evict;
     }

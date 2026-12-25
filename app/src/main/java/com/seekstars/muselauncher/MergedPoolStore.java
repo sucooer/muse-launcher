@@ -58,6 +58,19 @@ public final class MergedPoolStore {
     public static final String QUOTA_ACTION_SILENT_SWITCH_BALANCE = "switch_balance";
     public static final String QUOTA_ACTION_ALL_EXHAUSTED = "all_exhausted";
 
+    public static final String NETWORK_STATUS_NONE = "";
+    public static final String NETWORK_STATUS_PROVISIONING = "provisioning";
+    public static final String NETWORK_STATUS_READY = "ready";
+    public static final String NETWORK_STATUS_PARTIAL = "partial";
+    public static final String NETWORK_STATUS_FAILED = "failed";
+
+    public static final String PEER_STATE_NONE = "";
+    public static final String PEER_STATE_HUB = "hub";
+    public static final String PEER_STATE_PAIRING = "pairing";
+    public static final String PEER_STATE_GRANTING = "granting";
+    public static final String PEER_STATE_READY = "ready";
+    public static final String PEER_STATE_FAILED = "failed";
+
     private static final SecureRandom RNG = new SecureRandom();
     private static final char[] HEX = "0123456789abcdef".toCharArray();
 
@@ -78,6 +91,13 @@ public final class MergedPoolStore {
         public String usageLabel = "";
         public String topupLabel = "";
         public long quotaCheckedAtMs;
+        /** Muse 互联成员句柄（如 alpaca_impala_1943）与角色展示名（如 Rio）。 */
+        public String networkHandle = "";
+        public String networkDisplayName = "";
+        /** Muse 互联配网状态："" / hub / pairing / granting / ready / failed。 */
+        public String networkPeerState = "";
+        public String networkError = "";
+        public long networkUpdatedAtMs;
     }
 
     public static final class MergedPoolThread {
@@ -133,6 +153,10 @@ public final class MergedPoolStore {
         public boolean heavyMediaSticky;
         public boolean autoHandoffOnQuota = true;
         public int quotaPolicyVersion = CURRENT_QUOTA_POLICY_VERSION;
+        /** 是否启用 Muse 互联自动组网（星型拓扑：hubAccountId ↔ 其余子号，子号全量永久互信）。 */
+        public boolean networkEnabled;
+        public long hubAccountId;
+        public String networkStatus = "";
         /** 当组内所有账号周额均用完后，用户确认「开始消耗余额」的有效截止时间（至最早周额重置时自动复原）。 */
         public long balanceApprovedUntilResetMs;
         public long createdAtMs;
@@ -357,10 +381,15 @@ public final class MergedPoolStore {
     }
 
     public MergedAccountPool createPool(String name, Collection<Long> memberAccountIds) throws IOException {
-        return createPool(name, memberAccountIds, System.currentTimeMillis());
+        return createPool(name, memberAccountIds, false, System.currentTimeMillis());
     }
 
     public MergedAccountPool createPool(String name, Collection<Long> memberAccountIds, long nowMs) throws IOException {
+        return createPool(name, memberAccountIds, false, nowMs);
+    }
+
+    public MergedAccountPool createPool(String name, Collection<Long> memberAccountIds,
+                                        boolean networkEnabled, long nowMs) throws IOException {
         List<Long> ids = normalizeMemberIds(memberAccountIds);
         if (ids.size() < 2) throw new IllegalArgumentException("合并账号池至少需要选择 2 个账号");
         String cleanName = (name == null || name.trim().isEmpty()) ? "合并工作组" : name.trim();
@@ -382,15 +411,153 @@ public final class MergedPoolStore {
             pool.heavyMediaSticky = false;
             pool.autoHandoffOnQuota = true;
             pool.quotaPolicyVersion = CURRENT_QUOTA_POLICY_VERSION;
+            pool.networkEnabled = networkEnabled;
+            pool.hubAccountId = ids.get(0);
+            pool.networkStatus = networkEnabled ? NETWORK_STATUS_PROVISIONING : NETWORK_STATUS_NONE;
             pool.balanceApprovedUntilResetMs = 0L;
             pool.createdAtMs = nowMs;
             pool.updatedAtMs = nowMs;
-            for (Long id : ids) pool.memberStats.put(String.valueOf(id), new PoolMemberStats());
+            for (Long id : ids) {
+                PoolMemberStats st = new PoolMemberStats();
+                if (networkEnabled && id.longValue() == pool.hubAccountId) {
+                    st.networkPeerState = PEER_STATE_HUB;
+                }
+                pool.memberStats.put(String.valueOf(id), st);
+            }
 
             pools.add(pool);
             activePoolId = pool.id;
             saveNoLock();
             return clonePool(pool);
+        }
+    }
+
+    public static long resolveHubAccountId(MergedAccountPool pool) {
+        if (pool == null || pool.memberAccountIds == null || pool.memberAccountIds.isEmpty()) return 0L;
+        if (pool.hubAccountId > 0L && pool.memberAccountIds.contains(pool.hubAccountId)) {
+            return pool.hubAccountId;
+        }
+        return pool.memberAccountIds.get(0);
+    }
+
+    public static int countReadyNetworkPeers(MergedAccountPool pool) {
+        if (pool == null || pool.memberAccountIds == null || pool.memberAccountIds.isEmpty()) return 0;
+        long hubId = resolveHubAccountId(pool);
+        int ready = 0;
+        for (Long id : pool.memberAccountIds) {
+            if (id == null) continue;
+            if (id == hubId) {
+                ready++;
+                continue;
+            }
+            PoolMemberStats st = pool.memberStats.get(String.valueOf(id));
+            if (st != null && PEER_STATE_READY.equals(st.networkPeerState)) {
+                ready++;
+            }
+        }
+        return ready;
+    }
+
+    public boolean setPoolNetworkConfig(String poolId, boolean enabled, long hubAccountId, String status) {
+        if (poolId == null || poolId.isEmpty()) return false;
+        synchronized (gate) {
+            MergedAccountPool pool = findPoolRawNoLock(poolId);
+            if (pool == null) return false;
+            pool.networkEnabled = enabled;
+            if (hubAccountId > 0L && pool.memberAccountIds.contains(hubAccountId)) {
+                pool.hubAccountId = hubAccountId;
+            } else if (!pool.memberAccountIds.isEmpty() && !pool.memberAccountIds.contains(pool.hubAccountId)) {
+                pool.hubAccountId = pool.memberAccountIds.get(0);
+            }
+            if (status != null) {
+                pool.networkStatus = status;
+            } else if (!enabled) {
+                pool.networkStatus = NETWORK_STATUS_NONE;
+            }
+            long effHub = resolveHubAccountId(pool);
+            if (enabled && effHub > 0L) {
+                PoolMemberStats hst = pool.memberStats.get(String.valueOf(effHub));
+                if (hst == null) {
+                    hst = new PoolMemberStats();
+                    pool.memberStats.put(String.valueOf(effHub), hst);
+                }
+                hst.networkPeerState = PEER_STATE_HUB;
+            }
+            pool.updatedAtMs = System.currentTimeMillis();
+            saveQuietNoLock();
+            return true;
+        }
+    }
+
+    public boolean updateMemberNetworkState(String poolId, long accountId, String handle, String displayName,
+                                            String peerState, String error, long nowMs) {
+        if (poolId == null || poolId.isEmpty() || accountId <= 0L) return false;
+        synchronized (gate) {
+            MergedAccountPool pool = findPoolRawNoLock(poolId);
+            if (pool == null || !pool.memberAccountIds.contains(accountId)) return false;
+            String key = String.valueOf(accountId);
+            PoolMemberStats st = pool.memberStats.get(key);
+            if (st == null) {
+                st = new PoolMemberStats();
+                pool.memberStats.put(key, st);
+            }
+            if (handle != null && !handle.trim().isEmpty()) {
+                st.networkHandle = handle.trim();
+            }
+            if (displayName != null && !displayName.trim().isEmpty()) {
+                st.networkDisplayName = displayName.trim();
+            }
+            if (peerState != null) {
+                st.networkPeerState = peerState;
+            }
+            if (error != null) {
+                st.networkError = error;
+            }
+            st.networkUpdatedAtMs = nowMs > 0L ? nowMs : System.currentTimeMillis();
+            pool.updatedAtMs = st.networkUpdatedAtMs;
+            saveQuietNoLock();
+            return true;
+        }
+    }
+
+    public String recomputePoolNetworkStatus(String poolId) {
+        if (poolId == null || poolId.isEmpty()) return NETWORK_STATUS_NONE;
+        synchronized (gate) {
+            MergedAccountPool pool = findPoolRawNoLock(poolId);
+            if (pool == null) return NETWORK_STATUS_NONE;
+            if (!pool.networkEnabled) {
+                pool.networkStatus = NETWORK_STATUS_NONE;
+                saveQuietNoLock();
+                return pool.networkStatus;
+            }
+            long hubId = resolveHubAccountId(pool);
+            int workers = 0;
+            int readyWorkers = 0;
+            int failedWorkers = 0;
+            int busyWorkers = 0;
+            for (Long id : pool.memberAccountIds) {
+                if (id == null || id == hubId) continue;
+                workers++;
+                PoolMemberStats st = pool.memberStats.get(String.valueOf(id));
+                String ps = st != null && st.networkPeerState != null ? st.networkPeerState : "";
+                if (PEER_STATE_READY.equals(ps)) readyWorkers++;
+                else if (PEER_STATE_FAILED.equals(ps)) failedWorkers++;
+                else if (PEER_STATE_PAIRING.equals(ps) || PEER_STATE_GRANTING.equals(ps)) busyWorkers++;
+            }
+            if (workers == 0 || readyWorkers == workers) {
+                pool.networkStatus = NETWORK_STATUS_READY;
+            } else if (busyWorkers > 0) {
+                pool.networkStatus = NETWORK_STATUS_PROVISIONING;
+            } else if (readyWorkers > 0) {
+                pool.networkStatus = NETWORK_STATUS_PARTIAL;
+            } else if (failedWorkers > 0) {
+                pool.networkStatus = NETWORK_STATUS_FAILED;
+            } else {
+                pool.networkStatus = NETWORK_STATUS_PARTIAL;
+            }
+            pool.updatedAtMs = System.currentTimeMillis();
+            saveQuietNoLock();
+            return pool.networkStatus;
         }
     }
 
@@ -450,6 +617,18 @@ public final class MergedPoolStore {
             }
             for (Long rem : removed) pool.memberStats.remove(String.valueOf(rem));
             if (!ids.contains(pool.activeAccountId)) pool.activeAccountId = ids.get(0);
+            if (!ids.contains(pool.hubAccountId)) {
+                pool.hubAccountId = ids.get(0);
+                if (pool.networkEnabled) {
+                    for (Long id : ids) {
+                        PoolMemberStats st = pool.memberStats.get(String.valueOf(id));
+                        if (st != null) {
+                            st.networkPeerState = (id == pool.hubAccountId) ? PEER_STATE_HUB : PEER_STATE_NONE;
+                            st.networkError = "";
+                        }
+                    }
+                }
+            }
             pool.updatedAtMs = nowMs;
             saveNoLock();
             return new PoolUpdateResult(clonePool(pool), removed, orphaned);
@@ -1613,6 +1792,9 @@ public final class MergedPoolStore {
                     p.autoHandoffOnQuota = po.optBoolean("autoHandoffOnQuota", true);
                 }
                 p.balanceApprovedUntilResetMs = po.optLong("balanceApprovedUntilResetMs", 0L);
+                p.networkEnabled = po.optBoolean("networkEnabled", false);
+                p.hubAccountId = po.optLong("hubAccountId", 0L);
+                p.networkStatus = po.optString("networkStatus", "");
                 p.createdAtMs = po.optLong("createdAtMs", 0L);
                 p.updatedAtMs = po.optLong("updatedAtMs", 0L);
 
@@ -1643,6 +1825,11 @@ public final class MergedPoolStore {
                         st.usageLabel = so.optString("usageLabel", "");
                         st.topupLabel = so.optString("topupLabel", "");
                         st.quotaCheckedAtMs = so.optLong("quotaCheckedAtMs", 0L);
+                        st.networkHandle = so.optString("networkHandle", "");
+                        st.networkDisplayName = so.optString("networkDisplayName", "");
+                        st.networkPeerState = so.optString("networkPeerState", "");
+                        st.networkError = so.optString("networkError", "");
+                        st.networkUpdatedAtMs = so.optLong("networkUpdatedAtMs", 0L);
                         p.memberStats.put(k, st);
                     }
                 }
@@ -1715,6 +1902,9 @@ public final class MergedPoolStore {
                 po.put("heavyMediaSticky", p.heavyMediaSticky);
                 po.put("autoHandoffOnQuota", p.autoHandoffOnQuota);
                 po.put("quotaPolicyVersion", p.quotaPolicyVersion);
+                po.put("networkEnabled", p.networkEnabled);
+                po.put("hubAccountId", p.hubAccountId);
+                po.put("networkStatus", p.networkStatus == null ? "" : p.networkStatus);
                 po.put("balanceApprovedUntilResetMs", p.balanceApprovedUntilResetMs);
                 po.put("createdAtMs", p.createdAtMs);
                 po.put("updatedAtMs", p.updatedAtMs);
@@ -1734,6 +1924,11 @@ public final class MergedPoolStore {
                     so.put("usageLabel", en.getValue().usageLabel == null ? "" : en.getValue().usageLabel);
                     so.put("topupLabel", en.getValue().topupLabel == null ? "" : en.getValue().topupLabel);
                     so.put("quotaCheckedAtMs", en.getValue().quotaCheckedAtMs);
+                    so.put("networkHandle", en.getValue().networkHandle == null ? "" : en.getValue().networkHandle);
+                    so.put("networkDisplayName", en.getValue().networkDisplayName == null ? "" : en.getValue().networkDisplayName);
+                    so.put("networkPeerState", en.getValue().networkPeerState == null ? "" : en.getValue().networkPeerState);
+                    so.put("networkError", en.getValue().networkError == null ? "" : en.getValue().networkError);
+                    so.put("networkUpdatedAtMs", en.getValue().networkUpdatedAtMs);
                     statsObj.put(en.getKey(), so);
                 }
                 po.put("memberStats", statsObj);
@@ -1989,6 +2184,9 @@ public final class MergedPoolStore {
         c.heavyMediaSticky = p.heavyMediaSticky;
         c.autoHandoffOnQuota = p.autoHandoffOnQuota;
         c.quotaPolicyVersion = p.quotaPolicyVersion;
+        c.networkEnabled = p.networkEnabled;
+        c.hubAccountId = p.hubAccountId;
+        c.networkStatus = p.networkStatus == null ? "" : p.networkStatus;
         c.balanceApprovedUntilResetMs = p.balanceApprovedUntilResetMs;
         c.createdAtMs = p.createdAtMs;
         c.updatedAtMs = p.updatedAtMs;
@@ -2006,6 +2204,11 @@ public final class MergedPoolStore {
             st.usageLabel = en.getValue().usageLabel == null ? "" : en.getValue().usageLabel;
             st.topupLabel = en.getValue().topupLabel == null ? "" : en.getValue().topupLabel;
             st.quotaCheckedAtMs = en.getValue().quotaCheckedAtMs;
+            st.networkHandle = en.getValue().networkHandle == null ? "" : en.getValue().networkHandle;
+            st.networkDisplayName = en.getValue().networkDisplayName == null ? "" : en.getValue().networkDisplayName;
+            st.networkPeerState = en.getValue().networkPeerState == null ? "" : en.getValue().networkPeerState;
+            st.networkError = en.getValue().networkError == null ? "" : en.getValue().networkError;
+            st.networkUpdatedAtMs = en.getValue().networkUpdatedAtMs;
             c.memberStats.put(en.getKey(), st);
         }
         for (MergedPoolThread t : p.threads) c.threads.add(cloneThread(t));

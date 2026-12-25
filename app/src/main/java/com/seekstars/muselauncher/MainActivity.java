@@ -81,6 +81,8 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
@@ -88,6 +90,7 @@ import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageButton;
 import android.widget.ImageView;
+import android.widget.Spinner;
 import android.widget.LinearLayout;
 import android.widget.PopupWindow;
 import android.widget.ProgressBar;
@@ -135,6 +138,9 @@ import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
@@ -162,6 +168,7 @@ public class MainActivity extends AppCompatActivity {
     private static final int REQ_SHARED_EXPORT_ZIP = 10005;
     private static final int REQ_SHARED_IMPORT_ZIP = 10006;
     private static final int REQ_PLUGIN_MIC = 10007;
+    private static final int REQ_POST_NOTIFICATIONS = 10008;
     private static final long SHARED_FEED_ARM_MS = 45_000L;
     private static final String PLUGIN_SANDBOX_PROFILE = "plugin_sandbox";
     private static final long MIN_SPLASH_MS = 500;
@@ -274,6 +281,12 @@ public class MainActivity extends AppCompatActivity {
     private TextView updateVersionSub;
     private final TaskBoardStore taskBoard = new TaskBoardStore();
     private boolean taskBoardEnabled;
+    private boolean systemNotificationsEnabled;
+    private String notifyIntentToken = "";
+    private final NotificationProbeHelper.NotificationThrottle notifyThrottle =
+            new NotificationProbeHelper.NotificationThrottle();
+    private final Map<Long, Integer> lastTitleUnreadByAccount = new ConcurrentHashMap<>();
+    private Runnable pendingRefreshNotifyCard;
     private boolean showingTaskTab;
     private boolean taskListDirty = true;
     private View railTaskWrap;
@@ -360,6 +373,12 @@ public class MainActivity extends AppCompatActivity {
     private boolean poolBalanceDialogShowing;
     private long lastAutoHandoffAtMs;
     private boolean poolHandoffBusy;
+    private NetworkProvisionSession activeNetProvision;
+    private NetworkUnpairSession activeNetUnpair;
+    private int networkConcurrency = AccountsStore.DEFAULT_NETWORK_CONCURRENCY;
+    private long pendingNetProvisionAccountId = -1L;
+    private Runnable pendingNetProvisionAction;
+    private final Map<Long, List<Runnable>> pendingNetReadyCallbacks = new HashMap<>();
     private TextView btnMergeAccounts;
     private View mergedPoolBar;
     private View poolBarLeft;
@@ -420,6 +439,9 @@ public class MainActivity extends AppCompatActivity {
     private boolean pluginPeekingMuse;
     private long activeFuelAccountId = -1L;
     private String activeFuelRequestId;
+    private final MuseTextChannelRouter textChannelRouter = new MuseTextChannelRouter();
+    private final Map<String, TextChannelCallback> textChannelCallbacks = new HashMap<>();
+    private final java.util.concurrent.atomic.AtomicLong textChannelSeq = new java.util.concurrent.atomic.AtomicLong(1L);
     private String pendingPluginSttLang;
     private volatile String cachedPluginContextJson = "{}";
     private final List<String> fuelDebugLog = new ArrayList<>();
@@ -657,6 +679,9 @@ public class MainActivity extends AppCompatActivity {
         globalSettingsTitle = findViewById(R.id.globalSettingsTitle);
         globalSettingsBadge = findViewById(R.id.globalSettingsBadge);
         autoApproveLevel = store.getAutoApproveLevel();
+        systemNotificationsEnabled = store.isSystemNotificationsEnabled();
+        notifyIntentToken = store.getOrCreateNotifyIntentToken();
+        MuseNotificationManager.ensureChannels(this);
         updateBadgeDot = findViewById(R.id.updateBadgeDot);
         updateVersionSub = findViewById(R.id.updateVersionSub);
         if (downloadBanner != null) {
@@ -969,8 +994,12 @@ public class MainActivity extends AppCompatActivity {
         Intent launchIntent = getIntent();
         boolean shortcutIntent = ShortcutsHelper.isShortcutIntent(launchIntent);
         boolean viaShortcut = savedInstanceState == null && handleShortcutIntent(launchIntent);
+        boolean viaNotify = !viaShortcut && savedInstanceState == null && handleNotificationIntent(launchIntent);
+        if (viaNotify) {
+            consumeNotificationIntent(launchIntent);
+        }
 
-        if (!viaShortcut) {
+        if (!viaShortcut && !viaNotify) {
             Long cur = store.getCurrentId();
             Account curAcct = (cur != null && cur >= 0) ? store.findById(cur) : null;
             if (store.all().isEmpty()) {
@@ -1261,9 +1290,50 @@ public class MainActivity extends AppCompatActivity {
         if (shortcutIntent) {
             handleShortcutIntent(launchIntent);
             consumeShortcutIntent(launchIntent);
+        } else if (MuseNotificationManager.isNotificationIntent(launchIntent, notifyIntentToken)) {
+            handleNotificationIntent(launchIntent);
+            consumeNotificationIntent(launchIntent);
         } else if (launchIntent != null) {
             handleLaunchExtras(launchIntent);
         }
+    }
+
+    private void consumeNotificationIntent(Intent intent) {
+        if (intent == null) return;
+        Intent consumed = new Intent(intent);
+        consumed.removeExtra(MuseNotificationManager.EXTRA_NOTIFY_ACCOUNT_ID);
+        consumed.removeExtra(MuseNotificationManager.EXTRA_NOTIFY_CHAT_URL);
+        consumed.removeExtra(MuseNotificationManager.EXTRA_NOTIFY_TOKEN);
+        setIntent(consumed);
+    }
+
+    private boolean handleNotificationIntent(Intent intent) {
+        if (!MuseNotificationManager.isNotificationIntent(intent, notifyIntentToken)) return false;
+        long accId = intent.getLongExtra(MuseNotificationManager.EXTRA_NOTIFY_ACCOUNT_ID, -1L);
+        String chatUrl = intent.getStringExtra(MuseNotificationManager.EXTRA_NOTIFY_CHAT_URL);
+        if (accId <= 0L) return false;
+        MuseNotificationManager.cancelForAccount(this, accId);
+        notifyThrottle.resetAccount(accId);
+        Account a = store.findById(accId);
+        if (a == null) return false;
+        if (a.hibernated) {
+            hibernatedGroupExpanded = true;
+            renderAccounts();
+            if (drawerLayout != null && drawerContent != null) {
+                drawerLayout.openDrawer(drawerContent);
+            }
+            toast(getString(R.string.toast_hibernate_tap_hint, a.name));
+            return true;
+        }
+        boolean switched = switchTo(a.id, false);
+        if (switched && chatUrl != null && !chatUrl.trim().isEmpty() && MuseUrlHelper.isMusePage(chatUrl)) {
+            WebView wv = webViews.get(a.id);
+            String curUrl = wv != null ? wv.getUrl() : null;
+            if (wv != null && (curUrl == null || !curUrl.equals(chatUrl.trim()))) {
+                wv.loadUrl(chatUrl.trim());
+            }
+        }
+        return switched;
     }
 
     /** 消费一次性启动参数，避免退出全屏/切号后重建 Activity 又重放旧快捷方式。 */
@@ -1671,6 +1741,110 @@ public class MainActivity extends AppCompatActivity {
                 setTaskBoardEnabled(!taskBoardEnabled);
                 refreshTaskBoardCard.run();
             });
+        }
+
+        // 系统通知提醒（适配 Android 13+ POST_NOTIFICATIONS，标注账号名并支持点击直达）
+        TextView gsNotifySub = content.findViewById(R.id.gsNotifySub);
+        TextView gsBtnNotifyTest = content.findViewById(R.id.gsBtnNotifyTest);
+        TextView gsBtnNotifications = content.findViewById(R.id.gsBtnNotifications);
+        Runnable refreshNotifyCard = () -> {
+            Context cardCtx = themedContext();
+            int grayText = ContextCompat.getColor(cardCtx, R.color.btn_gray_text);
+            boolean sysAllowed = MuseNotificationManager.areSystemNotificationsEnabled(this);
+            boolean effectiveOn = systemNotificationsEnabled && sysAllowed;
+            if (gsNotifySub != null) {
+                if (effectiveOn) {
+                    gsNotifySub.setText(R.string.gs_notify_sub_on);
+                } else if (systemNotificationsEnabled && !sysAllowed) {
+                    gsNotifySub.setText(R.string.gs_notify_sub_denied);
+                } else {
+                    gsNotifySub.setText(R.string.gs_notify_sub_off);
+                }
+            }
+            if (gsBtnNotifications != null) {
+                gsBtnNotifications.setText(effectiveOn ? R.string.gs_state_on : R.string.gs_state_off);
+                gsBtnNotifications.setBackground(ContextCompat.getDrawable(cardCtx,
+                        effectiveOn ? R.drawable.bg_blue_btn : R.drawable.bg_editbtn));
+                gsBtnNotifications.setTextColor(effectiveOn ? 0xFFFFFFFF : grayText);
+            }
+            if (gsBtnNotifyTest != null) {
+                gsBtnNotifyTest.setVisibility(effectiveOn ? View.VISIBLE : View.GONE);
+            }
+        };
+        refreshNotifyCard.run();
+        if (gsBtnNotifications != null) {
+            gsBtnNotifications.setOnClickListener(v -> {
+                boolean sysAllowed = MuseNotificationManager.areSystemNotificationsEnabled(this);
+                if (systemNotificationsEnabled && sysAllowed) {
+                    setSystemNotificationsEnabled(false);
+                    refreshNotifyCard.run();
+                    return;
+                }
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU
+                        && !MuseNotificationManager.hasPostPermission(this)) {
+                    pendingRefreshNotifyCard = refreshNotifyCard;
+                    ActivityCompat.requestPermissions(
+                            this,
+                            new String[] { Manifest.permission.POST_NOTIFICATIONS },
+                            REQ_POST_NOTIFICATIONS);
+                    return;
+                }
+                if (!MuseNotificationManager.areSystemNotificationsEnabled(this)) {
+                    showNotificationPermissionSettingsDialog();
+                    return;
+                }
+                setSystemNotificationsEnabled(true);
+                refreshNotifyCard.run();
+            });
+        }
+        if (gsBtnNotifyTest != null) {
+            gsBtnNotifyTest.setOnClickListener(v -> sendTestSystemNotification());
+        }
+
+        // Muse 互联建连并发数（1~4）
+        TextView gsNetConcSub = content.findViewById(R.id.gsNetConcSub);
+        TextView gsBtnNetConcHelp = content.findViewById(R.id.gsBtnNetConcHelp);
+        TextView[] gsConcBtns = new TextView[] {
+                content.findViewById(R.id.gsBtnNetConc1),
+                content.findViewById(R.id.gsBtnNetConc2),
+                content.findViewById(R.id.gsBtnNetConc3),
+                content.findViewById(R.id.gsBtnNetConc4)
+        };
+        int[] gsConcSubRes = new int[] {
+                R.string.gs_net_conc_sub_1,
+                R.string.gs_net_conc_sub_2,
+                R.string.gs_net_conc_sub_3,
+                R.string.gs_net_conc_sub_4
+        };
+        Runnable refreshNetConcCard = () -> {
+            Context cardCtx = themedContext();
+            int curVal = AccountsStore.clampNetworkConcurrency(networkConcurrency);
+            if (gsNetConcSub != null) {
+                gsNetConcSub.setText(gsConcSubRes[curVal - 1]);
+            }
+            for (int i = 0; i < gsConcBtns.length; i++) {
+                styleLangButton(cardCtx, gsConcBtns[i], (i + 1) == curVal);
+            }
+        };
+        refreshNetConcCard.run();
+        for (int i = 0; i < gsConcBtns.length; i++) {
+            final int picked = i + 1;
+            if (gsConcBtns[i] != null) {
+                gsConcBtns[i].setOnClickListener(v -> {
+                    networkConcurrency = picked;
+                    store.setNetworkConcurrency(picked);
+                    refreshNetConcCard.run();
+                });
+            }
+        }
+        if (gsBtnNetConcHelp != null) {
+            gsBtnNetConcHelp.setOnClickListener(v -> new AlertDialog.Builder(this,
+                    darkTheme ? androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert
+                            : androidx.appcompat.R.style.Theme_AppCompat_Light_Dialog_Alert)
+                    .setTitle(R.string.gs_net_conc_title)
+                    .setMessage(R.string.gs_net_conc_help_msg)
+                    .setPositiveButton(R.string.gs_done, null)
+                    .show());
         }
 
         // 本地共享区（多账号零登录接力）
@@ -2088,6 +2262,285 @@ public class MainActivity extends AppCompatActivity {
         return true;
     }
 
+    private int poolWarmupGen = 0;
+
+    private boolean isActiveNetworkPoolMember(long accountId) {
+        if (accountId <= 0L) return false;
+        if (activeNetProvision != null && activeNetProvision.involvesAccount(accountId)) {
+            return true;
+        }
+        if (activeNetUnpair != null && activeNetUnpair.involvesAccount(accountId)) {
+            return true;
+        }
+        MergedPoolStore.MergedAccountPool curPool = getCurrentMergedPool();
+        return curPool != null && curPool.networkEnabled && curPool.memberAccountIds.contains(accountId);
+    }
+
+    private boolean hasActiveNetworkPoolKeepAlive() {
+        MergedPoolStore.MergedAccountPool curPool = getCurrentMergedPool();
+        return curPool != null && curPool.networkEnabled && curPool.memberAccountIds.size() > 1;
+    }
+
+    private java.util.Set<Long> collectProtectedWebViewAccountIds() {
+        java.util.Set<Long> ids = new java.util.HashSet<>();
+        MergedPoolStore.MergedAccountPool curPool = getCurrentMergedPool();
+        if (curPool != null && curPool.networkEnabled) {
+            for (Long mid : curPool.memberAccountIds) {
+                if (mid != null && mid > 0L) ids.add(mid);
+            }
+        }
+        if (activeNetProvision != null) {
+            if (activeNetProvision.hubAccountId > 0L) ids.add(activeNetProvision.hubAccountId);
+            for (Long wid : activeNetProvision.workerIds) {
+                if (wid != null && wid > 0L) ids.add(wid);
+            }
+        }
+        if (activeNetUnpair != null) {
+            if (activeNetUnpair.hubAccountId > 0L) ids.add(activeNetUnpair.hubAccountId);
+            for (UnpairTarget t : activeNetUnpair.targets) {
+                if (t != null && t.accountId > 0L) ids.add(t.accountId);
+            }
+        }
+        if (activePlugin != null && activeFuelAccountId > 0L) {
+            ids.add(activeFuelAccountId);
+        }
+        ids.addAll(textChannelRouter.getProtectedAccountIds());
+        return ids;
+    }
+
+    private void warmUpNetworkPoolMembers(MergedPoolStore.MergedAccountPool pool) {
+        if (pool == null || !pool.networkEnabled || store == null || isFinishing() || isDestroyed()) {
+            return;
+        }
+        if (activeNetProvision != null || activeNetUnpair != null) {
+            return;
+        }
+        final String targetPoolId = pool.id;
+        final int gen = ++poolWarmupGen;
+        final long currentId = store.getCurrentId();
+        List<Long> toWarm = new ArrayList<>();
+        for (Long mid : pool.memberAccountIds) {
+            if (mid == null || mid <= 0L || mid == currentId) continue;
+            Account ma = store.findById(mid);
+            if (ma == null || ma.hibernated) continue;
+            toWarm.add(mid);
+        }
+        if (toWarm.isEmpty()) return;
+        Log.i("MusePoolWarmup", "start pool=" + targetPoolId + " cur=" + currentId
+                + " members=" + toWarm.size() + " gen=" + gen);
+        for (int i = 0; i < toWarm.size(); i++) {
+            final long memberId = toWarm.get(i);
+            final long delayMs = 350L + (i * 550L);
+            mainHandler.postDelayed(() -> {
+                if (isFinishing() || isDestroyed() || poolWarmupGen != gen) return;
+                MergedPoolStore.MergedAccountPool cur = getCurrentMergedPool();
+                if (cur == null || !cur.networkEnabled || !targetPoolId.equals(cur.id)) return;
+                if (!cur.memberAccountIds.contains(memberId)) return;
+                if (store.getCurrentId() == memberId) return;
+                WebView existing = webViews.get(memberId);
+                if (existing != null && Boolean.TRUE.equals(webLoaded.get((int) memberId))
+                        && MuseUrlHelper.isMusePage(existing.getUrl())) {
+                    if (existing != currentWebView) {
+                        existing.setVisibility(View.INVISIBLE);
+                        existing.onResume();
+                        if (currentWebView != null) currentWebView.bringToFront();
+                    }
+                    existing.evaluateJavascript(AutoApproveHelper.buildStartScript(true), null);
+                    return;
+                }
+                Log.i("MusePoolWarmup", "warming memberId=" + memberId + " pool=" + targetPoolId);
+                ensureBackgroundWebViewReady(memberId, false, () -> {
+                    Log.i("MusePoolWarmup", "ready memberId=" + memberId + " pool=" + targetPoolId);
+                });
+            }, delayMs);
+        }
+    }
+
+    private boolean isNetworkPoolAutoApproveRequired(long accountId) {
+        if (accountId <= 0L) return false;
+        if (activeNetProvision != null && activeNetProvision.involvesAccount(accountId)) {
+            return true;
+        }
+        if (activeNetUnpair != null && activeNetUnpair.involvesAccount(accountId)) {
+            return true;
+        }
+        if (mergedPools != null) {
+            MergedPoolStore.MergedAccountPool pool = mergedPools.findPoolForAccount(accountId);
+            if (pool != null && pool.networkEnabled) return true;
+        }
+        return false;
+    }
+
+    private boolean hasSystemNotificationsKeepAlive() {
+        return systemNotificationsEnabled && MuseNotificationManager.areSystemNotificationsEnabled(this);
+    }
+
+
+    private void setSystemNotificationsEnabled(boolean enabled) {
+        systemNotificationsEnabled = enabled;
+        store.setSystemNotificationsEnabled(enabled);
+        if (enabled) {
+            MuseNotificationManager.ensureChannels(this);
+        }
+        String js = NotificationProbeHelper.buildSyncScript(enabled);
+        for (Map.Entry<Long, WebView> en : webViews.snapshot().entrySet()) {
+            long accId = en.getKey();
+            WebView wv = en.getValue();
+            if (wv == null) continue;
+            if (wv != currentWebView) {
+                boolean keepAlive = shouldKeepInactiveWebViewAlive(accId);
+                wv.setVisibility(keepAlive ? View.INVISIBLE : View.GONE);
+                if (keepAlive) wv.onResume();
+                else wv.onPause();
+            }
+            if (wv.getUrl() == null || MuseUrlHelper.isMusePage(wv.getUrl())) {
+                wv.evaluateJavascript(js, null);
+            }
+        }
+        refreshGlobalSettingsBadgeUi();
+        toast(getString(enabled ? R.string.toast_notify_on : R.string.toast_notify_off));
+    }
+
+    private void showNotificationPermissionSettingsDialog() {
+        new AlertDialog.Builder(this,
+                darkTheme ? androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert
+                        : androidx.appcompat.R.style.Theme_AppCompat_Light_Dialog_Alert)
+                .setTitle(R.string.notify_perm_denied_title)
+                .setMessage(R.string.notify_perm_denied_msg)
+                .setNegativeButton(R.string.btn_cancel, null)
+                .setPositiveButton(R.string.notify_perm_open_settings,
+                        (d, w) -> MuseNotificationManager.openAppNotificationSettings(this))
+                .show();
+    }
+
+    private void sendTestSystemNotification() {
+        if (!MuseNotificationManager.areSystemNotificationsEnabled(this)) {
+            showNotificationPermissionSettingsDialog();
+            return;
+        }
+        long targetId = store.getCurrentId();
+        Account target = targetId > 0L ? store.findById(targetId) : null;
+        if (target == null) {
+            for (Account a : store.all()) {
+                if (a != null && !a.hibernated) {
+                    target = a;
+                    break;
+                }
+            }
+        }
+        long accId = target != null ? target.id : 1L;
+        String name = target != null ? target.name : "Muse";
+        boolean ok = MuseNotificationManager.postAccountNotification(
+                this,
+                accId,
+                MuseNotificationManager.CHANNEL_MESSAGES,
+                getString(R.string.notify_test_title_fmt, name),
+                getString(R.string.notify_test_body),
+                "",
+                notifyIntentToken);
+        if (ok) {
+            toast(getString(R.string.toast_notify_test_sent));
+        } else {
+            showNotificationPermissionSettingsDialog();
+        }
+    }
+
+    private void maybeNotifyAccountEvent(long accountId, String category, String channelId,
+                                         String title, String body, String chatUrl, String fingerprint) {
+        if (!NotificationProbeHelper.shouldNotify(
+                systemNotificationsEnabled, inBackground, accountId, store.getCurrentId())) {
+            return;
+        }
+        if (!MuseNotificationManager.areSystemNotificationsEnabled(this)) return;
+        if (!notifyThrottle.tryAcquire(accountId, category, fingerprint, System.currentTimeMillis())) {
+            return;
+        }
+        MuseNotificationManager.postAccountNotification(
+                this, accountId, channelId, title, body, chatUrl, notifyIntentToken);
+    }
+
+    private void maybeNotifyUnreadFromTitle(long accountId, int unreadCount, String url) {
+        if (unreadCount <= 0) return;
+        Account a = store != null ? store.findById(accountId) : null;
+        String name = a != null ? a.name : ("Muse " + accountId);
+        maybeNotifyAccountEvent(
+                accountId,
+                NotificationProbeHelper.TYPE_MESSAGE,
+                MuseNotificationManager.CHANNEL_MESSAGES,
+                getString(R.string.notify_title_message_fmt, name),
+                getString(R.string.notify_body_message_unread_fmt, unreadCount),
+                url,
+                "title:" + unreadCount);
+    }
+
+    private void maybeNotifyTaskEvent(long accountId, TaskBoardStore.ParsedTaskEvent ev) {
+        if (ev == null) return;
+        Account a = store != null ? store.findById(accountId) : null;
+        String name = a != null ? a.name : ("Muse " + accountId);
+        if ("completed".equals(ev.type)) {
+            String body = (ev.title != null && !ev.title.isEmpty())
+                    ? ev.title
+                    : ((ev.summary != null && !ev.summary.isEmpty())
+                    ? ev.summary : getString(R.string.notify_body_task_done_default));
+            maybeNotifyAccountEvent(
+                    accountId,
+                    NotificationProbeHelper.TYPE_TASK_DONE,
+                    MuseNotificationManager.CHANNEL_TASKS,
+                    getString(R.string.notify_title_task_done_fmt, name),
+                    body,
+                    ev.url,
+                    "done:" + body);
+        } else if ("review".equals(ev.type)) {
+            String body = (ev.summary != null && !ev.summary.isEmpty())
+                    ? ev.summary
+                    : ((ev.title != null && !ev.title.isEmpty())
+                    ? ev.title : getString(R.string.notify_body_approval_default));
+            maybeNotifyAccountEvent(
+                    accountId,
+                    NotificationProbeHelper.TYPE_APPROVAL,
+                    MuseNotificationManager.CHANNEL_APPROVALS,
+                    getString(R.string.notify_title_approval_fmt, name),
+                    body,
+                    ev.url,
+                    "review:" + body);
+        }
+    }
+
+    private void handleNotifyProbeEvent(long accountId, NotificationProbeHelper.ParsedNotifyEvent ev) {
+        if (ev == null) return;
+        Account a = store != null ? store.findById(accountId) : null;
+        String name = a != null ? a.name : ("Muse " + accountId);
+        if (NotificationProbeHelper.TYPE_APPROVAL.equals(ev.type)) {
+            // 若该账号已启用自动审批（或处于 Muse 互联自动放行组内），跳过审批告警以免打扰
+            if (isNetworkPoolAutoApproveRequired(accountId)
+                    || autoApproveLevel >= AutoApproveHelper.LEVEL_MULTI_ACCOUNT) {
+                return;
+            }
+            String body = !ev.summary.isEmpty() ? ev.summary
+                    : (!ev.title.isEmpty() ? ev.title : getString(R.string.notify_body_approval_default));
+            maybeNotifyAccountEvent(
+                    accountId,
+                    NotificationProbeHelper.TYPE_APPROVAL,
+                    MuseNotificationManager.CHANNEL_APPROVALS,
+                    getString(R.string.notify_title_approval_fmt, name),
+                    body,
+                    ev.url,
+                    "ap:" + body);
+        } else if (NotificationProbeHelper.TYPE_MESSAGE.equals(ev.type)) {
+            String body = !ev.summary.isEmpty()
+                    ? ev.summary
+                    : getString(R.string.notify_body_message_unread_fmt, Math.max(1, ev.count));
+            maybeNotifyAccountEvent(
+                    accountId,
+                    NotificationProbeHelper.TYPE_MESSAGE,
+                    MuseNotificationManager.CHANNEL_MESSAGES,
+                    getString(R.string.notify_title_message_fmt, name),
+                    body,
+                    ev.url,
+                    "msg:" + body);
+        }
+    }
+
     private void setAutoApproveLevel(int level) {
         int clamped = AutoApproveHelper.clampLevel(level);
         autoApproveLevel = clamped;
@@ -2105,7 +2558,11 @@ public class MainActivity extends AppCompatActivity {
                 else wv.onPause();
             }
             if (wv.getUrl() == null || MuseUrlHelper.isMusePage(wv.getUrl())) {
-                wv.evaluateJavascript(js, null);
+                if (isNetworkPoolAutoApproveRequired(accId)) {
+                    wv.evaluateJavascript(AutoApproveHelper.buildStartScript(true), null);
+                } else {
+                    wv.evaluateJavascript(js, null);
+                }
             }
         }
         if (clamped == AutoApproveHelper.LEVEL_OFF) {
@@ -2191,6 +2648,9 @@ public class MainActivity extends AppCompatActivity {
         }
         if (taskBoardEnabled) {
             parts.add(getString(R.string.gs_badge_task));
+        }
+        if (hasSystemNotificationsKeepAlive()) {
+            parts.add(getString(R.string.gs_badge_notify));
         }
         if (sharedSpaceEnabled) {
             parts.add(getString(R.string.gs_badge_shared));
@@ -2670,14 +3130,55 @@ public class MainActivity extends AppCompatActivity {
                 }
                 if (MuseUrlHelper.isMusePage(url)) {
                     view.evaluateJavascript(ThemeCookieHelper.buildDomThemeSyncScript(darkTheme), null);
-                    if (autoApproveLevel > AutoApproveHelper.LEVEL_OFF) {
+                    if (isNetworkPoolAutoApproveRequired(a.id)) {
+                        view.evaluateJavascript(AutoApproveHelper.buildStartScript(true), null);
+                    } else if (autoApproveLevel > AutoApproveHelper.LEVEL_OFF) {
                         view.evaluateJavascript(AutoApproveHelper.buildSyncScript(autoApproveLevel), null);
                     }
                     if (taskBoardEnabled) {
                         view.evaluateJavascript(TaskProbeHelper.buildStartScript(), null);
                     }
                     view.evaluateJavascript(UnreadProbeHelper.buildProbeScript(), null);
+                    if (systemNotificationsEnabled) {
+                        view.evaluateJavascript(NotificationProbeHelper.buildStartScript(), null);
+                    }
                     onWebViewPoolPageFinished(view, a.id, url);
+                    if (pendingNetProvisionAccountId == a.id && pendingNetProvisionAction != null) {
+                        Runnable act = pendingNetProvisionAction;
+                        pendingNetProvisionAccountId = -1L;
+                        pendingNetProvisionAction = null;
+                        view.postDelayed(() -> {
+                            if (!isFinishing() && !isDestroyed()) act.run();
+                        }, 1400L);
+                    }
+                    List<Runnable> readyCbs = pendingNetReadyCallbacks.remove(a.id);
+                    if (readyCbs != null && !readyCbs.isEmpty()) {
+                        view.postDelayed(() -> {
+                            if (isFinishing() || isDestroyed()) return;
+                            for (Runnable cb : readyCbs) {
+                                if (cb != null) cb.run();
+                            }
+                        }, 1400L);
+                    }
+                    if (activeNetProvision != null
+                            && "WORKER_ACCEPT".equals(activeNetProvision.phase)
+                            && activeNetProvision.inviteUrlLoadAttempted
+                            && activeNetProvision.currentWorkerId() == a.id) {
+                        // /peer/accept#pc1... 会由前端重定向到 /connections，每次跳转完成都幂等补注接受页脚本，防止脚本被重定向冲掉
+                        final NetworkProvisionSession sess = activeNetProvision;
+                        view.postDelayed(() -> {
+                            if (!isFinishing() && !isDestroyed()
+                                    && activeNetProvision == sess
+                                    && "WORKER_ACCEPT".equals(sess.phase)
+                                    && sess.currentWorkerId() == a.id
+                                    && webViews.get(a.id) == view) {
+                                view.evaluateJavascript(AutoApproveHelper.buildStartScript(true), null);
+                                view.evaluateJavascript(
+                                        MuseNetworkPoolHelper.buildWorkerAcceptPageScript(
+                                                sess.runToken, sess.poolId, a.id, sess.currentInviteUrl, sess.hubHandle), null);
+                            }
+                        }, 1100L);
+                    }
                     if (mergedPools == null || mergedPools.findPoolForAccount(a.id) == null) {
                         view.postDelayed(() -> {
                             if (!isFinishing() && !isDestroyed() && webViews.get(a.id) == view) {
@@ -2690,7 +3191,8 @@ public class MainActivity extends AppCompatActivity {
                         pendingProfileSyncAccountId = -1L;
                         view.postDelayed(() -> executeOnlineProfileSyncOnWebView(view, a.id), 900L);
                     }
-                    if (activePlugin != null && a.id == activeFuelAccountId && !isPluginUsingDemoFuel()) {
+                    if ((activePlugin != null && a.id == activeFuelAccountId && !isPluginUsingDemoFuel())
+                            || textChannelRouter.isProtected(a.id)) {
                         view.evaluateJavascript(MuseFuelHelper.buildFuelBridgeScript(), null);
                     }
                 }
@@ -2839,6 +3341,16 @@ public class MainActivity extends AppCompatActivity {
             }
 
             @Override
+            public void onReceivedTitle(WebView view, String title) {
+                super.onReceivedTitle(view, title);
+                int curUnread = NotificationProbeHelper.parseTitleUnreadCount(title);
+                Integer prev = lastTitleUnreadByAccount.put(a.id, curUnread);
+                if (prev != null && curUnread > prev && systemNotificationsEnabled) {
+                    maybeNotifyUnreadFromTitle(a.id, curUnread, view != null ? view.getUrl() : "");
+                }
+            }
+
+            @Override
             public void onShowCustomView(View view, CustomViewCallback callback) {
                 enterCustomFullscreenVideo(view, callback);
             }
@@ -2861,6 +3373,7 @@ public class MainActivity extends AppCompatActivity {
 
         wv.addJavascriptInterface(new MuseDownloadBridge(), "MuseDownload");
         wv.addJavascriptInterface(new MuseTaskBridge(a.id), "MuseTask");
+        wv.addJavascriptInterface(new MuseNotifyBridge(a.id), "MuseNotify");
         wv.addJavascriptInterface(new MusePoolBridge(a.id), "MusePool");
         wv.addJavascriptInterface(new MuseFuelNativeBridge(a.id), "MuseFuelNative");
         wv.addJavascriptInterface(new MuseUnreadBridge(a.id), "MuseUnread");
@@ -3196,6 +3709,17 @@ public class MainActivity extends AppCompatActivity {
     @Override
     public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions,
                                            @NonNull int[] grantResults) {
+        if (requestCode == REQ_POST_NOTIFICATIONS) {
+            Runnable refresh = pendingRefreshNotifyCard;
+            pendingRefreshNotifyCard = null;
+            if (MuseNotificationManager.areSystemNotificationsEnabled(this)) {
+                setSystemNotificationsEnabled(true);
+            } else {
+                showNotificationPermissionSettingsDialog();
+            }
+            if (refresh != null) refresh.run();
+            return;
+        }
         if (requestCode == REQ_PLUGIN_MIC) {
             String lang = pendingPluginSttLang;
             pendingPluginSttLang = null;
@@ -3380,6 +3904,11 @@ public class MainActivity extends AppCompatActivity {
         refreshLogged(false);
         maybeRelaunchVpnOnResume();
         Account cur = store.findById(store.getCurrentId());
+        if (cur != null) {
+            MuseNotificationManager.cancelForAccount(this, cur.id);
+            notifyThrottle.resetAccount(cur.id);
+        }
+        refreshGlobalSettingsBadgeUi();
         boolean longBackground = backgroundedAtMs > 0
                 && (SystemClock.uptimeMillis() - backgroundedAtMs) >= STALE_BACKGROUND_RESET_MS;
         boolean needNetworkRecovery = networkResetNeeded || longBackground;
@@ -3388,16 +3917,30 @@ public class MainActivity extends AppCompatActivity {
         if (needNetworkRecovery && currentWebView != null && !proxyAutoStartSuppressed) {
             ProxyHelper.resetActiveConnections();
             final WebView activeWv = currentWebView;
+            Runnable recoverAll = () -> runOnUiThread(() -> {
+                dispatchOnlineRecovery(activeWv);
+                for (long pid : collectProtectedWebViewAccountIds()) {
+                    WebView pwv = webViews.get(pid);
+                    if (pwv != null && pwv != activeWv) {
+                        pwv.setVisibility(View.INVISIBLE);
+                        pwv.onResume();
+                        dispatchOnlineRecovery(pwv);
+                    }
+                }
+                if (activeWv != null) activeWv.bringToFront();
+            });
             if (cur != null) {
-                ProxyHelper.applyForAccount(cur.id, cur.currentProxy(), true,
-                        () -> runOnUiThread(() -> dispatchOnlineRecovery(activeWv)));
+                ProxyHelper.applyForAccount(cur.id, cur.currentProxy(), true, recoverAll);
             } else {
-                ProxyHelper.apply("", true,
-                        () -> runOnUiThread(() -> dispatchOnlineRecovery(activeWv)));
+                ProxyHelper.apply("", true, recoverAll);
             }
         } else {
             if (cur != null) applyProxyForAccount(cur.id, cur.currentProxy());
             else if (!proxyAutoStartSuppressed) ProxyHelper.apply("");
+        }
+        MergedPoolStore.MergedAccountPool resumedPool = getCurrentMergedPool();
+        if (resumedPool != null && resumedPool.networkEnabled && currentWebView != null) {
+            warmUpNetworkPoolMembers(resumedPool);
         }
     }
 
@@ -3425,7 +3968,8 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onPause() {
-        if (currentWebView != null && autoApproveLevel < AutoApproveHelper.LEVEL_FULL_BACKGROUND) {
+        boolean keepAlivePool = hasActiveNetworkPoolKeepAlive() || hasSystemNotificationsKeepAlive();
+        if (currentWebView != null && autoApproveLevel < AutoApproveHelper.LEVEL_FULL_BACKGROUND && !keepAlivePool) {
             currentWebView.onPause();
         }
         if (activePluginVoice != null) {
@@ -3457,12 +4001,14 @@ public class MainActivity extends AppCompatActivity {
         inBackground = true;
         mainHandler.removeCallbacks(preloadRunnable);
         backgroundedAtMs = SystemClock.uptimeMillis();
-        if (!isChangingConfigurations() && autoApproveLevel < AutoApproveHelper.LEVEL_FULL_BACKGROUND) {
+        boolean keepAlivePool = hasActiveNetworkPoolKeepAlive() || hasSystemNotificationsKeepAlive();
+        if (!isChangingConfigurations() && autoApproveLevel < AutoApproveHelper.LEVEL_FULL_BACKGROUND && !keepAlivePool) {
             scheduleDelayedEviction();
         }
-        // 退到后台且无正在进行的语音通话/文件下载/L3 全后台保活时暂停 WebView 定时器，降低耗电
+        // 退到后台且无正在进行的语音通话/文件下载/L3 全后台保活/联合工作组保活时暂停 WebView 定时器，降低耗电
         if (currentWebView != null && !timersPaused
                 && autoApproveLevel < AutoApproveHelper.LEVEL_FULL_BACKGROUND
+                && !keepAlivePool
                 && activeWebDownloads.isEmpty() && !hasActiveAudioRecording()) {
             try {
                 currentWebView.pauseTimers();
@@ -3485,7 +4031,9 @@ public class MainActivity extends AppCompatActivity {
         }
         if (ResourcePolicy.shouldEvictInactiveWebViewsImmediately(level)) {
             cancelDelayedEviction();
-            evictInactiveWebViews(false);
+            boolean criticalMem = level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+                    || level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE;
+            evictInactiveWebViews(!criticalMem);
         } else if (ResourcePolicy.shouldScheduleDelayedEviction(level)) {
             scheduleDelayedEviction();
         }
@@ -3623,7 +4171,13 @@ public class MainActivity extends AppCompatActivity {
             if (respectRunningTasks && taskBoardEnabled && taskBoard.hasRunningTask(id)) {
                 continue;
             }
+            if (respectRunningTasks && isActiveNetworkPoolMember(id)) {
+                continue;
+            }
             if (activePlugin != null && id == activeFuelAccountId) {
+                continue;
+            }
+            if (textChannelRouter.isProtected(id)) {
                 continue;
             }
             WebView removed = webViews.remove(id);
@@ -3652,6 +4206,7 @@ public class MainActivity extends AppCompatActivity {
             view.stopLoading();
             view.removeJavascriptInterface("MuseDownload");
             view.removeJavascriptInterface("MuseTask");
+            view.removeJavascriptInterface("MuseNotify");
             view.removeJavascriptInterface("MusePool");
             view.removeJavascriptInterface("MuseFuelNative");
             view.removeJavascriptInterface("MuseUnread");
@@ -3672,6 +4227,8 @@ public class MainActivity extends AppCompatActivity {
         ProxyCore.clearReadyListener(proxyCoreReadyListener);
         GlobalProxyVpnService.removeListener(vpnCardListener);
         exitCustomFullscreenVideo();
+        cancelNetworkProvisioning(false);
+        cancelNetworkUnpair(false);
         closeActivePlugin();
         if (pluginManagerDialog != null) {
             try {
@@ -4181,6 +4738,9 @@ public class MainActivity extends AppCompatActivity {
                         ev.summary,
                         System.currentTimeMillis());
                 if (!changed) return;
+                if ("completed".equals(ev.type) || "review".equals(ev.type)) {
+                    maybeNotifyTaskEvent(accountId, ev);
+                }
                 if ("completed".equals(ev.type)
                         && wv != currentWebView
                         && !shouldKeepInactiveWebViewAlive(accountId)) {
@@ -4188,6 +4748,32 @@ public class MainActivity extends AppCompatActivity {
                     wv.setVisibility(View.GONE);
                 }
                 renderTaskBoard();
+            });
+        }
+    }
+
+    private final class MuseNotifyBridge {
+        private final long accountId;
+
+        MuseNotifyBridge(long accountId) {
+            this.accountId = accountId;
+        }
+
+        @JavascriptInterface
+        public void onNotifyEvent(String json) {
+            if (!systemNotificationsEnabled || json == null || json.length() > 8_192) return;
+            NotificationProbeHelper.ParsedNotifyEvent ev = NotificationProbeHelper.parseEventJson(json);
+            if (ev == null) return;
+            mainHandler.post(() -> {
+                if (isFinishing() || isDestroyed() || !systemNotificationsEnabled) return;
+                if (store.findById(accountId) == null) return;
+                WebView wv = webViews.snapshot().get(accountId);
+                if (wv == null) return;
+                String currentUrl = wv.getUrl();
+                if (currentUrl != null && !currentUrl.isEmpty() && !MuseUrlHelper.isMusePage(currentUrl)) {
+                    return;
+                }
+                handleNotifyProbeEvent(accountId, ev);
             });
         }
     }
@@ -5434,9 +6020,8 @@ public class MainActivity extends AppCompatActivity {
         // 目标准备成功后才发布选中账号，避免失败时画面/代理/账号互相错位。
         store.setCurrent(id);
         clearUnread(id);
-        renderAccounts();
-        renderSharedSpace(false);
-        refreshMergedPoolBar();
+        MuseNotificationManager.cancelForAccount(this, id);
+        notifyThrottle.resetAccount(id);
         lastLoadedCurrentProxy = a.currentProxy().trim();
         if (standbyState != null) standbyState.setVisibility(View.GONE);
         if (currentWebView != null && currentWebView != target) {
@@ -5447,8 +6032,11 @@ public class MainActivity extends AppCompatActivity {
         }
 
         target.setVisibility(View.VISIBLE);
+        target.setFocusable(true);
+        target.setFocusableInTouchMode(true);
         target.bringToFront();
         target.onResume();
+        target.requestFocus();
         currentWebView = target;
         renderAccounts();
         renderSharedSpace(false);
@@ -5466,14 +6054,16 @@ public class MainActivity extends AppCompatActivity {
         }
         for (Map.Entry<Long, WebView> en : webViews.snapshot().entrySet()) {
             if (en.getValue() != target) {
+                en.getValue().setFocusable(false);
+                en.getValue().setFocusableInTouchMode(false);
                 // 已加载的非当前页保持 INVISIBLE（attached）而非 GONE：
                 // GONE 更易被 Chromium 丢弃渲染表面，切回白屏重绘像重载。
                 en.getValue().setVisibility(View.INVISIBLE);
             }
         }
-        // M4: LRU 驱逐超出上限的旧账号页面（Profile 数据保留，仅页面状态丢弃）
+        // M4: LRU 驱逐超出上限的旧账号页面（当前激活工作组成员受保护不被驱逐）
         boolean markedEvicted = false;
-        for (long evictedId : webViews.touchAndEvict(a.id, target)) {
+        for (long evictedId : webViews.touchAndEvict(a.id, target, collectProtectedWebViewAccountIds())) {
             WebView old = webViews.remove(evictedId);
             if (old != null) {
                 webLoaded.remove((int) evictedId);
@@ -5500,6 +6090,12 @@ public class MainActivity extends AppCompatActivity {
         drawerLayout.closeDrawer(drawerContent);
         if (Boolean.TRUE.equals(webLoaded.get((int) a.id))) {
             scheduleAccountPreload(2500L);
+        }
+        MergedPoolStore.MergedAccountPool activePoolAfterSwitch = getCurrentMergedPool();
+        if (activePoolAfterSwitch != null && activePoolAfterSwitch.networkEnabled) {
+            warmUpNetworkPoolMembers(activePoolAfterSwitch);
+        } else {
+            poolWarmupGen++;
         }
         return true;
     }
@@ -7987,6 +8583,8 @@ public class MainActivity extends AppCompatActivity {
             o.put("accountId", acc != null ? acc.id : -1L);
             o.put("accountName", acc != null ? acc.name : "");
             o.put("accountLoggedIn", acc != null && acc.logged);
+            o.put("supportsTextChannel", true);
+            o.put("multiAccountAllowed", activePlugin != null && activePlugin.manifest.hasPermission("muse.fuel.multi"));
             o.put("darkTheme", darkTheme);
             o.put("language", isChineseUi() ? "zh" : "en");
         } catch (Exception ignored) {
@@ -9003,6 +9601,10 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void closeActivePlugin() {
+        String closingId = activePlugin != null ? activePlugin.manifest.id : null;
+        if (closingId != null && !closingId.isEmpty()) {
+            releaseTextChannelOwner(pluginTextChannelOwner(closingId));
+        }
         if (activeFuelAccountId >= 0) {
             WebView fuelWv = webViews != null ? webViews.get(activeFuelAccountId) : null;
             if (fuelWv != null) {
@@ -9124,11 +9726,405 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    // ---------- 内部纯文字快速通道 API（MuseTextChannel：多账号隔离直连，零前台切换） ----------
+
+    /** 纯文字快速通道回调：可被任意宿主内部模块或插件桥直接复用。 */
+    public interface TextChannelCallback {
+        default void onSent(String requestId, long accountId) {
+        }
+
+        default void onDelta(String requestId, long accountId, String text) {
+        }
+
+        void onDone(String requestId, long accountId, String text, long durationMs, boolean truncated);
+
+        void onError(String requestId, long accountId, String code, String message);
+    }
+
+    private static String pluginTextChannelOwner(String pluginId) {
+        return "plugin:" + (pluginId == null ? "" : pluginId);
+    }
+
+    /** 列出当前可用于纯文字快速通道的非休眠账号列表（供内部模块与授权插件使用，线程安全）。 */
+    public List<Account> listTextChannelAccounts() {
+        List<Account> out = new ArrayList<>();
+        if (store == null) return out;
+        synchronized (store) {
+            for (Account a : store.all()) {
+                if (a != null && !a.hibernated && a.id > 0L) {
+                    out.add(a);
+                }
+            }
+        }
+        return out;
+    }
+
+    /** 保活并错峰后台预热指定账号的独立 WebView（绝不切换用户当前前台页面）。 */
+    public void pinTextChannelAccounts(String ownerTag, Collection<Long> accountIds) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            textChannelRouter.pinAccounts(ownerTag, accountIds);
+            if (accountIds == null || accountIds.isEmpty()) return;
+            int idx = 0;
+            for (Long id : accountIds) {
+                if (id == null || id <= 0L) continue;
+                final long accId = id;
+                final long delayMs = idx * 240L;
+                idx++;
+                if (delayMs == 0L) {
+                    warmTextChannelAccount(accId, null);
+                } else {
+                    mainHandler.postDelayed(() -> {
+                        if (!isFinishing() && !isDestroyed() && textChannelRouter.isProtected(accId)) {
+                            warmTextChannelAccount(accId, null);
+                        }
+                    }, delayMs);
+                }
+            }
+        });
+    }
+
+    /** 后台预热单个账号的纯文字旁聊通道（仅用于 MuseTextChannel）：冷启动直达 /thread/new，绝不污染主对话 /，绝不切换前台。 */
+    public void warmTextChannelAccount(long accountId, Runnable onReady) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            Account acc = store != null ? store.findById(accountId) : null;
+            if (acc == null || acc.hibernated) {
+                if (onReady != null) onReady.run();
+                return;
+            }
+            WebView existing = webViews != null ? webViews.get(accountId) : null;
+            boolean alreadyLoaded = existing != null
+                    && Boolean.TRUE.equals(webLoaded.get((int) accountId))
+                    && MuseUrlHelper.isMusePage(existing.getUrl());
+            if (alreadyLoaded) {
+                if (existing != currentWebView) {
+                    existing.setFocusable(false);
+                    existing.setFocusableInTouchMode(false);
+                    existing.setVisibility(View.INVISIBLE);
+                }
+                existing.onResume();
+                existing.evaluateJavascript(MuseFuelHelper.buildFuelBridgeScript(), null);
+                // 若后台已加载的账号停留在主对话 /，预热阶段直接静默切到空白旁聊 /thread/new
+                if (existing != currentWebView && !MuseTextChannelRouter.isSideChatUrl(existing.getUrl())) {
+                    final java.util.concurrent.atomic.AtomicBoolean fired = new java.util.concurrent.atomic.AtomicBoolean(false);
+                    Runnable once = () -> {
+                        if (!fired.compareAndSet(false, true)) return;
+                        if (isFinishing() || isDestroyed()) return;
+                        WebView w = webViews != null ? webViews.get(accountId) : null;
+                        if (w != null) {
+                            w.onResume();
+                            w.evaluateJavascript(MuseFuelHelper.buildFuelBridgeScript(), null);
+                        }
+                        if (onReady != null) onReady.run();
+                    };
+                    List<Runnable> list = pendingNetReadyCallbacks.get(accountId);
+                    if (list == null) {
+                        list = new ArrayList<>();
+                        pendingNetReadyCallbacks.put(accountId, list);
+                    }
+                    list.add(once);
+                    existing.loadUrl(MuseTextChannelRouter.SIDE_CHAT_NEW_URL);
+                    mainHandler.postDelayed(once, 4500L);
+                    return;
+                }
+                if (onReady != null) onReady.run();
+                return;
+            }
+            // 冷启动：直接创建隐藏态 WebView 并初始加载旁聊页 /thread/new（不改动既有 ensureBackgroundWebViewReady）
+            WebView created = getOrCreateWebView(acc, MuseTextChannelRouter.SIDE_CHAT_NEW_URL, false);
+            if (created == null) {
+                if (onReady != null) onReady.run();
+                return;
+            }
+            if (created != currentWebView) {
+                created.setFocusable(false);
+                created.setFocusableInTouchMode(false);
+                created.setVisibility(View.INVISIBLE);
+                created.onResume();
+                if (currentWebView != null) {
+                    currentWebView.bringToFront();
+                    currentWebView.requestFocus();
+                }
+            }
+            final java.util.concurrent.atomic.AtomicBoolean fired = new java.util.concurrent.atomic.AtomicBoolean(false);
+            Runnable once = () -> {
+                if (!fired.compareAndSet(false, true)) return;
+                if (isFinishing() || isDestroyed()) return;
+                WebView readyWv = webViews != null ? webViews.get(accountId) : null;
+                if (readyWv != null) {
+                    if (readyWv != currentWebView) {
+                        readyWv.setFocusable(false);
+                        readyWv.setFocusableInTouchMode(false);
+                        readyWv.setVisibility(View.INVISIBLE);
+                        if (currentWebView != null) {
+                            currentWebView.bringToFront();
+                            currentWebView.requestFocus();
+                        }
+                    }
+                    readyWv.onResume();
+                    readyWv.evaluateJavascript(MuseFuelHelper.buildFuelBridgeScript(), null);
+                }
+                if (onReady != null) onReady.run();
+            };
+            List<Runnable> list = pendingNetReadyCallbacks.get(accountId);
+            if (list == null) {
+                list = new ArrayList<>();
+                pendingNetReadyCallbacks.put(accountId, list);
+            }
+            list.add(once);
+            mainHandler.postDelayed(once, 9000L);
+        });
+    }
+
+    /**
+     * 内部纯文字快速通道核心入口：向指定 accountId 直发一轮纯文字请求。
+     * 跨账号真并发，同账号自动按 FIFO 串行排队，且绝不切换当前前台账号页。
+     */
+    public String sendTextChannelTurn(
+            String requestId,
+            long accountId,
+            String prompt,
+            boolean newChat,
+            String stopMarker,
+            String ownerTag,
+            TextChannelCallback callback) {
+        final String reqId = (requestId != null && !requestId.trim().isEmpty())
+                ? requestId.trim()
+                : ("itc_" + accountId + "_" + textChannelSeq.getAndIncrement() + "_" + System.currentTimeMillis());
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) {
+                if (callback != null) callback.onError(reqId, accountId, "HOST_CLOSED", "Host activity closed");
+                return;
+            }
+            Account acc = store != null ? store.findById(accountId) : null;
+            if (acc == null) {
+                if (callback != null) callback.onError(reqId, accountId, "ACCOUNT_NOT_FOUND", "Target Muse account not found");
+                return;
+            }
+            if (acc.hibernated) {
+                if (callback != null) callback.onError(reqId, accountId, "ACCOUNT_HIBERNATED", "Target Muse account is hibernated");
+                return;
+            }
+            if (prompt == null || prompt.trim().isEmpty()) {
+                if (callback != null) callback.onError(reqId, accountId, "EMPTY_PROMPT", "Prompt is empty");
+                return;
+            }
+            MuseTextChannelRouter.Request req = new MuseTextChannelRouter.Request(
+                    reqId, accountId, prompt, newChat, stopMarker, ownerTag, System.currentTimeMillis());
+            MuseTextChannelRouter.EnqueueResult res = textChannelRouter.enqueue(req);
+            if (!res.accepted) {
+                if (callback != null) callback.onError(reqId, accountId, "DUPLICATE_REQUEST", "Request could not be enqueued");
+                return;
+            }
+            if (callback != null) {
+                textChannelCallbacks.put(reqId, callback);
+            }
+            appendFuelLog("tc enqueue req=" + reqId + " acc=" + acc.name + "(" + accountId + ") startNow=" + res.startNow
+                    + " q=" + res.queueDepth + " newChat=" + newChat + " len=" + prompt.length());
+            if (res.startNow) {
+                dispatchTextChannelRequest(req);
+            }
+        });
+        return reqId;
+    }
+
+    private void dispatchTextChannelRequest(final MuseTextChannelRouter.Request req) {
+        if (req == null || isFinishing() || isDestroyed()) return;
+        if (!textChannelRouter.isActiveRequest(req.accountId, req.requestId)) return;
+
+        final Account targetAcc = store != null ? store.findById(req.accountId) : null;
+        if (targetAcc == null || targetAcc.hibernated) {
+            failActiveTextChannelRequest(req.accountId, req.requestId, "ACCOUNT_UNAVAILABLE", "Target Muse account unavailable");
+            return;
+        }
+
+        ProxyHelper.applyForAccount(targetAcc.id, targetAcc.proxy, false, () -> runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (!textChannelRouter.isActiveRequest(req.accountId, req.requestId)) return;
+            warmTextChannelAccount(req.accountId, () -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (!textChannelRouter.isActiveRequest(req.accountId, req.requestId)) return;
+                final WebView targetWv = webViews != null ? webViews.get(req.accountId) : null;
+                if (targetWv == null) {
+                    failActiveTextChannelRequest(req.accountId, req.requestId, "WEBVIEW_UNAVAILABLE", "Cannot initialize Muse WebView");
+                    return;
+                }
+                targetWv.onResume();
+
+                final Runnable sendNow = () -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (!textChannelRouter.isActiveRequest(req.accountId, req.requestId)) return;
+                    WebView liveWv = webViews != null ? webViews.get(req.accountId) : null;
+                    if (liveWv == null) {
+                        failActiveTextChannelRequest(req.accountId, req.requestId, "WEBVIEW_UNAVAILABLE", "Muse WebView evicted");
+                        return;
+                    }
+                    liveWv.onResume();
+                    liveWv.evaluateJavascript(MuseFuelHelper.buildFuelBridgeScript(), null);
+                    liveWv.evaluateJavascript(MuseFuelHelper.buildFuelSendCall(
+                            req.requestId, req.prompt, req.stopMarker, req.sideChatOnly), null);
+                };
+
+                final Runnable navigateToFreshSideChat = () -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (!textChannelRouter.isActiveRequest(req.accountId, req.requestId)) return;
+                    WebView navWv = webViews != null ? webViews.get(req.accountId) : null;
+                    if (navWv == null) {
+                        failActiveTextChannelRequest(req.accountId, req.requestId, "WEBVIEW_UNAVAILABLE", "Muse WebView evicted");
+                        return;
+                    }
+                    final java.util.concurrent.atomic.AtomicBoolean fired = new java.util.concurrent.atomic.AtomicBoolean(false);
+                    Runnable onceSend = () -> {
+                        if (fired.compareAndSet(false, true)) sendNow.run();
+                    };
+                    List<Runnable> cbs = pendingNetReadyCallbacks.get(req.accountId);
+                    if (cbs == null) {
+                        cbs = new ArrayList<>();
+                        pendingNetReadyCallbacks.put(req.accountId, cbs);
+                    }
+                    cbs.add(onceSend);
+                    appendFuelLog("tc open side-chat req=" + req.requestId + " acc=" + req.accountId);
+                    navWv.loadUrl(MuseTextChannelRouter.SIDE_CHAT_NEW_URL);
+                    mainHandler.postDelayed(onceSend, 4500L);
+                };
+
+                String curUrl = targetWv.getUrl();
+                boolean onSideChat = MuseTextChannelRouter.isSideChatUrl(curUrl);
+                boolean onNewDraft = MuseTextChannelRouter.isNewSideChatDraftUrl(curUrl);
+                boolean mustOpenFreshSideChat = req.newChat || (req.sideChatOnly && !onSideChat);
+
+                if (mustOpenFreshSideChat) {
+                    if (onNewDraft) {
+                        targetWv.evaluateJavascript(MuseFuelHelper.buildFuelBridgeScript(), null);
+                        targetWv.evaluateJavascript(MuseFuelHelper.buildFuelNewSideChatCall(), res -> {
+                            if (!textChannelRouter.isActiveRequest(req.accountId, req.requestId)) return;
+                            if ("\"stay\"".equals(res)) {
+                                sendNow.run();
+                            } else {
+                                final java.util.concurrent.atomic.AtomicBoolean fired = new java.util.concurrent.atomic.AtomicBoolean(false);
+                                Runnable onceSend = () -> {
+                                    if (fired.compareAndSet(false, true)) sendNow.run();
+                                };
+                                List<Runnable> cbs = pendingNetReadyCallbacks.get(req.accountId);
+                                if (cbs == null) {
+                                    cbs = new ArrayList<>();
+                                    pendingNetReadyCallbacks.put(req.accountId, cbs);
+                                }
+                                cbs.add(onceSend);
+                                mainHandler.postDelayed(onceSend, 4200L);
+                            }
+                        });
+                    } else {
+                        navigateToFreshSideChat.run();
+                    }
+                } else {
+                    sendNow.run();
+                }
+            });
+        }));
+    }
+
+    private void failActiveTextChannelRequest(long accountId, String requestId, String code, String message) {
+        MuseTextChannelRouter.CompleteResult comp = textChannelRouter.complete(accountId, requestId);
+        TextChannelCallback cb = textChannelCallbacks.remove(requestId);
+        if (cb != null) {
+            cb.onError(requestId, accountId, code, message);
+        }
+        if (comp.nextToStart != null) {
+            dispatchTextChannelRequest(comp.nextToStart);
+        }
+    }
+
+    /** 按 requestId 取消单条纯文字通道请求。 */
+    public void cancelTextChannelRequest(String requestId) {
+        runOnUiThread(() -> {
+            MuseTextChannelRouter.CancelResult res = textChannelRouter.cancelRequest(requestId);
+            if (res.cancelled == null) return;
+            if (res.wasActive) {
+                stopFuelScriptOnAccount(res.cancelled.accountId);
+            }
+            TextChannelCallback cb = textChannelCallbacks.remove(res.cancelled.requestId);
+            if (cb != null) {
+                cb.onError(res.cancelled.requestId, res.cancelled.accountId, "CANCELLED", "Cancelled");
+            }
+            if (res.nextToStart != null) {
+                dispatchTextChannelRequest(res.nextToStart);
+            }
+        });
+    }
+
+    /** 取消指定账号上的全部纯文字通道请求。 */
+    public void cancelTextChannelAccount(long accountId) {
+        runOnUiThread(() -> {
+            MuseTextChannelRouter.BulkCancelResult res = textChannelRouter.cancelAccount(accountId);
+            for (Long stoppedId : res.stoppedActiveAccounts) {
+                stopFuelScriptOnAccount(stoppedId);
+            }
+            for (MuseTextChannelRouter.Request r : res.cancelledRequests) {
+                TextChannelCallback cb = textChannelCallbacks.remove(r.requestId);
+                if (cb != null) {
+                    cb.onError(r.requestId, r.accountId, "CANCELLED", "Cancelled");
+                }
+            }
+        });
+    }
+
+    /** 取消某归属方（如已关闭插件）的全部请求并释放其账号保活锁。 */
+    public void releaseTextChannelOwner(String ownerTag) {
+        runOnUiThread(() -> {
+            MuseTextChannelRouter.BulkCancelResult res = textChannelRouter.cancelOwner(ownerTag);
+            for (Long stoppedId : res.stoppedActiveAccounts) {
+                stopFuelScriptOnAccount(stoppedId);
+            }
+            for (MuseTextChannelRouter.Request r : res.cancelledRequests) {
+                TextChannelCallback cb = textChannelCallbacks.remove(r.requestId);
+                if (cb != null) {
+                    cb.onError(r.requestId, r.accountId, "CANCELLED", "Owner released");
+                }
+            }
+            for (MuseTextChannelRouter.Request next : res.nextToStart) {
+                dispatchTextChannelRequest(next);
+            }
+        });
+    }
+
+    private void stopFuelScriptOnAccount(long accountId) {
+        if (accountId <= 0L || webViews == null) return;
+        WebView wv = webViews.get(accountId);
+        if (wv != null) {
+            try {
+                wv.evaluateJavascript(MuseFuelHelper.buildFuelStopScript(), null);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void enterTextChannelPeekMode(long accountId) {
+        if (activePlugin == null || pluginOverlay == null) return;
+        Account acc = store != null ? store.findById(accountId) : null;
+        if (acc == null || acc.hibernated) {
+            enterPluginPeekMode();
+            return;
+        }
+        pluginPeekingMuse = true;
+        if (store != null && acc.id != store.getCurrentId()) {
+            switchTo(acc.id, false);
+        }
+        pluginOverlay.setVisibility(View.GONE);
+        if (btnReturnToPlugin != null) btnReturnToPlugin.setVisibility(View.VISIBLE);
+    }
+
     private void emitFuelErrorToPlugin(String requestId, String code, String message) {
+        emitFuelErrorToPlugin(requestId, -1L, code, message);
+    }
+
+    private void emitFuelErrorToPlugin(String requestId, long accountId, String code, String message) {
         try {
             JSONObject o = new JSONObject();
             o.put("event", "fuelError");
             o.put("requestId", requestId != null ? requestId : "");
+            if (accountId > 0L) o.put("accountId", accountId);
             o.put("code", code != null ? code : "FUEL_ERROR");
             o.put("message", message != null ? message : "");
             dispatchToPluginWebView(o);
@@ -9147,13 +10143,50 @@ public class MainActivity extends AppCompatActivity {
         public void onFuelEvent(String rawJson) {
             if (rawJson == null || rawJson.isEmpty()) return;
             runOnUiThread(() -> {
-                if (activePlugin == null || activePluginWebView == null || accountId != activeFuelAccountId) {
-                    return;
-                }
                 try {
                     JSONObject msg = new JSONObject(rawJson);
                     String type = msg.optString("type", "");
                     String reqId = msg.optString("requestId", "");
+
+                    // 1. 优先路由至内部纯文字快速通道（支持多账号并发 + 同账号 FIFO 队列 + 内部模块直接复用）
+                    if (textChannelRouter.isActiveRequest(accountId, reqId)) {
+                        TextChannelCallback cb = textChannelCallbacks.get(reqId);
+                        if ("sent".equals(type)) {
+                            appendFuelLog("tc sent ok req=" + reqId + " acc=" + accountId);
+                            if (cb != null) cb.onSent(reqId, accountId);
+                            return;
+                        }
+                        if ("delta".equals(type)) {
+                            if (cb != null) cb.onDelta(reqId, accountId, msg.optString("text", ""));
+                            return;
+                        }
+                        if ("done".equals(type)) {
+                            String text = msg.optString("text", "");
+                            long dur = msg.optLong("durationMs", 0L);
+                            boolean truncated = msg.optBoolean("truncated", false);
+                            appendFuelLog("tc done req=" + reqId + " acc=" + accountId + " chars=" + text.length() + " ms=" + dur);
+                            MuseTextChannelRouter.CompleteResult comp = textChannelRouter.complete(accountId, reqId);
+                            TextChannelCallback doneCb = textChannelCallbacks.remove(reqId);
+                            if (doneCb != null) doneCb.onDone(reqId, accountId, text, dur, truncated);
+                            if (comp.nextToStart != null) dispatchTextChannelRequest(comp.nextToStart);
+                            return;
+                        }
+                        if ("error".equals(type)) {
+                            String code = msg.optString("code", "FUEL_ERROR");
+                            String errMsg = msg.optString("message", "");
+                            String debug = msg.optString("debug", "");
+                            appendFuelLog("tc err req=" + reqId + " acc=" + accountId + " code=" + code + " " + errMsg
+                                    + (debug.isEmpty() ? "" : " | " + debug));
+                            failActiveTextChannelRequest(accountId, reqId, code, errMsg);
+                            return;
+                        }
+                        return;
+                    }
+
+                    // 2. 兼容既有单账号插件燃料通道（bridgeVersion 1 旧接口零破坏）
+                    if (activePlugin == null || activePluginWebView == null || accountId != activeFuelAccountId) {
+                        return;
+                    }
                     if (!reqId.equals(activeFuelRequestId)) return;
 
                     if ("sent".equals(type)) {
@@ -9164,6 +10197,7 @@ public class MainActivity extends AppCompatActivity {
                         JSONObject out = new JSONObject();
                         out.put("event", "fuelDelta");
                         out.put("requestId", reqId);
+                        out.put("accountId", accountId);
                         out.put("text", msg.optString("text", ""));
                         dispatchToPluginWebView(out);
                         return;
@@ -9176,6 +10210,7 @@ public class MainActivity extends AppCompatActivity {
                         JSONObject out = new JSONObject();
                         out.put("event", "fuelDone");
                         out.put("requestId", reqId);
+                        out.put("accountId", accountId);
                         out.put("text", text);
                         out.put("fuelMode", "live");
                         out.put("durationMs", dur);
@@ -9190,7 +10225,7 @@ public class MainActivity extends AppCompatActivity {
                         String debug = msg.optString("debug", "");
                         appendFuelLog("err req=" + reqId + " code=" + code + " " + errMsg
                                 + (debug.isEmpty() ? "" : " | " + debug));
-                        emitFuelErrorToPlugin(reqId, code, errMsg);
+                        emitFuelErrorToPlugin(reqId, accountId, code, errMsg);
                     }
                 } catch (Exception e) {
                     appendFuelLog("parse err: " + e.getMessage());
@@ -9260,6 +10295,148 @@ public class MainActivity extends AppCompatActivity {
             runOnUiThread(() -> {
                 if (!isCurrent()) return;
                 handlePluginCancelTurn();
+            });
+        }
+
+        private boolean canAccessAccount(long targetAccountId) {
+            if (!isCurrent() || targetAccountId <= 0L) return false;
+            if (activePlugin.manifest.hasPermission("muse.fuel.multi")) return true;
+            Account def = resolvePluginFuelAccount();
+            return def != null && def.id == targetAccountId && activePlugin.manifest.hasPermission("muse.fuel");
+        }
+
+        @JavascriptInterface
+        public String listTextChannelAccountsJson() {
+            if (!isCurrent()) return "[]";
+            long curId = store != null ? store.getCurrentId() : -1L;
+            Account def = resolvePluginFuelAccount();
+            long defId = def != null ? def.id : -1L;
+            if (activePlugin.manifest.hasPermission("muse.fuel.multi")) {
+                return MuseFuelHelper.buildTextChannelAccountsJson(listTextChannelAccounts(), curId, defId);
+            }
+            if (def != null && !def.hibernated && activePlugin.manifest.hasPermission("muse.fuel")) {
+                return MuseFuelHelper.buildTextChannelAccountsJson(Collections.singletonList(def), curId, defId);
+            }
+            return "[]";
+        }
+
+        @JavascriptInterface
+        public String warmUpTextChannel(String accountIdsJson) {
+            JSONObject res = new JSONObject();
+            try {
+                if (!isCurrent()) {
+                    res.put("ok", false);
+                    res.put("count", 0);
+                    return res.toString();
+                }
+                List<Long> allowed = new ArrayList<>();
+                if (accountIdsJson != null && !accountIdsJson.trim().isEmpty()) {
+                    JSONArray arr = new JSONArray(accountIdsJson);
+                    for (int i = 0; i < arr.length(); i++) {
+                        long id = arr.optLong(i, -1L);
+                        if (id > 0L && canAccessAccount(id) && !allowed.contains(id)) {
+                            allowed.add(id);
+                        }
+                    }
+                }
+                pinTextChannelAccounts(pluginTextChannelOwner(pluginId), allowed);
+                res.put("ok", true);
+                res.put("count", allowed.size());
+            } catch (Exception ignored) {
+                try {
+                    res.put("ok", false);
+                    res.put("count", 0);
+                } catch (Exception ignored2) {
+                }
+            }
+            return res.toString();
+        }
+
+        @JavascriptInterface
+        public void sendTurnToAccount(String requestId, long accountId, String prompt, boolean newChat, String stopMarker) {
+            runOnUiThread(() -> {
+                if (!isCurrent()) return;
+                if (!canAccessAccount(accountId)) {
+                    emitFuelErrorToPlugin(requestId, accountId, "PERMISSION_DENIED", "Plugin lacks muse.fuel.multi permission for target account");
+                    return;
+                }
+                sendTextChannelTurn(requestId, accountId, prompt, newChat, stopMarker,
+                        pluginTextChannelOwner(pluginId), new TextChannelCallback() {
+                            @Override
+                            public void onDelta(String reqId, long accId, String text) {
+                                if (!isCurrent()) return;
+                                try {
+                                    JSONObject out = new JSONObject();
+                                    out.put("event", "fuelDelta");
+                                    out.put("requestId", reqId);
+                                    out.put("accountId", accId);
+                                    out.put("text", text != null ? text : "");
+                                    dispatchToPluginWebView(out);
+                                } catch (Exception ignored) {
+                                }
+                            }
+
+                            @Override
+                            public void onDone(String reqId, long accId, String text, long durationMs, boolean truncated) {
+                                if (!isCurrent()) return;
+                                try {
+                                    JSONObject out = new JSONObject();
+                                    out.put("event", "fuelDone");
+                                    out.put("requestId", reqId);
+                                    out.put("accountId", accId);
+                                    out.put("text", text != null ? text : "");
+                                    out.put("fuelMode", "direct");
+                                    out.put("durationMs", durationMs);
+                                    out.put("truncated", truncated);
+                                    dispatchToPluginWebView(out);
+                                } catch (Exception ignored) {
+                                }
+                            }
+
+                            @Override
+                            public void onError(String reqId, long accId, String code, String message) {
+                                if (!isCurrent()) return;
+                                emitFuelErrorToPlugin(reqId, accId, code, message);
+                            }
+                        });
+            });
+        }
+
+        @JavascriptInterface
+        public void cancelTextChannelRequest(String requestId) {
+            runOnUiThread(() -> {
+                if (!isCurrent()) return;
+                MuseTextChannelRouter.Request target = textChannelRouter.findRequest(requestId);
+                if (target != null && pluginTextChannelOwner(pluginId).equals(target.ownerTag)) {
+                    MainActivity.this.cancelTextChannelRequest(requestId);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void cancelTextChannelAccount(long accountId) {
+            runOnUiThread(() -> {
+                if (!isCurrent() || !canAccessAccount(accountId)) return;
+                MuseTextChannelRouter.Request active = textChannelRouter.getActiveRequest(accountId);
+                if (active != null && pluginTextChannelOwner(pluginId).equals(active.ownerTag)) {
+                    MainActivity.this.cancelTextChannelRequest(active.requestId);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void releaseTextChannel() {
+            runOnUiThread(() -> {
+                if (!isCurrent()) return;
+                releaseTextChannelOwner(pluginTextChannelOwner(pluginId));
+            });
+        }
+
+        @JavascriptInterface
+        public void peekAccountChat(long accountId) {
+            runOnUiThread(() -> {
+                if (!isCurrent() || !canAccessAccount(accountId)) return;
+                enterTextChannelPeekMode(accountId);
             });
         }
 
@@ -9397,6 +10574,7 @@ public class MainActivity extends AppCompatActivity {
     private void initSharedSpaceUi() {
         sharedSpaceEnabled = store.isSharedSpaceEnabled();
         sharedAutoArchiveEnabled = store.isSharedSpaceAutoArchive();
+        networkConcurrency = store.getNetworkConcurrency();
         try {
             sharedSpace = new SharedSpaceStore(new File(getFilesDir(), "shared_space"));
             workflowEngine = new WorkflowEngine(sharedSpace);
@@ -9894,7 +11072,9 @@ public class MainActivity extends AppCompatActivity {
         listBox.setOrientation(LinearLayout.VERTICAL);
         List<CheckBox> boxes = new ArrayList<>(accounts.size());
 
-        AlertDialog dialog = new AlertDialog.Builder(this)
+        AlertDialog dialog = new AlertDialog.Builder(this,
+                darkTheme ? androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert
+                        : androidx.appcompat.R.style.Theme_AppCompat_Light_Dialog_Alert)
                 .setTitle(titleRes)
                 .setView(root)
                 .setPositiveButton(R.string.gs_done, null)
@@ -11732,44 +12912,39 @@ public class MainActivity extends AppCompatActivity {
 
     private void showPoolBarMoreMenu(View anchor, MergedPoolStore.MergedAccountPool pool) {
         if (pool == null) return;
-        String onText = getString(R.string.gs_state_on);
-        String offText = getString(R.string.gs_state_off);
         List<OverflowMenuItem> items = new ArrayList<>();
-        items.add(new OverflowMenuItem(getString(R.string.pool_menu_new_chat), null, false, false, false,
-                () -> startMergedPoolNewChat(pool.id)));
-        items.add(new OverflowMenuItem(getString(R.string.pool_menu_manual_handoff), null, false, false, false,
-                () -> performMergedPoolHandoff(pool.id, false, "manual", false)));
-        items.add(new OverflowMenuItem(getString(R.string.pool_menu_history), null, false, false, false,
-                () -> showMergedPoolHistoryDialog(pool)));
         items.add(new OverflowMenuItem(
-                getString(R.string.pool_menu_auto_fmt, "").replace("：", "").replace(":", "").trim(),
-                pool.autoHandoffOnQuota ? onText : offText,
-                pool.autoHandoffOnQuota, false, true, () -> {
-            if (mergedPools == null) return;
-            mergedPools.setAutoHandoffOnQuota(pool.id, !pool.autoHandoffOnQuota);
-            refreshMergedPoolBar();
-            MergedPoolStore.MergedAccountPool fp = mergedPools.getPool(pool.id);
-            if (fp != null && currentWebView != null) syncQuotaGuardForWebView(currentWebView, fp, store.getCurrentId());
-        }));
+                getString(R.string.pool_menu_network),
+                formatPoolNetworkBadge(pool),
+                pool.networkEnabled && MergedPoolStore.NETWORK_STATUS_READY.equals(pool.networkStatus),
+                false, false, () -> showPoolNetworkStatusDialog(pool)));
         items.add(new OverflowMenuItem(
-                getString(R.string.pool_menu_sticky_fmt, "").replace("：", "").replace(":", "").trim(),
-                pool.heavyMediaSticky ? onText : offText,
-                pool.heavyMediaSticky, false, false, () -> {
-            if (mergedPools == null) return;
-            mergedPools.setHeavyMediaSticky(pool.id, !pool.heavyMediaSticky);
-            refreshMergedPoolBar();
-        }));
-        items.add(new OverflowMenuItem(getString(R.string.pool_menu_config), null, false, false, true,
-                () -> openPoolConfig(pool.id)));
+                getString(R.string.pool_menu_sync_roster),
+                null, false, false, false, () -> syncPoolRosterToHubNow(pool)));
+        items.add(new OverflowMenuItem(
+                getString(R.string.pool_menu_switch_hub),
+                null, false, false, true, () -> showSwitchPoolHubDialog(pool)));
         items.add(new OverflowMenuItem(getString(R.string.pool_btn_edit_members), null, false, false, false,
                 () -> showEditMergedPoolDialog(pool)));
+        items.add(new OverflowMenuItem(getString(R.string.pool_menu_config), null, false, false, false,
+                () -> openPoolConfig(pool.id)));
+        items.add(new OverflowMenuItem(getString(R.string.pool_btn_dissolve), null, false, true, true,
+                () -> confirmDissolveMergedPool(pool)));
         showOverflowMenuPopup(anchor, items);
     }
 
     private void showPoolCardMenu(View anchor, MergedPoolStore.MergedAccountPool pool) {
         if (pool == null) return;
         List<OverflowMenuItem> items = new ArrayList<>();
-        items.add(new OverflowMenuItem(getString(R.string.pool_menu_config), null, false, false, false,
+        items.add(new OverflowMenuItem(
+                getString(R.string.pool_menu_network),
+                formatPoolNetworkBadge(pool),
+                pool.networkEnabled && MergedPoolStore.NETWORK_STATUS_READY.equals(pool.networkStatus),
+                false, false, () -> showPoolNetworkStatusDialog(pool)));
+        items.add(new OverflowMenuItem(
+                getString(R.string.pool_menu_switch_hub),
+                null, false, false, false, () -> showSwitchPoolHubDialog(pool)));
+        items.add(new OverflowMenuItem(getString(R.string.pool_menu_config), null, false, false, true,
                 () -> openPoolConfig(pool.id)));
         items.add(new OverflowMenuItem(getString(R.string.cd_rename), null, false, false, false, () -> {
             editPoolId = pool.id;
@@ -11779,8 +12954,6 @@ public class MainActivity extends AppCompatActivity {
         }));
         items.add(new OverflowMenuItem(getString(R.string.pool_btn_edit_members), null, false, false, false,
                 () -> showEditMergedPoolDialog(pool)));
-        items.add(new OverflowMenuItem(getString(R.string.pool_menu_history), null, false, false, false,
-                () -> showMergedPoolHistoryDialog(pool)));
         items.add(new OverflowMenuItem(getString(R.string.pool_btn_dissolve), null, false, true, true,
                 () -> confirmDissolveMergedPool(pool)));
         showOverflowMenuPopup(anchor, items);
@@ -11873,15 +13046,20 @@ public class MainActivity extends AppCompatActivity {
 
     private View makeRailPoolTile(Context tc, MergedPoolStore.MergedAccountPool pool, List<Account> members) {
         long curId = store.getCurrentId();
+        long hubId = pool.networkEnabled ? MergedPoolStore.resolveHubAccountId(pool) : -1L;
         boolean isActive = false;
         Account activeMember = members.get(0);
         for (Account m : members) {
-            if (m.id == curId) {
-                isActive = true;
-                activeMember = m;
-                break;
+            if (m.id == curId) isActive = true;
+            if (hubId > 0L) {
+                if (m.id == hubId) activeMember = m;
+            } else {
+                if (m.id == curId) {
+                    activeMember = m;
+                    break;
+                }
+                if (m.id == pool.activeAccountId) activeMember = m;
             }
-            if (m.id == pool.activeAccountId) activeMember = m;
         }
 
         FrameLayout wrap = new FrameLayout(tc);
@@ -11930,15 +13108,20 @@ public class MainActivity extends AppCompatActivity {
     private View makeDrawerPoolCard(Context tc, MergedPoolStore.MergedAccountPool pool, List<Account> members, boolean forceExpanded) {
         long now = System.currentTimeMillis();
         long curId = store.getCurrentId();
+        long hubId = pool.networkEnabled ? MergedPoolStore.resolveHubAccountId(pool) : -1L;
         boolean isActive = false;
         Account activeMember = members.get(0);
         for (Account m : members) {
-            if (m.id == curId) {
-                isActive = true;
-                activeMember = m;
-                break;
+            if (m.id == curId) isActive = true;
+            if (hubId > 0L) {
+                if (m.id == hubId) activeMember = m;
+            } else {
+                if (m.id == curId) {
+                    activeMember = m;
+                    break;
+                }
+                if (m.id == pool.activeAccountId) activeMember = m;
             }
-            if (m.id == pool.activeAccountId) activeMember = m;
         }
         int healthy = mergedPools.countHealthyMembers(pool, now);
         int cooled = members.size() - healthy;
@@ -12050,6 +13233,15 @@ public class MainActivity extends AppCompatActivity {
             subLine = getString(R.string.pool_sub_cool_short_fmt, activeMember.name, cooled);
         } else {
             subLine = getString(R.string.pool_sub_ready_short_fmt, activeMember.name, healthy);
+        }
+        if (pool.networkEnabled) {
+            if (MergedPoolStore.NETWORK_STATUS_READY.equals(pool.networkStatus)) {
+                subLine += " · " + getString(R.string.pool_net_badge_ready_short);
+            } else if (MergedPoolStore.NETWORK_STATUS_PROVISIONING.equals(pool.networkStatus)) {
+                subLine += " · " + getString(R.string.pool_net_badge_provisioning_short);
+            } else {
+                subLine += " · " + getString(R.string.pool_net_badge_partial_short);
+            }
         }
         TextView tvSub = new TextView(tc);
         tvSub.setText(subLine);
@@ -12187,12 +13379,27 @@ public class MainActivity extends AppCompatActivity {
         info.addView(tvName);
 
         int tier = MergedPoolStore.classifyMemberTier(pool, m.id, now);
-        String dot = tier == MergedPoolStore.TIER_EXHAUSTED ? ("🔴 " + getString(R.string.pool_member_cool))
-                : (tier == MergedPoolStore.TIER_BALANCE_ONLY ? ("🟡 " + (isCur ? getString(R.string.pool_member_active) : getString(R.string.pool_member_idle)))
-                : (isCur ? ("🔵 " + getString(R.string.pool_member_active)) : ("🟢 " + getString(R.string.pool_member_idle))));
+        String dot;
+        if (pool.networkEnabled) {
+            long hubId = MergedPoolStore.resolveHubAccountId(pool);
+            if (m.id == hubId) {
+                dot = "🔵 " + getString(R.string.pool_net_role_hub);
+            } else if (st != null && MergedPoolStore.PEER_STATE_READY.equals(st.networkPeerState)) {
+                dot = "🟢 " + getString(R.string.pool_net_state_ready);
+            } else if (st != null && MergedPoolStore.PEER_STATE_FAILED.equals(st.networkPeerState)) {
+                dot = "🔴 " + getString(R.string.pool_net_state_failed_fmt,
+                        formatNetworkError(st.networkError));
+            } else {
+                dot = "⚪ " + getString(R.string.pool_net_state_pending);
+            }
+        } else {
+            dot = tier == MergedPoolStore.TIER_EXHAUSTED ? ("🔴 " + getString(R.string.pool_member_cool))
+                    : (tier == MergedPoolStore.TIER_BALANCE_ONLY ? ("🟡 " + (isCur ? getString(R.string.pool_member_active) : getString(R.string.pool_member_idle)))
+                    : (isCur ? ("🔵 " + getString(R.string.pool_member_active)) : ("🟢 " + getString(R.string.pool_member_idle))));
+        }
         AccountProfileSyncHelper.DrawerQuotaState memberQs = resolveDrawerQuotaState(m, st, now);
         boolean showQuotaBar = m.logged || memberQs.weeklyKnown || !memberQs.extraQuotaB.isEmpty();
-        String metaText = showQuotaBar ? dot : (dot + " · " + getString(R.string.pool_member_uses_fmt, uses));
+        String metaText = (showQuotaBar || pool.networkEnabled) ? dot : (dot + " · " + getString(R.string.pool_member_uses_fmt, uses));
         TextView tvMeta = new TextView(tc);
         tvMeta.setText(metaText);
         tvMeta.setTextColor(tier == MergedPoolStore.TIER_EXHAUSTED ? 0xFFF87171
@@ -12250,14 +13457,20 @@ public class MainActivity extends AppCompatActivity {
         MergedPoolStore.MergedAccountPool pool = mergedPools.getPool(poolId);
         if (pool == null || pool.memberAccountIds.isEmpty()) return;
         mergedPools.setActivePoolId(pool.id);
-        long targetId = pool.memberAccountIds.contains(pool.activeAccountId)
-                ? pool.activeAccountId : pool.memberAccountIds.get(0);
-        if (store.getCurrentId() != targetId) {
+        long hubId = MergedPoolStore.resolveHubAccountId(pool);
+        long targetId = hubId > 0L ? hubId
+                : (pool.memberAccountIds.contains(pool.activeAccountId)
+                ? pool.activeAccountId : pool.memberAccountIds.get(0));
+        mergedPools.setPoolActiveMember(pool.id, targetId);
+        if (store.getCurrentId() != targetId || currentWebView == null) {
             switchTo(targetId, false);
         } else {
             refreshMergedPoolBar();
             if (drawerLayout != null && drawerLayout.isDrawerOpen(drawerContent)) {
                 drawerLayout.closeDrawer(drawerContent);
+            }
+            if (pool.networkEnabled) {
+                warmUpNetworkPoolMembers(pool);
             }
         }
     }
@@ -12277,7 +13490,14 @@ public class MainActivity extends AppCompatActivity {
         mergedPoolBar.setVisibility(View.VISIBLE);
         if (poolBarTitle != null) poolBarTitle.setText(pool.name);
         if (btnPoolActiveMember != null) {
-            String acctName = acct != null ? acct.name : ("Muse " + curId);
+            String rawName = acct != null ? acct.name : ("Muse " + curId);
+            String acctName = rawName;
+            if (pool.networkEnabled) {
+                long hubId = MergedPoolStore.resolveHubAccountId(pool);
+                acctName = (curId == hubId
+                        ? (isEffectiveChinese() ? "主号 " : "Hub ")
+                        : (isEffectiveChinese() ? "子号 " : "Worker ")) + rawName;
+            }
             MergedPoolStore.PoolMemberStats curSt = pool.memberStats.get(String.valueOf(curId));
             boolean weeklyKnown = (curSt != null && curSt.weeklyPercentUsed >= 0)
                     || (acct != null && acct.weeklyPercentUsed >= 0);
@@ -12356,7 +13576,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void injectPoolHistoryIntoWebView(WebView wv, MergedPoolStore.MergedAccountPool pool) {
-        if (wv == null || pool == null) return;
+        if (wv == null || pool == null || pool.networkEnabled) return;
         Set<Long> memberSet = new HashSet<>(pool.memberAccountIds);
         wv.evaluateJavascript(MergedPoolBridgeHelper.buildInjectMergedHistoryScript(
                 pool.name, pool.threads, wv.getUrl(),
@@ -12414,6 +13634,10 @@ public class MainActivity extends AppCompatActivity {
 
     private void syncQuotaGuardForWebView(WebView wv, MergedPoolStore.MergedAccountPool pool, long accountId) {
         if (wv == null || pool == null || mergedPools == null) return;
+        if (pool.networkEnabled) {
+            wv.evaluateJavascript(MergedPoolBridgeHelper.buildSetQuotaGuardScript("allow"), null);
+            return;
+        }
         MergedPoolStore.QuotaDecision dec = mergedPools.evaluateQuotaAction(pool.id, accountId, System.currentTimeMillis());
         String mode = "allow";
         if (MergedPoolStore.QUOTA_ACTION_SILENT_SWITCH_WEEKLY.equals(dec.action)) {
@@ -12516,11 +13740,11 @@ public class MainActivity extends AppCompatActivity {
             }
         }
         wv.evaluateJavascript(MergedPoolBridgeHelper.buildStartBridgeScript(
-                pool.id, pool.name, accountId, grant.seed, grant.allowScan), null);
+                pool.id, pool.name, accountId, grant.seed, grant.allowScan, pool.networkEnabled), null);
         wv.evaluateJavascript(MergedPoolBridgeHelper.buildUsageProbeScript(accountId), null);
         wv.evaluateJavascript(MergedPoolBridgeHelper.buildRefreshUsageScript(true), null);
         syncQuotaGuardForWebView(wv, pool, accountId);
-        if (!pool.threads.isEmpty()) {
+        if (!pool.networkEnabled && !pool.threads.isEmpty()) {
             injectPoolHistoryIntoWebView(wv, pool);
         }
     }
@@ -12578,11 +13802,30 @@ public class MainActivity extends AppCompatActivity {
             if (waiter != null) waiter.onSnapshot(ev);
             return;
         }
+        if (ev.type != null && ev.type.startsWith("NET_")) {
+            if ("NET_RPC_DIAG".equals(ev.type)) {
+                android.util.Log.i("MuseNetRpc", "diag acct=" + accountId + " detail=" + ev.detail);
+            } else if ("NET_HUB_LIVE_PEERS".equals(ev.type)) {
+                android.util.Log.i("MuseNetRpc", "live_peers acct=" + accountId + " detail=" + ev.detail);
+                handleHubLivePeersCheck(accountId, ev);
+            } else if ("NET_DISMISS_SHEET".equals(ev.type)) {
+                dispatchTrustedWebViewBackdropTap(accountId);
+            } else if ("NET_UNPAIR_DONE".equals(ev.type)) {
+                android.util.Log.i("MuseNetRpc", "unpair acct=" + accountId + " detail=" + ev.detail);
+                handleNetworkUnpairEvent(accountId, ev);
+            } else {
+                android.util.Log.i("MuseNetRpc", "prov acct=" + accountId + " type=" + ev.type + " detail=" + ev.detail);
+                handleNetworkProvisionEvent(accountId, ev);
+            }
+            return;
+        }
         MergedPoolStore.MergedAccountPool pool = mergedPools.findPoolForAccount(accountId);
         if (pool == null) return;
 
         if ("NEW_CHAT_REQUEST".equals(ev.type)) {
-            startMergedPoolNewChat(pool.id);
+            if (!pool.networkEnabled) {
+                startMergedPoolNewChat(pool.id);
+            }
         } else if ("THREAD_TITLE".equals(ev.type) && !ev.url.isEmpty() && !ev.title.isEmpty()) {
             mergedPools.upsertThread(pool.id, accountId, resolveAccountName(accountId), ev.url, ev.title, 0L, null, null, System.currentTimeMillis());
             if (currentWebView != null) {
@@ -12622,7 +13865,7 @@ public class MainActivity extends AppCompatActivity {
             }
             WebView wv = webViews.get(accountId);
             if (wv != null) syncQuotaGuardForWebView(wv, fresh, accountId);
-            if (store.getCurrentId() == accountId) {
+            if (store.getCurrentId() == accountId && !fresh.networkEnabled) {
                 if (ev.weeklyPercentUsed >= 85) {
                     probeOtherWarmMembersQuota(fresh, accountId);
                 }
@@ -12653,7 +13896,7 @@ public class MainActivity extends AppCompatActivity {
 
     private void handlePoolQuotaOrPreSend(MergedPoolStore.MergedAccountPool pool, long accountId,
                                           MergedPoolBridgeHelper.ParsedPoolEvent ev) {
-        if (pool == null || mergedPools == null) return;
+        if (pool == null || mergedPools == null || pool.networkEnabled) return;
         long now = System.currentTimeMillis();
         boolean isPreSend = "PRE_SEND_GUARD".equals(ev.type);
         if (!isPreSend) {
@@ -12827,6 +14070,22 @@ public class MainActivity extends AppCompatActivity {
     private void startMergedPoolNewChat(String poolId) {
         if (mergedPools == null) return;
         MergedPoolStore.MergedAccountPool prePool = mergedPools.getPool(poolId);
+        if (prePool != null && prePool.networkEnabled) {
+            long hubId = MergedPoolStore.resolveHubAccountId(prePool);
+            if (hubId > 0L) {
+                mergedPools.setActivePoolId(prePool.id);
+                mergedPools.setPoolActiveMember(prePool.id, hubId);
+                if (store.getCurrentId() != hubId || currentWebView == null) {
+                    switchTo(hubId, false);
+                }
+                if (currentWebView != null) {
+                    currentWebView.loadUrl(MergedPoolBridgeHelper.NEW_THREAD_URL);
+                }
+                renderAccounts();
+                refreshMergedPoolBar();
+            }
+            return;
+        }
         long now = System.currentTimeMillis();
         if (prePool != null
                 && MergedPoolStore.areAllWeeklyQuotasExhausted(prePool, now)
@@ -13309,11 +14568,12 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private interface PoolPickCallback {
-        void onConfirmed(String poolName, List<Long> accountIds);
+        void onConfirmed(String poolName, long hubAccountId, List<Long> orderedMemberIds);
     }
 
     private void showPoolMembersDialog(int titleRes, String defaultName, List<Account> candidates,
-                                       Set<Long> preselected, int minSelect, PoolPickCallback callback) {
+                                       long initialHubId, Set<Long> preselectedWorkers,
+                                       int minWorkers, PoolPickCallback callback) {
         Context tc = themedContext();
         int textPrimary = ContextCompat.getColor(tc, R.color.text_primary);
         int textMuted = ContextCompat.getColor(tc, R.color.text_muted);
@@ -13333,65 +14593,150 @@ public class MainActivity extends AppCompatActivity {
         input.setHintTextColor(textMuted);
         root.addView(input);
 
-        TextView hint = new TextView(tc);
-        hint.setText(R.string.pool_pick_members_hint);
-        hint.setTextColor(textMuted);
-        hint.setTextSize(11.5f);
-        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+        TextView hubLabel = new TextView(tc);
+        hubLabel.setText(R.string.pool_pick_hub_label);
+        hubLabel.setTextColor(textPrimary);
+        hubLabel.setTextSize(12.5f);
+        hubLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams hllp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        hlp.topMargin = dp(8);
-        hlp.bottomMargin = dp(6);
-        hint.setLayoutParams(hlp);
-        root.addView(hint);
+        hllp.topMargin = dp(10);
+        hllp.bottomMargin = dp(4);
+        hubLabel.setLayoutParams(hllp);
+        root.addView(hubLabel);
+
+        List<String> hubNames = new ArrayList<>(candidates.size());
+        int initialHubPos = 0;
+        for (int i = 0; i < candidates.size(); i++) {
+            hubNames.add(candidates.get(i).name);
+            if (candidates.get(i).id == initialHubId) initialHubPos = i;
+        }
+        Spinner hubSpinner = new Spinner(tc);
+        int bgSurface = darkTheme ? 0xFF2B2B2E : 0xFFFFFFFF;
+        ArrayAdapter<String> hubAdapter = new ArrayAdapter<String>(tc, android.R.layout.simple_spinner_item, hubNames) {
+            @Override
+            public View getView(int position, View convertView, ViewGroup parent) {
+                View v = super.getView(position, convertView, parent);
+                if (v instanceof TextView) {
+                    ((TextView) v).setTextColor(textPrimary);
+                    ((TextView) v).setTextSize(14f);
+                }
+                return v;
+            }
+
+            @Override
+            public View getDropDownView(int position, View convertView, ViewGroup parent) {
+                View v = super.getDropDownView(position, convertView, parent);
+                v.setBackgroundColor(bgSurface);
+                if (v instanceof TextView) {
+                    ((TextView) v).setTextColor(textPrimary);
+                    ((TextView) v).setTextSize(14f);
+                }
+                return v;
+            }
+        };
+        hubAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        hubSpinner.setAdapter(hubAdapter);
+        hubSpinner.setSelection(initialHubPos);
+        root.addView(hubSpinner);
+
+        TextView workerLabel = new TextView(tc);
+        workerLabel.setText(R.string.pool_pick_workers_label);
+        workerLabel.setTextColor(textPrimary);
+        workerLabel.setTextSize(12.5f);
+        workerLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams wllp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        wllp.topMargin = dp(10);
+        wllp.bottomMargin = dp(4);
+        workerLabel.setLayoutParams(wllp);
+        root.addView(workerLabel);
 
         ScrollView scroller = new ScrollView(tc);
         LinearLayout list = new LinearLayout(tc);
         list.setOrientation(LinearLayout.VERTICAL);
         List<CheckBox> boxes = new ArrayList<>(candidates.size());
 
-        AlertDialog dialog = new AlertDialog.Builder(this)
+        AlertDialog dialog = new AlertDialog.Builder(this,
+                darkTheme ? androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert
+                        : androidx.appcompat.R.style.Theme_AppCompat_Light_Dialog_Alert)
                 .setTitle(titleRes)
                 .setView(root)
                 .setPositiveButton(R.string.gs_done, null)
                 .setNegativeButton(R.string.btn_cancel, null)
                 .create();
 
-        Runnable updateOk = () -> {
+        Runnable updateOkAndHubMask = () -> {
+            int selHubIdx = Math.max(0, Math.min(candidates.size() - 1, hubSpinner.getSelectedItemPosition()));
+            int workerCount = 0;
+            for (int i = 0; i < candidates.size(); i++) {
+                CheckBox cb = boxes.get(i);
+                if (i == selHubIdx) {
+                    cb.setChecked(false);
+                    cb.setVisibility(View.GONE);
+                } else {
+                    cb.setVisibility(View.VISIBLE);
+                    if (cb.isChecked()) workerCount++;
+                }
+            }
             Button ok = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
-            if (ok == null) return;
-            int count = 0;
-            for (CheckBox cb : boxes) if (cb.isChecked()) count++;
-            ok.setEnabled(count >= minSelect);
+            if (ok != null) ok.setEnabled(workerCount >= minWorkers);
         };
 
         for (Account a : candidates) {
             CheckBox cb = new CheckBox(tc);
             cb.setText(a.name);
             cb.setTextColor(textPrimary);
-            cb.setChecked(preselected != null && preselected.contains(a.id));
-            cb.setOnCheckedChangeListener((b, c) -> updateOk.run());
+            cb.setChecked(preselectedWorkers != null && preselectedWorkers.contains(a.id));
+            cb.setOnCheckedChangeListener((b, c) -> updateOkAndHubMask.run());
             boxes.add(cb);
             list.addView(cb);
         }
         scroller.addView(list);
         scroller.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Math.min(dp(220), dp(46) * candidates.size())));
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.min(dp(190), dp(46) * Math.max(1, candidates.size() - 1))));
         root.addView(scroller);
 
+        TextView netHint = new TextView(tc);
+        netHint.setText(R.string.pool_create_auto_network_hint);
+        netHint.setTextColor(textMuted);
+        netHint.setTextSize(11f);
+        LinearLayout.LayoutParams nhlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        nhlp.topMargin = dp(8);
+        netHint.setLayoutParams(nhlp);
+        root.addView(netHint);
+
+        hubSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                updateOkAndHubMask.run();
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
+
         dialog.setOnShowListener(d -> {
-            updateOk.run();
+            updateOkAndHubMask.run();
             Button ok = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
             if (ok != null) {
                 ok.setOnClickListener(v -> {
-                    List<Long> chosen = new ArrayList<>();
+                    int selHubIdx = Math.max(0, Math.min(candidates.size() - 1, hubSpinner.getSelectedItemPosition()));
+                    long chosenHubId = candidates.get(selHubIdx).id;
+                    List<Long> ordered = new ArrayList<>();
+                    ordered.add(chosenHubId);
                     for (int i = 0; i < candidates.size(); i++) {
-                        if (boxes.get(i).isChecked()) chosen.add(candidates.get(i).id);
+                        if (i != selHubIdx && boxes.get(i).isChecked()) {
+                            ordered.add(candidates.get(i).id);
+                        }
                     }
-                    if (chosen.size() < minSelect) return;
+                    if (ordered.size() - 1 < minWorkers) return;
                     String nm = input.getText() != null ? input.getText().toString().trim() : "";
                     if (nm.isEmpty()) nm = defaultName;
                     dialog.dismiss();
-                    callback.onConfirmed(nm, chosen);
+                    callback.onConfirmed(nm, chosenHubId, ordered);
                 });
             }
         });
@@ -13408,14 +14753,29 @@ public class MainActivity extends AppCompatActivity {
             toast(getString(R.string.toast_pool_need_two));
             return;
         }
+        boolean hasActiveAccount = currentWebView != null
+                && (standbyState == null || standbyState.getVisibility() != View.VISIBLE);
+        long defaultHub = eligible.get(0).id;
+        if (hasActiveAccount) {
+            long curId = store.getCurrentId();
+            for (Account a : eligible) {
+                if (a.id == curId) {
+                    defaultHub = curId;
+                    break;
+                }
+            }
+        }
         showPoolMembersDialog(R.string.pool_dialog_create_title, getString(R.string.pool_name_default),
-                eligible, null, 2, (name, ids) -> {
+                eligible, defaultHub, null, 1, (name, hubId, orderedIds) -> {
                     try {
-                        MergedPoolStore.MergedAccountPool created = mergedPools.createPool(name, ids);
+                        MergedPoolStore.MergedAccountPool created = mergedPools.createPool(
+                                name, orderedIds, true, System.currentTimeMillis());
+                        mergedPools.setPoolNetworkConfig(created.id, true, hubId,
+                                MergedPoolStore.NETWORK_STATUS_PROVISIONING);
                         renderAccounts();
                         refreshMergedPoolBar();
-                        toast(getString(R.string.toast_pool_created_fmt, created.name));
                         activateMergedPool(created.id);
+                        startNetworkProvisioning(created.id, false, null, true);
                     } catch (Exception ex) {
                         toast(getString(R.string.toast_pool_error_fmt, ex.getMessage()));
                     }
@@ -13429,66 +14789,2093 @@ public class MainActivity extends AppCompatActivity {
             MergedPoolStore.MergedAccountPool owner = mergedPools.findPoolForAccount(a.id);
             if (owner == null || owner.id.equals(pool.id)) eligible.add(a);
         }
-        Set<Long> pre = new HashSet<>(pool.memberAccountIds);
-        showPoolMembersDialog(R.string.pool_dialog_edit_title, pool.name, eligible, pre, 1, (name, ids) -> {
-            List<Long> removed = new ArrayList<>();
-            for (Long old : pool.memberAccountIds) {
-                if (!ids.contains(old)) removed.add(old);
-            }
-            Runnable apply = () -> {
-                try {
-                    Map<Long, String> snaps = buildPoolAccountNameMap(pool);
-                    MergedPoolStore.PoolUpdateResult res = mergedPools.updatePoolMembers(
-                            pool.id, name, ids, snaps, System.currentTimeMillis());
-                    for (Long remId : res.removedAccountIds) {
-                        WebView wv = webViews.snapshot().get(remId);
-                        if (wv != null) wv.evaluateJavascript(MergedPoolBridgeHelper.buildStopScript(), null);
+        long oldHubId = MergedPoolStore.resolveHubAccountId(pool);
+        Set<Long> preWorkers = new HashSet<>();
+        for (Long id : pool.memberAccountIds) {
+            if (id != null && id != oldHubId) preWorkers.add(id);
+        }
+        showPoolMembersDialog(R.string.pool_dialog_edit_title, pool.name, eligible, oldHubId, preWorkers, 1,
+                (name, newHubId, orderedIds) -> {
+                    boolean hubChanged = newHubId != oldHubId;
+                    List<Long> removed = new ArrayList<>();
+                    for (Long old : pool.memberAccountIds) {
+                        if (!orderedIds.contains(old)) removed.add(old);
                     }
-                    if (!res.pool.memberAccountIds.contains(store.getCurrentId()) && !res.pool.memberAccountIds.isEmpty()) {
-                        switchTo(res.pool.activeAccountId, false);
+                    List<Long> unpairTargets = new ArrayList<>();
+                    if (pool.networkEnabled) {
+                        if (hubChanged) {
+                            for (Long id : pool.memberAccountIds) {
+                                // 旧主号与新主号之间本身已是双向互联，无需先断开再重连
+                                if (id != null && id != oldHubId && id != newHubId) unpairTargets.add(id);
+                            }
+                        } else {
+                            for (Long rem : removed) {
+                                if (rem != null && rem != oldHubId) unpairTargets.add(rem);
+                            }
+                        }
                     }
-                    renderAccounts();
-                    refreshMergedPoolBar();
-                    syncCurrentWebViewPoolHistory();
-                    toast(getString(R.string.toast_pool_updated_fmt, res.pool.name));
-                } catch (Exception ex) {
-                    toast(getString(R.string.toast_pool_error_fmt, ex.getMessage()));
-                }
-            };
-            if (!removed.isEmpty()) {
-                int orphan = 0;
-                for (MergedPoolStore.MergedPoolThread th : pool.threads) {
-                    if (removed.contains(th.accountId)) orphan++;
-                }
-                new AlertDialog.Builder(this)
-                        .setTitle(R.string.pool_dialog_edit_title)
-                        .setMessage(getString(R.string.pool_edit_remove_warn_fmt, removed.size(), orphan))
-                        .setPositiveButton(R.string.gs_done, (d, w) -> apply.run())
-                        .setNegativeButton(R.string.btn_cancel, null)
-                        .show();
+
+                    Runnable commitEdit = () -> {
+                        try {
+                            Map<Long, String> snaps = buildPoolAccountNameMap(pool);
+                            MergedPoolStore.PoolUpdateResult res = mergedPools.updatePoolMembers(
+                                    pool.id, name, orderedIds, snaps, System.currentTimeMillis());
+                            mergedPools.setPoolNetworkConfig(pool.id, true, newHubId, null);
+                            if (hubChanged) {
+                                for (Long id : orderedIds) {
+                                    if (id != null && id != newHubId) {
+                                        mergedPools.updateMemberNetworkState(pool.id, id, null, null,
+                                                MergedPoolStore.PEER_STATE_NONE, "", System.currentTimeMillis());
+                                    }
+                                }
+                            }
+                            mergedPools.recomputePoolNetworkStatus(pool.id);
+                            for (Long remId : res.removedAccountIds) {
+                                WebView wv = webViews.snapshot().get(remId);
+                                if (wv != null) wv.evaluateJavascript(MergedPoolBridgeHelper.buildStopScript(), null);
+                            }
+                            mergedPools.setPoolActiveMember(pool.id, newHubId);
+                            if (store.getCurrentId() != newHubId) {
+                                switchTo(newHubId, false);
+                            }
+                            renderAccounts();
+                            refreshMergedPoolBar();
+                            toast(getString(R.string.toast_pool_updated_fmt, res.pool.name));
+                            MergedPoolStore.MergedAccountPool fresh = mergedPools.getPool(pool.id);
+                            if (fresh != null && fresh.memberAccountIds.size() >= 2) {
+                                if (hubChanged || MergedPoolStore.countReadyNetworkPeers(fresh) < fresh.memberAccountIds.size()) {
+                                    Set<Long> preLinked = new HashSet<>();
+                                    if (hubChanged && orderedIds.contains(oldHubId)) {
+                                        MergedPoolStore.PoolMemberStats newHubOldSt = pool.memberStats.get(String.valueOf(newHubId));
+                                        if (newHubOldSt != null && MergedPoolStore.PEER_STATE_READY.equals(newHubOldSt.networkPeerState)) {
+                                            preLinked.add(oldHubId);
+                                        }
+                                    }
+                                    startNetworkProvisioning(pool.id, hubChanged, preLinked);
+                                } else if (!res.removedAccountIds.isEmpty()) {
+                                    syncPoolRosterToHubNow(fresh);
+                                }
+                            }
+                        } catch (Exception ex) {
+                            toast(getString(R.string.toast_pool_error_fmt, ex.getMessage()));
+                        }
+                    };
+
+                    if (!unpairTargets.isEmpty()) {
+                        String msg = hubChanged
+                                ? getString(R.string.pool_switch_hub_confirm_fmt, resolveAccountName(newHubId))
+                                : getString(R.string.pool_edit_remove_unpair_warn_fmt, unpairTargets.size());
+                        new AlertDialog.Builder(this)
+                                .setTitle(R.string.pool_dialog_edit_title)
+                                .setMessage(msg)
+                                .setPositiveButton(R.string.gs_done, (d, w) ->
+                                        startNetworkUnpairFlow(pool, oldHubId, unpairTargets,
+                                                getString(R.string.pool_net_unpair_title), commitEdit))
+                                .setNegativeButton(R.string.btn_cancel, null)
+                                .show();
+                    } else {
+                        commitEdit.run();
+                    }
+                });
+    }
+
+    private void showSwitchPoolHubDialog(MergedPoolStore.MergedAccountPool pool) {
+        if (pool == null || mergedPools == null || pool.memberAccountIds.size() < 2) return;
+        long oldHubId = MergedPoolStore.resolveHubAccountId(pool);
+        List<Long> workerIds = new ArrayList<>();
+        List<String> labels = new ArrayList<>();
+        long now = System.currentTimeMillis();
+        for (Long id : pool.memberAccountIds) {
+            if (id == null || id == oldHubId) continue;
+            workerIds.add(id);
+            Account a = store.findById(id);
+            MergedPoolStore.PoolMemberStats st = pool.memberStats.get(String.valueOf(id));
+            int rem = resolveMemberWeeklyRemainPct(a, st, now);
+            String label = resolveAccountName(id);
+            if (rem >= 0) label += " (" + getString(R.string.pool_member_weekly_rem_fmt, rem) + ")";
+            labels.add(label);
+        }
+        if (workerIds.isEmpty()) return;
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.pool_menu_switch_hub)
+                .setItems(labels.toArray(new String[0]), (d, which) -> {
+                    long newHubId = workerIds.get(which);
+                    List<Long> oldOtherWorkers = new ArrayList<>();
+                    for (Long id : pool.memberAccountIds) {
+                        // 旧主号与新主号本身已双向互联，只需解除旧主号与其他多余子号的连接
+                        if (id != null && id != oldHubId && id != newHubId) oldOtherWorkers.add(id);
+                    }
+                    MergedPoolStore.PoolMemberStats newHubOldSt = pool.memberStats.get(String.valueOf(newHubId));
+                    final boolean oldAndNewAlreadyLinked = newHubOldSt != null
+                            && MergedPoolStore.PEER_STATE_READY.equals(newHubOldSt.networkPeerState);
+                    Runnable finishSwap = () -> {
+                        List<Long> reordered = new ArrayList<>();
+                        reordered.add(newHubId);
+                        for (Long id : pool.memberAccountIds) {
+                            if (id != null && id != newHubId) reordered.add(id);
+                        }
+                        try {
+                            mergedPools.updatePoolMembers(pool.id, pool.name, reordered,
+                                    buildPoolAccountNameMap(pool), System.currentTimeMillis());
+                            mergedPools.setPoolNetworkConfig(pool.id, true, newHubId,
+                                    MergedPoolStore.NETWORK_STATUS_PROVISIONING);
+                            for (Long id : reordered) {
+                                if (id != newHubId) {
+                                    mergedPools.updateMemberNetworkState(pool.id, id, null, null,
+                                            MergedPoolStore.PEER_STATE_NONE, "", System.currentTimeMillis());
+                                }
+                            }
+                            mergedPools.setPoolActiveMember(pool.id, newHubId);
+                            renderAccounts();
+                            refreshMergedPoolBar();
+                            Set<Long> preLinked = new HashSet<>();
+                            if (oldAndNewAlreadyLinked) preLinked.add(oldHubId);
+                            startNetworkProvisioning(pool.id, true, preLinked);
+                        } catch (Exception ex) {
+                            toast(getString(R.string.toast_pool_error_fmt, ex.getMessage()));
+                        }
+                    };
+                    new AlertDialog.Builder(this,
+                            darkTheme ? androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert
+                                    : androidx.appcompat.R.style.Theme_AppCompat_Light_Dialog_Alert)
+                            .setTitle(R.string.pool_menu_switch_hub)
+                            .setMessage(getString(R.string.pool_switch_hub_confirm_fmt, resolveAccountName(newHubId)))
+                            .setPositiveButton(R.string.gs_done, (d2, w2) -> {
+                                if (pool.networkEnabled && !oldOtherWorkers.isEmpty()) {
+                                    startNetworkUnpairFlow(pool, oldHubId, oldOtherWorkers,
+                                            getString(R.string.pool_net_unpair_title), finishSwap);
+                                } else {
+                                    finishSwap.run();
+                                }
+                            })
+                            .setNegativeButton(R.string.btn_cancel, null)
+                            .show();
+                })
+                .setNegativeButton(R.string.btn_cancel, null)
+                .show();
+    }
+
+    private int resolveMemberWeeklyRemainPct(Account a, MergedPoolStore.PoolMemberStats st, long now) {
+        if (st != null && st.weeklyPercentUsed >= 0) {
+            return Math.max(0, 100 - MergedPoolStore.effectiveWeeklyPercent(st, now));
+        }
+        if (a != null && a.weeklyPercentUsed >= 0) {
+            int eff = (a.weeklyResetAtMs > 0L && now >= a.weeklyResetAtMs) ? 0 : a.weeklyPercentUsed;
+            return Math.max(0, 100 - eff);
+        }
+        return -1;
+    }
+
+    private List<MuseNetworkPoolHelper.WorkerRosterEntry> buildWorkerRosterEntries(MergedPoolStore.MergedAccountPool pool) {
+        List<MuseNetworkPoolHelper.WorkerRosterEntry> out = new ArrayList<>();
+        if (pool == null) return out;
+        long hubId = MergedPoolStore.resolveHubAccountId(pool);
+        long now = System.currentTimeMillis();
+        for (Long id : pool.memberAccountIds) {
+            if (id == null || id == hubId) continue;
+            MergedPoolStore.PoolMemberStats st = pool.memberStats.get(String.valueOf(id));
+            if (st != null && MergedPoolStore.PEER_STATE_FAILED.equals(st.networkPeerState)) continue;
+            Account a = store != null ? store.findById(id) : null;
+            String handle = st != null && st.networkHandle != null ? st.networkHandle : "";
+            int rem = resolveMemberWeeklyRemainPct(a, st, now);
+            out.add(new MuseNetworkPoolHelper.WorkerRosterEntry(resolveAccountName(id), handle, rem));
+        }
+        return out;
+    }
+
+    private void syncPoolRosterToHubNow(MergedPoolStore.MergedAccountPool pool) {
+        if (pool == null || mergedPools == null) return;
+        MergedPoolStore.MergedAccountPool fresh = mergedPools.getPool(pool.id);
+        if (fresh == null) return;
+        List<MuseNetworkPoolHelper.WorkerRosterEntry> roster = buildWorkerRosterEntries(fresh);
+        if (roster.isEmpty()) {
+            toast(getString(R.string.pool_net_roster_empty));
+            return;
+        }
+        long hubId = MergedPoolStore.resolveHubAccountId(fresh);
+        if (store.getCurrentId() != hubId || currentWebView == null) switchTo(hubId, false);
+        WebView hubWv = webViews.get(hubId);
+        if (hubWv == null) return;
+        String tok = "roster_" + System.currentTimeMillis();
+        hubWv.evaluateJavascript(MuseNetworkPoolHelper.buildHubSyncRosterScript(
+                tok, fresh.id, hubId, fresh.name, roster), null);
+        toast(getString(R.string.pool_net_roster_sent_fmt, roster.size()));
+    }
+
+    // ---------- Muse Network 零配置自动组网状态机 ----------
+
+    private static final class WorkerProvisionSlot {
+        final long workerId;
+        final String slotToken;
+        final List<String> hubPeersBefore = new ArrayList<>();
+        String phase = "HUB_INVITE";
+        String inviteUrl = "";
+        String relGenId = "";
+        String workerMuseId = "";
+        boolean workerWebViewReady;
+        boolean inviteUrlLoadAttempted;
+        Runnable pendingWorkerAction;
+        Runnable timeoutRunnable;
+
+        WorkerProvisionSlot(long workerId, String slotToken) {
+            this.workerId = workerId;
+            this.slotToken = slotToken;
+        }
+    }
+
+    private static final class NetworkProvisionSession {
+        final String runToken;
+        final String poolId;
+        final long hubAccountId;
+        final List<Long> workerIds;
+        final int concurrency;
+        final Set<Long> skipPairWorkerIds = new HashSet<>();
+        final List<Long> failedWorkerIds = new ArrayList<>();
+        final List<String> hubPeersBeforeWorker = new ArrayList<>();
+        final Set<Long> newlyAcceptedWorkers = new LinkedHashSet<>();
+        final Map<Long, String> newlyPairedHandles = new LinkedHashMap<>();
+        final Set<Long> readyWorkerIds = new LinkedHashSet<>();
+        final Map<String, WorkerProvisionSlot> activeSlots = new LinkedHashMap<>();
+        final boolean rollbackOnEmptySuccess;
+        int workerIndex;
+        int nextQueueIdx;
+        String phase = "";
+        String hubHandle = "";
+        String hubDisplayName = "";
+        String hubMuseId = "";
+        String currentInviteUrl = "";
+        String currentRelGenId = "";
+        String currentWorkerMuseId = "";
+        String lastFailureReason = "";
+        int successCount;
+        int failedCount;
+        AlertDialog dialog;
+        TextView tvStatus;
+        TextView tvDetail;
+        Runnable timeoutRunnable;
+        Runnable clipPollRunnable;
+        String initialClipboardSnapshot = "";
+        boolean hubPeersSnapshotReady;
+        long hubInviteStartedAtMs;
+        boolean inviteUrlLoadAttempted;
+
+        NetworkProvisionSession(String runToken, String poolId, long hubAccountId,
+                                List<Long> workerIds, boolean rollbackOnEmptySuccess, int concurrency) {
+            this.runToken = runToken;
+            this.poolId = poolId;
+            this.hubAccountId = hubAccountId;
+            this.workerIds = workerIds;
+            this.rollbackOnEmptySuccess = rollbackOnEmptySuccess;
+            this.concurrency = AccountsStore.clampNetworkConcurrency(concurrency);
+        }
+
+        boolean isConcurrentMode() {
+            return concurrency > 1 && workerIds.size() >= 2;
+        }
+
+        long currentWorkerId() {
+            return (workerIndex >= 0 && workerIndex < workerIds.size()) ? workerIds.get(workerIndex) : -1L;
+        }
+
+        boolean involvesAccount(long id) {
+            return id == hubAccountId || workerIds.contains(id);
+        }
+    }
+
+    private String formatPoolNetworkBadge(MergedPoolStore.MergedAccountPool pool) {
+        if (pool == null || !pool.networkEnabled) return getString(R.string.pool_net_badge_off);
+        int ready = MergedPoolStore.countReadyNetworkPeers(pool);
+        int total = pool.memberAccountIds.size();
+        if (MergedPoolStore.NETWORK_STATUS_PROVISIONING.equals(pool.networkStatus)) {
+            return getString(R.string.pool_net_badge_provisioning_short);
+        }
+        if (ready >= total && total >= 2) {
+            return getString(R.string.pool_net_badge_ready_fmt, ready, total);
+        }
+        return getString(R.string.pool_net_badge_partial_fmt, ready, total);
+    }
+
+    private String formatNetworkError(String code) {
+        if (code == null || code.trim().isEmpty()) return isEffectiveChinese() ? "未知错误" : "Unknown error";
+        String c = code.trim();
+        boolean zh = isEffectiveChinese();
+        if ("timeout_waiting_invite_link".equals(c) || "timeout_hub_invite".equals(c)) {
+            return zh ? "主号获取邀请链接超时" : "Hub invite link timeout";
+        }
+        if ("timeout_worker_accept".equals(c)) {
+            return zh ? "子号接受邀请超时" : "Worker accept timeout";
+        }
+        if ("timeout_hub_confirm".equals(c) || "timeout_hub_pair_confirm".equals(c)
+                || "timeout_hub_connections_verify".equals(c)) {
+            return zh ? "主号互联列表未检测到新子号" : "Hub connections did not show new peer";
+        }
+        if ("peer_not_connected_yet".equals(c)) {
+            return zh ? "互联连接尚未生效" : "Peer not connected yet";
+        }
+        if ("timeout_trust_rule".equals(c) || "timeout_grant_trust".equals(c)) {
+            return zh ? "写入全量互信规则超时" : "Trust rule timeout";
+        }
+        if ("invite_expired_or_invalid".equals(c)) {
+            return zh ? "邀请链接已失效" : "Invite expired";
+        }
+        if ("composer_not_found".equals(c)) {
+            return zh ? "页面未就绪（未找到输入框）" : "Chat box not ready";
+        }
+        return c;
+    }
+
+    private String activeNetStatusToken = "";
+    private String activeNetStatusPoolId = "";
+    private AlertDialog activeNetStatusDialog;
+
+    private String formatPoolNetworkStatusMessage(MergedPoolStore.MergedAccountPool fresh) {
+        long hubId = MergedPoolStore.resolveHubAccountId(fresh);
+        StringBuilder sb = new StringBuilder();
+        for (Long id : fresh.memberAccountIds) {
+            if (id == null) continue;
+            String name = resolveAccountName(id);
+            MergedPoolStore.PoolMemberStats st = fresh.memberStats.get(String.valueOf(id));
+            String handle = st != null && st.networkHandle != null && !st.networkHandle.isEmpty()
+                    ? (" (" + st.networkHandle + ")") : "";
+            String stateLabel;
+            if (id == hubId) {
+                stateLabel = getString(R.string.pool_net_role_hub);
+            } else if (st != null && MergedPoolStore.PEER_STATE_READY.equals(st.networkPeerState)) {
+                stateLabel = getString(R.string.pool_net_state_ready);
+            } else if (st != null && MergedPoolStore.PEER_STATE_FAILED.equals(st.networkPeerState)) {
+                stateLabel = getString(R.string.pool_net_state_failed_fmt,
+                        formatNetworkError(st.networkError));
             } else {
-                apply.run();
+                stateLabel = getString(R.string.pool_net_state_pending);
+            }
+            if (sb.length() > 0) sb.append('\n');
+            sb.append("• ").append(name).append(handle).append(" — ").append(stateLabel);
+        }
+        return sb.toString();
+    }
+
+    private void handleHubLivePeersCheck(long accountId, MergedPoolBridgeHelper.ParsedPoolEvent ev) {
+        if (mergedPools == null || ev == null || activeNetStatusToken.isEmpty()
+                || !activeNetStatusToken.equals(ev.token) || activeNetStatusPoolId.isEmpty()) return;
+        MergedPoolStore.MergedAccountPool pool = mergedPools.getPool(activeNetStatusPoolId);
+        if (pool == null) return;
+        long hubId = MergedPoolStore.resolveHubAccountId(pool);
+        if (accountId != hubId) return;
+        List<String> live = ev.peers != null ? ev.peers : Collections.emptyList();
+        boolean changed = false;
+        long now = System.currentTimeMillis();
+        Set<Integer> matchedLiveIdx = new HashSet<>();
+        for (Long id : pool.memberAccountIds) {
+            if (id == null || id == hubId) continue;
+            MergedPoolStore.PoolMemberStats st = pool.memberStats.get(String.valueOf(id));
+            String h = st != null && st.networkHandle != null ? st.networkHandle.trim() : "";
+            if (h.isEmpty()) continue;
+            int foundIdx = -1;
+            for (int i = 0; i < live.size(); i++) {
+                String lp = live.get(i);
+                if (lp != null && (lp.equalsIgnoreCase(h)
+                        || lp.toLowerCase(Locale.ROOT).contains(h.toLowerCase(Locale.ROOT))
+                        || h.toLowerCase(Locale.ROOT).contains(lp.toLowerCase(Locale.ROOT)))) {
+                    foundIdx = i;
+                    break;
+                }
+            }
+            if (foundIdx >= 0) {
+                matchedLiveIdx.add(foundIdx);
+            } else if (st != null && MergedPoolStore.PEER_STATE_READY.equals(st.networkPeerState)) {
+                mergedPools.updateMemberNetworkState(pool.id, id, null, null,
+                        MergedPoolStore.PEER_STATE_NONE, "", now);
+                changed = true;
+            }
+        }
+        // 若仍有无 handle 的 READY 子号，但实时在线列表中已没有任何未归属的 peer，说明其也已断联
+        int remainingUnmatchedLive = Math.max(0, live.size() - matchedLiveIdx.size());
+        if (remainingUnmatchedLive == 0) {
+            for (Long id : pool.memberAccountIds) {
+                if (id == null || id == hubId) continue;
+                MergedPoolStore.PoolMemberStats st = pool.memberStats.get(String.valueOf(id));
+                String h = st != null && st.networkHandle != null ? st.networkHandle.trim() : "";
+                if (h.isEmpty() && st != null && MergedPoolStore.PEER_STATE_READY.equals(st.networkPeerState)) {
+                    mergedPools.updateMemberNetworkState(pool.id, id, null, null,
+                            MergedPoolStore.PEER_STATE_NONE, "", now);
+                    changed = true;
+                }
+            }
+        }
+        if (changed) {
+            mergedPools.recomputePoolNetworkStatus(pool.id);
+            renderAccounts();
+            refreshMergedPoolBar();
+            MergedPoolStore.MergedAccountPool updated = mergedPools.getPool(pool.id);
+            if (updated != null && activeNetStatusDialog != null && activeNetStatusDialog.isShowing()) {
+                activeNetStatusDialog.setMessage(formatPoolNetworkStatusMessage(updated));
+            }
+        }
+    }
+
+    private void showPoolNetworkStatusDialog(MergedPoolStore.MergedAccountPool pool) {
+        if (pool == null || mergedPools == null) return;
+        MergedPoolStore.MergedAccountPool fresh = mergedPools.getPool(pool.id);
+        if (fresh == null) return;
+        long hubId = MergedPoolStore.resolveHubAccountId(fresh);
+        AlertDialog dlg = new AlertDialog.Builder(this,
+                darkTheme ? androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert
+                        : androidx.appcompat.R.style.Theme_AppCompat_Light_Dialog_Alert)
+                .setTitle(getString(R.string.pool_net_dialog_title_fmt, fresh.name))
+                .setMessage(formatPoolNetworkStatusMessage(fresh))
+                .setPositiveButton(R.string.pool_net_btn_provision,
+                        (d, w) -> startNetworkProvisioning(fresh.id, true))
+                .setNeutralButton(R.string.pool_net_btn_regrant_all,
+                        (d, w) -> startNetworkProvisioning(fresh.id, true))
+                .setNegativeButton(R.string.btn_cancel, null)
+                .create();
+        activeNetStatusPoolId = fresh.id;
+        activeNetStatusToken = "chk_" + System.currentTimeMillis();
+        activeNetStatusDialog = dlg;
+        dlg.setOnDismissListener(d -> {
+            if (activeNetStatusDialog == dlg) {
+                activeNetStatusDialog = null;
+                activeNetStatusToken = "";
+                activeNetStatusPoolId = "";
             }
         });
+        dlg.show();
+        // 静默用 0.3s RPC 向主号实时校对在线列表并刷新页面缓存，有外部解绑时立即更新弹窗状态
+        WebView hubWv = webViews.get(hubId);
+        if (hubWv != null && Boolean.TRUE.equals(webLoaded.get((int) hubId))
+                && MuseUrlHelper.isMusePage(hubWv.getUrl())
+                && activeNetProvision == null && activeNetUnpair == null) {
+            hubWv.evaluateJavascript(
+                    MuseNetworkPoolHelper.buildHubCheckConnectionsScript(activeNetStatusToken, fresh.id, hubId), null);
+        }
+    }
+
+    private void startNetworkProvisioning(String poolId, boolean forceAllWorkers) {
+        startNetworkProvisioning(poolId, forceAllWorkers, null, false);
+    }
+
+    private void startNetworkProvisioning(String poolId, boolean forceAllWorkers, Set<Long> preLinkedWorkers) {
+        startNetworkProvisioning(poolId, forceAllWorkers, preLinkedWorkers, false);
+    }
+
+    private void startNetworkProvisioning(String poolId, boolean forceAllWorkers,
+                                          Set<Long> preLinkedWorkers, boolean rollbackOnEmptySuccess) {
+        if (mergedPools == null || store == null || poolId == null || poolId.isEmpty()) return;
+        MergedPoolStore.MergedAccountPool pool = mergedPools.getPool(poolId);
+        if (pool == null || pool.memberAccountIds.size() < 2) {
+            toast(getString(R.string.toast_pool_need_two));
+            return;
+        }
+        cancelNetworkProvisioning(false);
+
+        long hubId = MergedPoolStore.resolveHubAccountId(pool);
+        mergedPools.setPoolNetworkConfig(pool.id, true, hubId, MergedPoolStore.NETWORK_STATUS_PROVISIONING);
+
+        List<Long> workers = new ArrayList<>();
+        for (Long id : pool.memberAccountIds) {
+            if (id == null || id == hubId) continue;
+            MergedPoolStore.PoolMemberStats st = pool.memberStats.get(String.valueOf(id));
+            if (forceAllWorkers || st == null || !MergedPoolStore.PEER_STATE_READY.equals(st.networkPeerState)) {
+                workers.add(id);
+            }
+        }
+        if (workers.isEmpty()) {
+            mergedPools.recomputePoolNetworkStatus(pool.id);
+            renderAccounts();
+            refreshMergedPoolBar();
+            toast(getString(R.string.pool_net_all_ready));
+            return;
+        }
+
+        String token = "net_" + System.currentTimeMillis() + "_" + (int) (Math.random() * 10000);
+        int conc = AccountsStore.clampNetworkConcurrency(networkConcurrency);
+        NetworkProvisionSession session = new NetworkProvisionSession(
+                token, pool.id, hubId, workers, rollbackOnEmptySuccess, conc);
+        if (preLinkedWorkers != null) session.skipPairWorkerIds.addAll(preLinkedWorkers);
+        MergedPoolStore.PoolMemberStats hubSt = pool.memberStats.get(String.valueOf(hubId));
+        if (hubSt != null) {
+            session.hubHandle = hubSt.networkHandle == null ? "" : hubSt.networkHandle;
+            session.hubDisplayName = hubSt.networkDisplayName == null ? "" : hubSt.networkDisplayName;
+        }
+        activeNetProvision = session;
+
+        if (drawerLayout != null && drawerContent != null && drawerLayout.isDrawerOpen(drawerContent)) {
+            drawerLayout.closeDrawer(drawerContent);
+        }
+
+        Context tc = themedContext();
+        LinearLayout box = new LinearLayout(tc);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(14), dp(20), dp(8));
+
+        TextView tvStatus = new TextView(tc);
+        tvStatus.setTextColor(ContextCompat.getColor(tc, R.color.text_primary));
+        tvStatus.setTextSize(14f);
+        tvStatus.setTypeface(Typeface.DEFAULT_BOLD);
+        box.addView(tvStatus);
+
+        TextView tvDetail = new TextView(tc);
+        tvDetail.setTextColor(ContextCompat.getColor(tc, R.color.text_muted));
+        tvDetail.setTextSize(12f);
+        tvDetail.setPadding(0, dp(6), 0, 0);
+        box.addView(tvDetail);
+
+        session.tvStatus = tvStatus;
+        session.tvDetail = tvDetail;
+        session.dialog = new AlertDialog.Builder(this,
+                darkTheme ? androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert
+                        : androidx.appcompat.R.style.Theme_AppCompat_Light_Dialog_Alert)
+                .setTitle(R.string.pool_net_progress_title)
+                .setView(box)
+                .setCancelable(false)
+                .setNegativeButton(R.string.btn_cancel, (d, w) -> cancelNetworkProvisioning(true))
+                .create();
+        session.dialog.show();
+
+        renderAccounts();
+        if (session.isConcurrentMode()) {
+            startConcurrentNetworkProvisioning(session);
+        } else {
+            runNextNetworkWorker(session);
+        }
+    }
+
+    private void ensureBackgroundWebViewReady(long accountId, boolean keepInForeground, Runnable onReady) {
+        if (isFinishing() || isDestroyed()) return;
+        Account a = store != null ? store.findById(accountId) : null;
+        if (a == null || a.hibernated) {
+            if (onReady != null) onReady.run();
+            return;
+        }
+        boolean alreadyLoaded = Boolean.TRUE.equals(webLoaded.get((int) accountId))
+                && webViews.get(accountId) != null;
+        WebView wv;
+        if (keepInForeground) {
+            if (store.getCurrentId() != accountId || currentWebView == null) {
+                switchTo(accountId, false);
+            }
+            wv = webViews.get(accountId);
+        } else {
+            wv = getOrCreateWebView(a);
+            if (wv != null && wv != currentWebView) {
+                wv.setFocusable(false);
+                wv.setFocusableInTouchMode(false);
+                wv.setVisibility(View.INVISIBLE);
+                wv.onResume();
+                if (currentWebView != null) {
+                    currentWebView.bringToFront();
+                    currentWebView.requestFocus();
+                }
+            }
+        }
+        if (wv == null) {
+            if (onReady != null) onReady.run();
+            return;
+        }
+        if (alreadyLoaded && MuseUrlHelper.isMusePage(wv.getUrl())) {
+            dispatchOnlineRecovery(wv);
+            wv.evaluateJavascript(AutoApproveHelper.buildStartScript(true), null);
+            mainHandler.postDelayed(() -> {
+                if (!isFinishing() && !isDestroyed() && onReady != null) onReady.run();
+            }, 650L);
+            return;
+        }
+        final java.util.concurrent.atomic.AtomicBoolean fired = new java.util.concurrent.atomic.AtomicBoolean(false);
+        Runnable once = () -> {
+            if (!fired.compareAndSet(false, true)) return;
+            if (isFinishing() || isDestroyed()) return;
+            WebView readyWv = webViews.get(accountId);
+            if (readyWv != null) {
+                if (!keepInForeground && readyWv != currentWebView) {
+                    readyWv.setFocusable(false);
+                    readyWv.setFocusableInTouchMode(false);
+                    readyWv.setVisibility(View.INVISIBLE);
+                    readyWv.onResume();
+                    if (currentWebView != null) {
+                        currentWebView.bringToFront();
+                        currentWebView.requestFocus();
+                    }
+                }
+                readyWv.evaluateJavascript(AutoApproveHelper.buildStartScript(true), null);
+            }
+            if (onReady != null) onReady.run();
+        };
+        List<Runnable> list = pendingNetReadyCallbacks.get(accountId);
+        if (list == null) {
+            list = new ArrayList<>();
+            pendingNetReadyCallbacks.put(accountId, list);
+        }
+        list.add(once);
+        mainHandler.postDelayed(once, 9000L);
+    }
+
+    private void updateConcurrentProvisionUi(NetworkProvisionSession s) {
+        if (s == null || activeNetProvision != s) return;
+        int doneCount = s.successCount + s.failedCount;
+        int total = s.workerIds.size();
+        List<String> runningNames = new ArrayList<>();
+        for (WorkerProvisionSlot slot : s.activeSlots.values()) {
+            runningNames.add(resolveAccountName(slot.workerId));
+        }
+        String joined = runningNames.isEmpty() ? "-" : TextUtils.join("、", runningNames);
+        updateNetProvisionUi(s,
+                getString(R.string.pool_net_concurrent_status_fmt, doneCount, total, runningNames.size(), joined),
+                getString(R.string.pool_net_concurrent_detail_fmt, s.concurrency));
+    }
+
+    private void startConcurrentNetworkProvisioning(NetworkProvisionSession s) {
+        if (activeNetProvision != s) return;
+        s.phase = "CONCURRENT";
+        updateConcurrentProvisionUi(s);
+        ensureBackgroundWebViewReady(s.hubAccountId, true, () -> {
+            if (activeNetProvision != s) return;
+            pumpConcurrentProvisionSlots(s);
+        });
+    }
+
+    private void scheduleConcurrentSlotTimeout(NetworkProvisionSession s, WorkerProvisionSlot slot, long timeoutMs, String reason) {
+        if (slot.timeoutRunnable != null) {
+            mainHandler.removeCallbacks(slot.timeoutRunnable);
+        }
+        slot.timeoutRunnable = () -> {
+            if (activeNetProvision != s || !s.activeSlots.containsKey(slot.slotToken)) return;
+            failConcurrentSlot(s, slot, reason);
+        };
+        mainHandler.postDelayed(slot.timeoutRunnable, timeoutMs);
+    }
+
+    private void runOnConcurrentWorkerReady(NetworkProvisionSession s, WorkerProvisionSlot slot, Runnable action) {
+        if (activeNetProvision != s || !s.activeSlots.containsKey(slot.slotToken)) return;
+        if (slot.workerWebViewReady) {
+            action.run();
+        } else {
+            slot.pendingWorkerAction = action;
+        }
+    }
+
+    private void pumpConcurrentProvisionSlots(NetworkProvisionSession s) {
+        if (activeNetProvision != s) return;
+        while (s.activeSlots.size() < s.concurrency && s.nextQueueIdx < s.workerIds.size()) {
+            long wid = s.workerIds.get(s.nextQueueIdx++);
+            String slotToken = s.runToken + "_w" + wid;
+            WorkerProvisionSlot slot = new WorkerProvisionSlot(wid, slotToken);
+            s.activeSlots.put(slotToken, slot);
+            startConcurrentWorkerSlot(s, slot);
+        }
+        updateConcurrentProvisionUi(s);
+        if (s.activeSlots.isEmpty() && s.nextQueueIdx >= s.workerIds.size()) {
+            pendingNetReadyCallbacks.clear();
+            if (s.successCount > 0 && !"HUB_ROSTER".equals(s.phase)) {
+                startHubSyncRosterPhase(s);
+            } else {
+                finishNetworkProvisioning(s);
+            }
+        }
+    }
+
+    private void startConcurrentWorkerSlot(NetworkProvisionSession s, WorkerProvisionSlot slot) {
+        if (activeNetProvision != s) return;
+        long wid = slot.workerId;
+        // 同步在底层预热该子号 WebView（主号界面保持在前台不动）
+        ensureBackgroundWebViewReady(wid, false, () -> {
+            if (activeNetProvision != s || !s.activeSlots.containsKey(slot.slotToken)) return;
+            slot.workerWebViewReady = true;
+            Runnable pending = slot.pendingWorkerAction;
+            slot.pendingWorkerAction = null;
+            if (pending != null) pending.run();
+        });
+        if (s.skipPairWorkerIds.contains(wid) && !s.hubHandle.isEmpty()) {
+            startConcurrentSlotGrantTrust(s, slot);
+            return;
+        }
+        MergedPoolStore.MergedAccountPool curPool = mergedPools.getPool(s.poolId);
+        MergedPoolStore.PoolMemberStats workerSt = curPool != null ? curPool.memberStats.get(String.valueOf(wid)) : null;
+        final String knownWorkerHandle = workerSt != null && workerSt.networkHandle != null ? workerSt.networkHandle : "";
+        slot.phase = "HUB_INVITE";
+        mergedPools.updateMemberNetworkState(s.poolId, wid, null, null,
+                MergedPoolStore.PEER_STATE_PAIRING, "", System.currentTimeMillis());
+        scheduleConcurrentSlotTimeout(s, slot, 45_000L, "timeout_hub_invite");
+        WebView hubWv = webViews.get(s.hubAccountId);
+        if (hubWv == null) {
+            failConcurrentSlot(s, slot, "hub_webview_null");
+            return;
+        }
+        hubWv.evaluateJavascript(
+                MuseNetworkPoolHelper.buildHubConcurrentInviteScript(
+                        slot.slotToken, s.poolId, s.hubAccountId, knownWorkerHandle, s.hubHandle), null);
+    }
+
+    private void startConcurrentSlotGrantTrust(NetworkProvisionSession s, WorkerProvisionSlot slot) {
+        if (activeNetProvision != s || !s.activeSlots.containsKey(slot.slotToken)) return;
+        slot.phase = "WORKER_TRUST";
+        mergedPools.updateMemberNetworkState(s.poolId, slot.workerId, null, null,
+                MergedPoolStore.PEER_STATE_GRANTING, "", System.currentTimeMillis());
+        scheduleConcurrentSlotTimeout(s, slot, 75_000L, "timeout_grant_trust");
+        runOnConcurrentWorkerReady(s, slot, () -> {
+            if (activeNetProvision != s || !s.activeSlots.containsKey(slot.slotToken)) return;
+            WebView wWv = webViews.get(slot.workerId);
+            if (wWv == null) {
+                failConcurrentSlot(s, slot, "worker_webview_null");
+                return;
+            }
+            wWv.evaluateJavascript(AutoApproveHelper.buildStartScript(true), null);
+            wWv.evaluateJavascript(
+                    MuseNetworkPoolHelper.buildWorkerGrantFullTrustScript(
+                            slot.slotToken, s.poolId, slot.workerId, s.hubHandle, s.hubDisplayName,
+                            s.hubMuseId, slot.relGenId), null);
+        });
+    }
+
+    private void failConcurrentSlot(NetworkProvisionSession s, WorkerProvisionSlot slot, String reason) {
+        if (activeNetProvision != s || slot == null) return;
+        if (slot.timeoutRunnable != null) {
+            mainHandler.removeCallbacks(slot.timeoutRunnable);
+            slot.timeoutRunnable = null;
+        }
+        if (s.activeSlots.remove(slot.slotToken) == null) return;
+        String err = reason == null ? "failed" : reason;
+        s.lastFailureReason = err;
+        if (slot.workerId > 0L) {
+            if (!s.failedWorkerIds.contains(slot.workerId)) s.failedWorkerIds.add(slot.workerId);
+            if (mergedPools != null) {
+                mergedPools.updateMemberNetworkState(s.poolId, slot.workerId,
+                        null, null, MergedPoolStore.PEER_STATE_FAILED, err, System.currentTimeMillis());
+            }
+        }
+        s.failedCount++;
+        pumpConcurrentProvisionSlots(s);
+    }
+
+    private void handleConcurrentProvisionEvent(NetworkProvisionSession s, WorkerProvisionSlot slot,
+                                                long accountId, MergedPoolBridgeHelper.ParsedPoolEvent ev) {
+        if (activeNetProvision != s || slot == null || ev == null) return;
+        if ("NET_HUB_PEERS_SNAPSHOT".equals(ev.type) && "HUB_INVITE".equals(slot.phase)) {
+            slot.hubPeersBefore.clear();
+            if (ev.peers != null) slot.hubPeersBefore.addAll(ev.peers);
+            return;
+        }
+        if ("NET_INVITE_CAPTURED".equals(ev.type) && "HUB_INVITE".equals(slot.phase)) {
+            MuseNetworkPoolHelper.InviteInfo info = MuseNetworkPoolHelper.parseInviteLink(ev.url);
+            slot.inviteUrl = info.url;
+            if (ev.relGenId != null && !ev.relGenId.trim().isEmpty()) slot.relGenId = ev.relGenId.trim();
+            if (!info.handle.isEmpty()) s.hubHandle = info.handle;
+            if (!info.displayName.isEmpty()) s.hubDisplayName = info.displayName;
+            if (ev.peers != null && !ev.peers.isEmpty()) {
+                slot.hubPeersBefore.clear();
+                slot.hubPeersBefore.addAll(ev.peers);
+            }
+            mergedPools.updateMemberNetworkState(s.poolId, s.hubAccountId,
+                    s.hubHandle, s.hubDisplayName, MergedPoolStore.PEER_STATE_HUB, "", System.currentTimeMillis());
+            slot.phase = "WORKER_ACCEPT";
+            scheduleConcurrentSlotTimeout(s, slot, 75_000L, "timeout_worker_accept");
+            runOnConcurrentWorkerReady(s, slot, () -> {
+                if (activeNetProvision != s || !s.activeSlots.containsKey(slot.slotToken)) return;
+                WebView wWv = webViews.get(slot.workerId);
+                if (wWv == null) {
+                    failConcurrentSlot(s, slot, "worker_webview_null");
+                    return;
+                }
+                wWv.evaluateJavascript(
+                        MuseNetworkPoolHelper.buildWorkerAcceptInviteScript(
+                                slot.slotToken, s.poolId, slot.workerId, slot.inviteUrl, s.hubHandle,
+                                slot.hubPeersBefore), null);
+            });
+        } else if ("NET_OPEN_INVITE_URL".equals(ev.type) && "WORKER_ACCEPT".equals(slot.phase)) {
+            if (slot.inviteUrlLoadAttempted || slot.inviteUrl.isEmpty()) return;
+            slot.inviteUrlLoadAttempted = true;
+            WebView wWv = webViews.get(slot.workerId);
+            if (wWv == null) {
+                failConcurrentSlot(s, slot, "worker_webview_null");
+                return;
+            }
+            Runnable injectAccept = () -> {
+                if (activeNetProvision != s || !s.activeSlots.containsKey(slot.slotToken)
+                        || !"WORKER_ACCEPT".equals(slot.phase)) return;
+                WebView rwv = webViews.get(slot.workerId);
+                if (rwv == null) return;
+                rwv.evaluateJavascript(AutoApproveHelper.buildStartScript(true), null);
+                rwv.evaluateJavascript(
+                        MuseNetworkPoolHelper.buildWorkerAcceptPageScript(
+                                slot.slotToken, s.poolId, slot.workerId, slot.inviteUrl, s.hubHandle), null);
+            };
+            List<Runnable> cbs = pendingNetReadyCallbacks.get(slot.workerId);
+            if (cbs == null) {
+                cbs = new ArrayList<>();
+                pendingNetReadyCallbacks.put(slot.workerId, cbs);
+            }
+            cbs.add(injectAccept);
+            mainHandler.postDelayed(injectAccept, 6000L);
+            mainHandler.postDelayed(injectAccept, 14_000L);
+            wWv.loadUrl(slot.inviteUrl);
+        } else if ("NET_ALREADY_CONNECTED".equals(ev.type)
+                && ("HUB_INVITE".equals(slot.phase) || "WORKER_ACCEPT".equals(slot.phase))) {
+            if (ev.hubMuseId != null && !ev.hubMuseId.trim().isEmpty()) s.hubMuseId = ev.hubMuseId.trim();
+            if ("HUB_INVITE".equals(slot.phase) && ev.acct != null && !ev.acct.trim().isEmpty() && s.hubHandle.isEmpty()) {
+                s.hubHandle = ev.acct.trim();
+            } else if ("WORKER_ACCEPT".equals(slot.phase)
+                    && "rpc_both_sides_already_connected".equals(ev.detail)
+                    && ev.acct != null && !ev.acct.trim().isEmpty()
+                    && !ev.acct.trim().equalsIgnoreCase(s.hubHandle)) {
+                mergedPools.updateMemberNetworkState(s.poolId, slot.workerId,
+                        ev.acct.trim(), null, MergedPoolStore.PEER_STATE_GRANTING, "", System.currentTimeMillis());
+            }
+            mainHandler.postDelayed(() -> {
+                if (activeNetProvision == s && s.activeSlots.containsKey(slot.slotToken)) {
+                    startConcurrentSlotGrantTrust(s, slot);
+                }
+            }, 250L);
+        } else if ("NET_WORKER_ACCEPTED".equals(ev.type) && "WORKER_ACCEPT".equals(slot.phase)) {
+            s.newlyAcceptedWorkers.add(slot.workerId);
+            if (ev.hubMuseId != null && !ev.hubMuseId.trim().isEmpty()) s.hubMuseId = ev.hubMuseId.trim();
+            if (ev.relGenId != null && !ev.relGenId.trim().isEmpty()) slot.relGenId = ev.relGenId.trim();
+            if (ev.workerMuseId != null && !ev.workerMuseId.trim().isEmpty()) slot.workerMuseId = ev.workerMuseId.trim();
+            slot.phase = "HUB_CONFIRM";
+            scheduleConcurrentSlotTimeout(s, slot, 55_000L, "timeout_hub_connections_verify");
+            WebView hubWv = webViews.get(s.hubAccountId);
+            if (hubWv == null) {
+                failConcurrentSlot(s, slot, "hub_webview_null");
+                return;
+            }
+            hubWv.evaluateJavascript(
+                    MuseNetworkPoolHelper.buildHubConcurrentConfirmScript(
+                            slot.slotToken, s.poolId, s.hubAccountId,
+                            slot.hubPeersBefore, slot.relGenId, slot.workerMuseId), null);
+        } else if ("NET_HUB_PAIR_CONFIRMED".equals(ev.type) && "HUB_CONFIRM".equals(slot.phase)) {
+            String confirmedHandle = ev.acct != null ? ev.acct.trim() : "";
+            s.newlyAcceptedWorkers.add(slot.workerId);
+            s.newlyPairedHandles.put(slot.workerId, confirmedHandle);
+            if (!confirmedHandle.isEmpty()) {
+                mergedPools.updateMemberNetworkState(s.poolId, slot.workerId,
+                        confirmedHandle, null, MergedPoolStore.PEER_STATE_GRANTING, "", System.currentTimeMillis());
+            }
+            mainHandler.postDelayed(() -> {
+                if (activeNetProvision == s && s.activeSlots.containsKey(slot.slotToken)) {
+                    startConcurrentSlotGrantTrust(s, slot);
+                }
+            }, 300L);
+        } else if ("NET_TRUST_GRANTED".equals(ev.type) && "WORKER_TRUST".equals(slot.phase)) {
+            if (slot.timeoutRunnable != null) {
+                mainHandler.removeCallbacks(slot.timeoutRunnable);
+                slot.timeoutRunnable = null;
+            }
+            if (s.activeSlots.remove(slot.slotToken) == null) return;
+            mergedPools.updateMemberNetworkState(s.poolId, slot.workerId,
+                    null, null, MergedPoolStore.PEER_STATE_READY, "", System.currentTimeMillis());
+            s.readyWorkerIds.add(slot.workerId);
+            s.successCount++;
+            pumpConcurrentProvisionSlots(s);
+        } else if ("NET_INVITE_FAILED".equals(ev.type) || "NET_STEP_FAILED".equals(ev.type)) {
+            failConcurrentSlot(s, slot, ev.detail != null && !ev.detail.isEmpty() ? ev.detail : ev.type);
+        }
+    }
+
+    private void updateNetProvisionUi(NetworkProvisionSession s, String status, String detail) {
+        if (s == null || activeNetProvision != s) return;
+        if (s.tvStatus != null) s.tvStatus.setText(status);
+        if (s.tvDetail != null) s.tvDetail.setText(detail);
+    }
+
+    private void scheduleNetProvisionTimeout(NetworkProvisionSession s, long timeoutMs, String reason) {
+        if (s.timeoutRunnable != null) {
+            mainHandler.removeCallbacks(s.timeoutRunnable);
+        }
+        s.timeoutRunnable = () -> {
+            if (activeNetProvision != s) return;
+            onNetworkWorkerFailed(s, reason);
+        };
+        mainHandler.postDelayed(s.timeoutRunnable, timeoutMs);
+    }
+
+    private void runWhenAccountWebViewReady(NetworkProvisionSession s, long accountId, Runnable action) {
+        if (activeNetProvision != s || isFinishing() || isDestroyed()) return;
+        pendingNetProvisionAccountId = -1L;
+        pendingNetProvisionAction = null;
+
+        boolean alreadyLoaded = Boolean.TRUE.equals(webLoaded.get((int) accountId))
+                && webViews.get(accountId) != null;
+        if (store.getCurrentId() != accountId || currentWebView == null) {
+            switchTo(accountId, false);
+        }
+        WebView wv = webViews.get(accountId);
+        if (wv == null) {
+            onNetworkWorkerFailed(s, "webview_unavailable");
+            return;
+        }
+        if (alreadyLoaded && MuseUrlHelper.isMusePage(wv.getUrl())) {
+            wv.evaluateJavascript(AutoApproveHelper.buildStartScript(true), null);
+            mainHandler.postDelayed(() -> {
+                if (activeNetProvision == s) action.run();
+            }, 700L);
+        } else {
+            pendingNetProvisionAccountId = accountId;
+            pendingNetProvisionAction = () -> {
+                if (activeNetProvision != s) return;
+                WebView readyWv = webViews.get(accountId);
+                if (readyWv != null) {
+                    readyWv.evaluateJavascript(AutoApproveHelper.buildStartScript(true), null);
+                    mainHandler.postDelayed(() -> {
+                        if (activeNetProvision == s) action.run();
+                    }, 1800L);
+                } else {
+                    onNetworkWorkerFailed(s, "webview_lost");
+                }
+            };
+            // 兜底：若页面已就绪但未再次触发 onPageFinished，8 秒后强制继续
+            mainHandler.postDelayed(() -> {
+                if (activeNetProvision == s && pendingNetProvisionAccountId == accountId && pendingNetProvisionAction != null) {
+                    Runnable fb = pendingNetProvisionAction;
+                    pendingNetProvisionAccountId = -1L;
+                    pendingNetProvisionAction = null;
+                    fb.run();
+                }
+            }, 8000L);
+        }
+    }
+
+    private void runNextNetworkWorker(NetworkProvisionSession s) {
+        if (activeNetProvision != s) return;
+        if (s.workerIndex >= s.workerIds.size()) {
+            if (s.successCount > 0 && !"HUB_ROSTER".equals(s.phase)) {
+                startHubSyncRosterPhase(s);
+            } else {
+                finishNetworkProvisioning(s);
+            }
+            return;
+        }
+        long workerId = s.currentWorkerId();
+        String hubName = resolveAccountName(s.hubAccountId);
+        String workerName = resolveAccountName(workerId);
+        int idx = s.workerIndex + 1;
+        int total = s.workerIds.size();
+
+        if (s.skipPairWorkerIds.contains(workerId) && !s.hubHandle.isEmpty()) {
+            startWorkerGrantTrustPhase(s);
+            return;
+        }
+        MergedPoolStore.MergedAccountPool curPool = mergedPools.getPool(s.poolId);
+        MergedPoolStore.PoolMemberStats workerSt = curPool != null ? curPool.memberStats.get(String.valueOf(workerId)) : null;
+        final String knownWorkerHandle = workerSt != null && workerSt.networkHandle != null ? workerSt.networkHandle : "";
+
+        s.phase = "HUB_INVITE";
+        s.currentInviteUrl = "";
+        s.currentRelGenId = "";
+        s.currentWorkerMuseId = "";
+        s.hubPeersBeforeWorker.clear();
+        s.hubPeersSnapshotReady = false;
+        s.hubInviteStartedAtMs = System.currentTimeMillis();
+        s.inviteUrlLoadAttempted = false;
+        s.initialClipboardSnapshot = readSystemClipboardTextSafe();
+        mergedPools.updateMemberNetworkState(s.poolId, workerId, null, null,
+                MergedPoolStore.PEER_STATE_PAIRING, "", System.currentTimeMillis());
+        updateNetProvisionUi(s,
+                getString(R.string.pool_net_step_fmt, idx, total, workerName),
+                getString(R.string.pool_net_phase_hub_invite, hubName));
+        scheduleNetProvisionTimeout(s, 95_000L, "timeout_hub_invite");
+        startHubInviteClipboardFallbackPoll(s);
+
+        runWhenAccountWebViewReady(s, s.hubAccountId, () -> {
+            WebView hubWv = webViews.get(s.hubAccountId);
+            if (hubWv == null) {
+                onNetworkWorkerFailed(s, "hub_webview_null");
+                return;
+            }
+            hubWv.evaluateJavascript(
+                    MuseNetworkPoolHelper.buildHubGenerateInviteScript(
+                            s.runToken, s.poolId, s.hubAccountId, knownWorkerHandle, s.hubHandle), null);
+        });
+    }
+
+    private String readSystemClipboardTextSafe() {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null && cm.hasPrimaryClip()) {
+                ClipData cd = cm.getPrimaryClip();
+                if (cd != null && cd.getItemCount() > 0) {
+                    CharSequence cs = cd.getItemAt(0).coerceToText(this);
+                    return cs != null ? cs.toString().trim() : "";
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return "";
+    }
+
+    private void stopHubInviteClipboardFallbackPoll(NetworkProvisionSession s) {
+        if (s != null && s.clipPollRunnable != null) {
+            mainHandler.removeCallbacks(s.clipPollRunnable);
+            s.clipPollRunnable = null;
+        }
+    }
+
+    private void startHubInviteClipboardFallbackPoll(NetworkProvisionSession s) {
+        stopHubInviteClipboardFallbackPoll(s);
+        s.clipPollRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (activeNetProvision != s || !"HUB_INVITE".equals(s.phase)) return;
+                String clip = readSystemClipboardTextSafe();
+                boolean snapshotOk = s.hubPeersSnapshotReady
+                        || (System.currentTimeMillis() - s.hubInviteStartedAtMs >= 12_000L);
+                if (snapshotOk && !clip.isEmpty() && !clip.equals(s.initialClipboardSnapshot)
+                        && MuseNetworkPoolHelper.isInviteUrl(clip)) {
+                    stopHubInviteClipboardFallbackPoll(s);
+                    MergedPoolBridgeHelper.ParsedPoolEvent fake = new MergedPoolBridgeHelper.ParsedPoolEvent();
+                    fake.type = "NET_INVITE_CAPTURED";
+                    fake.token = s.runToken;
+                    fake.url = clip;
+                    handleNetworkProvisionEvent(s.hubAccountId, fake);
+                    return;
+                }
+                mainHandler.postDelayed(this, 700L);
+            }
+        };
+        mainHandler.postDelayed(s.clipPollRunnable, 900L);
+    }
+
+    private void startHubSyncRosterPhase(NetworkProvisionSession s) {
+        if (activeNetProvision != s) return;
+        MergedPoolStore.MergedAccountPool fresh = mergedPools != null ? mergedPools.getPool(s.poolId) : null;
+        List<MuseNetworkPoolHelper.WorkerRosterEntry> roster = buildWorkerRosterEntries(fresh);
+        if (fresh == null || roster.isEmpty()) {
+            finishNetworkProvisioning(s);
+            return;
+        }
+        s.phase = "HUB_ROSTER";
+        updateNetProvisionUi(s,
+                getString(R.string.pool_net_phase_roster_title),
+                getString(R.string.pool_net_phase_roster_detail, resolveAccountName(s.hubAccountId), roster.size()));
+        if (s.timeoutRunnable != null) mainHandler.removeCallbacks(s.timeoutRunnable);
+        s.timeoutRunnable = () -> {
+            if (activeNetProvision == s) finishNetworkProvisioning(s);
+        };
+        mainHandler.postDelayed(s.timeoutRunnable, 15_000L);
+
+        runWhenAccountWebViewReady(s, s.hubAccountId, () -> {
+            WebView hubWv = webViews.get(s.hubAccountId);
+            if (hubWv == null) {
+                finishNetworkProvisioning(s);
+                return;
+            }
+            hubWv.evaluateJavascript(
+                    MuseNetworkPoolHelper.buildHubSyncRosterScript(
+                            s.runToken, s.poolId, s.hubAccountId, fresh.name, roster), null);
+        });
+    }
+
+    private void startWorkerGrantTrustPhase(NetworkProvisionSession s) {
+        if (activeNetProvision != s) return;
+        long workerId = s.currentWorkerId();
+        String workerName = resolveAccountName(workerId);
+        int idx = s.workerIndex + 1;
+        int total = s.workerIds.size();
+
+        s.phase = "WORKER_TRUST";
+        mergedPools.updateMemberNetworkState(s.poolId, workerId, null, null,
+                MergedPoolStore.PEER_STATE_GRANTING, "", System.currentTimeMillis());
+        updateNetProvisionUi(s,
+                getString(R.string.pool_net_step_fmt, idx, total, workerName),
+                getString(R.string.pool_net_phase_grant_trust, workerName));
+        scheduleNetProvisionTimeout(s, 70_000L, "timeout_grant_trust");
+
+        runWhenAccountWebViewReady(s, workerId, () -> {
+            WebView wWv = webViews.get(workerId);
+            if (wWv == null) {
+                onNetworkWorkerFailed(s, "worker_webview_null");
+                return;
+            }
+            wWv.evaluateJavascript(AutoApproveHelper.buildStartScript(true), null);
+            wWv.evaluateJavascript(
+                    MuseNetworkPoolHelper.buildWorkerGrantFullTrustScript(
+                            s.runToken, s.poolId, workerId, s.hubHandle, s.hubDisplayName,
+                            s.hubMuseId, s.currentRelGenId), null);
+        });
+    }
+
+    private void dispatchTrustedWebViewBackdropTap(long accountId) {
+        WebView wv = webViews.get(accountId);
+        if (wv == null || wv.getWidth() <= 0 || wv.getHeight() <= 0) return;
+        final float tapX = wv.getWidth() * 0.18f;
+        final float tapY = Math.min(dp(115), wv.getHeight() * 0.14f);
+        final long downTime = android.os.SystemClock.uptimeMillis();
+        android.view.MotionEvent down = android.view.MotionEvent.obtain(
+                downTime, downTime, android.view.MotionEvent.ACTION_DOWN, tapX, tapY, 0);
+        try {
+            wv.dispatchTouchEvent(down);
+        } finally {
+            down.recycle();
+        }
+        mainHandler.postDelayed(() -> {
+            WebView wv2 = webViews.get(accountId);
+            if (wv2 == null || isFinishing() || isDestroyed()) return;
+            long upTime = android.os.SystemClock.uptimeMillis();
+            android.view.MotionEvent up = android.view.MotionEvent.obtain(
+                    downTime, upTime, android.view.MotionEvent.ACTION_UP, tapX, tapY, 0);
+            try {
+                wv2.dispatchTouchEvent(up);
+            } finally {
+                up.recycle();
+            }
+        }, 45L);
+        // 同步追加一次 Vaul 抽屉顶部拖动手柄下拉手势（覆盖无关闭按钮且遮罩忽略点击的「批准记录」弹窗）
+        mainHandler.postDelayed(() -> dispatchVaulDrawerSwipeDown(accountId), 190L);
+    }
+
+    private void dispatchVaulDrawerSwipeDown(long accountId) {
+        WebView wv = webViews.get(accountId);
+        if (wv == null || wv.getWidth() <= 0 || wv.getHeight() <= 0 || isFinishing() || isDestroyed()) return;
+        final float sx = wv.getWidth() * 0.5f;
+        final float yStart = wv.getHeight() * 0.25f;
+        final float yEnd = wv.getHeight() * 0.86f;
+        final int steps = 6;
+        final long baseDown = android.os.SystemClock.uptimeMillis();
+        android.view.MotionEvent evDown = android.view.MotionEvent.obtain(
+                baseDown, baseDown, android.view.MotionEvent.ACTION_DOWN, sx, yStart, 0);
+        try {
+            wv.dispatchTouchEvent(evDown);
+        } finally {
+            evDown.recycle();
+        }
+        for (int i = 1; i <= steps; i++) {
+            final int step = i;
+            mainHandler.postDelayed(() -> {
+                WebView cur = webViews.get(accountId);
+                if (cur == null || isFinishing() || isDestroyed()) return;
+                float y = yStart + (yEnd - yStart) * (step / (float) steps);
+                long now = android.os.SystemClock.uptimeMillis();
+                int action = (step == steps)
+                        ? android.view.MotionEvent.ACTION_UP
+                        : android.view.MotionEvent.ACTION_MOVE;
+                android.view.MotionEvent ev = android.view.MotionEvent.obtain(baseDown, now, action, sx, y, 0);
+                try {
+                    cur.dispatchTouchEvent(ev);
+                } finally {
+                    ev.recycle();
+                }
+            }, step * 26L);
+        }
+    }
+
+    private void handleNetworkProvisionEvent(long accountId, MergedPoolBridgeHelper.ParsedPoolEvent ev) {
+        NetworkProvisionSession s = activeNetProvision;
+        if (s == null || ev == null) return;
+        if (s.isConcurrentMode() && ev.token != null && s.activeSlots.containsKey(ev.token)) {
+            handleConcurrentProvisionEvent(s, s.activeSlots.get(ev.token), accountId, ev);
+            return;
+        }
+        if (!s.runToken.equals(ev.token)) return;
+        long workerId = s.currentWorkerId();
+        String hubName = resolveAccountName(s.hubAccountId);
+        String workerName = resolveAccountName(workerId);
+        int idx = s.workerIndex + 1;
+        int total = s.workerIds.size();
+
+        if ("NET_HUB_PEERS_SNAPSHOT".equals(ev.type) && "HUB_INVITE".equals(s.phase)) {
+            s.hubPeersBeforeWorker.clear();
+            if (ev.peers != null) s.hubPeersBeforeWorker.addAll(ev.peers);
+            s.hubPeersSnapshotReady = true;
+            return;
+        }
+        if ("NET_OPEN_INVITE_URL".equals(ev.type) && "WORKER_ACCEPT".equals(s.phase)) {
+            if (s.inviteUrlLoadAttempted || s.currentInviteUrl == null || s.currentInviteUrl.isEmpty()) return;
+            s.inviteUrlLoadAttempted = true;
+            WebView wWv = webViews.get(workerId);
+            if (wWv == null) {
+                onNetworkWorkerFailed(s, "worker_webview_null");
+                return;
+            }
+            Runnable injectAcceptPage = () -> {
+                if (activeNetProvision != s || !"WORKER_ACCEPT".equals(s.phase)) return;
+                WebView readyWv = webViews.get(workerId);
+                if (readyWv == null) {
+                    onNetworkWorkerFailed(s, "worker_webview_null");
+                    return;
+                }
+                readyWv.evaluateJavascript(AutoApproveHelper.buildStartScript(true), null);
+                readyWv.evaluateJavascript(
+                        MuseNetworkPoolHelper.buildWorkerAcceptPageScript(
+                                s.runToken, s.poolId, workerId, s.currentInviteUrl, s.hubHandle), null);
+            };
+            pendingNetProvisionAccountId = workerId;
+            pendingNetProvisionAction = injectAcceptPage;
+            mainHandler.postDelayed(() -> {
+                if (activeNetProvision == s && "WORKER_ACCEPT".equals(s.phase) && s.currentWorkerId() == workerId) {
+                    if (pendingNetProvisionAccountId == workerId) {
+                        pendingNetProvisionAccountId = -1L;
+                        pendingNetProvisionAction = null;
+                    }
+                    injectAcceptPage.run();
+                }
+            }, 6000L);
+            mainHandler.postDelayed(() -> {
+                if (activeNetProvision == s && "WORKER_ACCEPT".equals(s.phase) && s.currentWorkerId() == workerId) {
+                    injectAcceptPage.run();
+                }
+            }, 14_000L);
+            wWv.loadUrl(s.currentInviteUrl);
+            return;
+        }
+        if ("NET_INVITE_CAPTURED".equals(ev.type) && "HUB_INVITE".equals(s.phase)) {
+            stopHubInviteClipboardFallbackPoll(s);
+            MuseNetworkPoolHelper.InviteInfo info = MuseNetworkPoolHelper.parseInviteLink(ev.url);
+            s.currentInviteUrl = info.url;
+            if (ev.relGenId != null && !ev.relGenId.trim().isEmpty()) {
+                s.currentRelGenId = ev.relGenId.trim();
+            }
+            if (!info.handle.isEmpty()) s.hubHandle = info.handle;
+            if (!info.displayName.isEmpty()) s.hubDisplayName = info.displayName;
+            if (ev.peers != null && !ev.peers.isEmpty()) {
+                s.hubPeersBeforeWorker.clear();
+                s.hubPeersBeforeWorker.addAll(ev.peers);
+            }
+            mergedPools.updateMemberNetworkState(s.poolId, s.hubAccountId,
+                    s.hubHandle, s.hubDisplayName, MergedPoolStore.PEER_STATE_HUB, "", System.currentTimeMillis());
+
+            s.phase = "WORKER_ACCEPT";
+            updateNetProvisionUi(s,
+                    getString(R.string.pool_net_step_fmt, idx, total, workerName),
+                    getString(R.string.pool_net_phase_worker_accept, workerName));
+            scheduleNetProvisionTimeout(s, 110_000L, "timeout_worker_accept");
+
+            runWhenAccountWebViewReady(s, workerId, () -> {
+                WebView wWv = webViews.get(workerId);
+                if (wWv == null) {
+                    onNetworkWorkerFailed(s, "worker_webview_null");
+                    return;
+                }
+                wWv.evaluateJavascript(
+                        MuseNetworkPoolHelper.buildWorkerAcceptInviteScript(
+                                s.runToken, s.poolId, workerId, s.currentInviteUrl, s.hubHandle,
+                                s.hubPeersBeforeWorker), null);
+            });
+        } else if ("NET_ALREADY_CONNECTED".equals(ev.type) && ("WORKER_ACCEPT".equals(s.phase) || "HUB_INVITE".equals(s.phase))) {
+            stopHubInviteClipboardFallbackPoll(s);
+            if (ev.hubMuseId != null && !ev.hubMuseId.trim().isEmpty()) {
+                s.hubMuseId = ev.hubMuseId.trim();
+            }
+            if ("HUB_INVITE".equals(s.phase) && ev.acct != null && !ev.acct.trim().isEmpty() && s.hubHandle.isEmpty()) {
+                s.hubHandle = ev.acct.trim();
+            } else if ("WORKER_ACCEPT".equals(s.phase)
+                    && "rpc_both_sides_already_connected".equals(ev.detail)
+                    && ev.acct != null && !ev.acct.trim().isEmpty()
+                    && !ev.acct.trim().equalsIgnoreCase(s.hubHandle)) {
+                mergedPools.updateMemberNetworkState(s.poolId, workerId,
+                        ev.acct.trim(), null, MergedPoolStore.PEER_STATE_GRANTING, "", System.currentTimeMillis());
+            }
+            if (ev.peers != null && !ev.peers.isEmpty()) {
+                s.hubPeersBeforeWorker.clear();
+                s.hubPeersBeforeWorker.addAll(ev.peers);
+            }
+            // 若主号互联列表里恰好只有 1 个尚未分配给其他成员的完整 handle，顺便回填给当前已连子号
+            MergedPoolStore.MergedAccountPool curPool = mergedPools.getPool(s.poolId);
+            if (curPool != null && !s.hubPeersBeforeWorker.isEmpty()) {
+                MergedPoolStore.PoolMemberStats wSt = curPool.memberStats.get(String.valueOf(workerId));
+                if (wSt == null || wSt.networkHandle == null || wSt.networkHandle.isEmpty()) {
+                    Set<String> assigned = new HashSet<>();
+                    if (!s.hubHandle.isEmpty()) assigned.add(s.hubHandle.toLowerCase(Locale.ROOT));
+                    for (MergedPoolStore.PoolMemberStats st : curPool.memberStats.values()) {
+                        if (st != null && st.networkHandle != null && !st.networkHandle.isEmpty()) {
+                            assigned.add(st.networkHandle.toLowerCase(Locale.ROOT));
+                        }
+                    }
+                    List<String> unassigned = new ArrayList<>();
+                    for (String p : s.hubPeersBeforeWorker) {
+                        if (p != null && !p.trim().isEmpty()
+                                && !p.trim().toLowerCase(Locale.ROOT).startsWith("muse1")
+                                && !assigned.contains(p.trim().toLowerCase(Locale.ROOT))) {
+                            unassigned.add(p.trim());
+                        }
+                    }
+                    if (unassigned.size() == 1) {
+                        mergedPools.updateMemberNetworkState(s.poolId, workerId,
+                                unassigned.get(0), null, MergedPoolStore.PEER_STATE_GRANTING, "", System.currentTimeMillis());
+                    }
+                }
+            }
+            boolean isRpc = ev.detail != null && ev.detail.startsWith("rpc_");
+            mainHandler.postDelayed(() -> {
+                if (activeNetProvision == s) startWorkerGrantTrustPhase(s);
+            }, isRpc ? 250L : ("HUB_INVITE".equals(s.phase) ? 600L : 2000L));
+        } else if ("NET_WORKER_ACCEPTED".equals(ev.type) && "WORKER_ACCEPT".equals(s.phase)) {
+            if (workerId > 0L) s.newlyAcceptedWorkers.add(workerId);
+            if (ev.hubMuseId != null && !ev.hubMuseId.trim().isEmpty()) s.hubMuseId = ev.hubMuseId.trim();
+            if (ev.relGenId != null && !ev.relGenId.trim().isEmpty()) s.currentRelGenId = ev.relGenId.trim();
+            if (ev.workerMuseId != null && !ev.workerMuseId.trim().isEmpty()) s.currentWorkerMuseId = ev.workerMuseId.trim();
+            s.phase = "HUB_CONFIRM";
+            updateNetProvisionUi(s,
+                    getString(R.string.pool_net_step_fmt, idx, total, workerName),
+                    getString(R.string.pool_net_phase_hub_confirm, hubName));
+            scheduleNetProvisionTimeout(s, 90_000L, "timeout_hub_connections_verify");
+
+            List<String> beforePeers = new ArrayList<>(s.hubPeersBeforeWorker);
+            if (beforePeers.isEmpty()) {
+                MergedPoolStore.MergedAccountPool curPool = mergedPools.getPool(s.poolId);
+                if (curPool != null) {
+                    for (Map.Entry<String, MergedPoolStore.PoolMemberStats> e : curPool.memberStats.entrySet()) {
+                        if (String.valueOf(s.hubAccountId).equals(e.getKey())) continue;
+                        MergedPoolStore.PoolMemberStats st = e.getValue();
+                        if (st != null && MergedPoolStore.PEER_STATE_READY.equals(st.networkPeerState)
+                                && st.networkHandle != null && !st.networkHandle.isEmpty()) {
+                            beforePeers.add(st.networkHandle);
+                        }
+                    }
+                }
+            }
+            runWhenAccountWebViewReady(s, s.hubAccountId, () -> {
+                WebView hubWv = webViews.get(s.hubAccountId);
+                if (hubWv == null) {
+                    onNetworkWorkerFailed(s, "hub_webview_null");
+                    return;
+                }
+                hubWv.evaluateJavascript(AutoApproveHelper.buildStartScript(true), null);
+                hubWv.evaluateJavascript(
+                        MuseNetworkPoolHelper.buildHubWatchPairConfirmScript(
+                                s.runToken, s.poolId, s.hubAccountId, beforePeers,
+                                s.currentRelGenId, s.currentWorkerMuseId), null);
+            });
+        } else if ("NET_HUB_PAIR_CONFIRMED".equals(ev.type) && "HUB_CONFIRM".equals(s.phase)) {
+            String confirmedHandle = ev.acct != null ? ev.acct.trim() : "";
+            if (workerId > 0L) {
+                s.newlyAcceptedWorkers.add(workerId);
+                s.newlyPairedHandles.put(workerId, confirmedHandle);
+            }
+            if (!confirmedHandle.isEmpty()) {
+                mergedPools.updateMemberNetworkState(s.poolId, workerId,
+                        confirmedHandle, null, MergedPoolStore.PEER_STATE_GRANTING, "", System.currentTimeMillis());
+            }
+            boolean isRpcConfirm = ev.detail != null && ev.detail.startsWith("rpc_");
+            mainHandler.postDelayed(() -> {
+                if (activeNetProvision == s) startWorkerGrantTrustPhase(s);
+            }, isRpcConfirm ? 300L : 3500L);
+        } else if ("NET_TRUST_GRANTED".equals(ev.type) && "WORKER_TRUST".equals(s.phase)) {
+            if (s.timeoutRunnable != null) {
+                mainHandler.removeCallbacks(s.timeoutRunnable);
+                s.timeoutRunnable = null;
+            }
+            mergedPools.updateMemberNetworkState(s.poolId, workerId,
+                    null, null, MergedPoolStore.PEER_STATE_READY, "", System.currentTimeMillis());
+            if (workerId > 0L) s.readyWorkerIds.add(workerId);
+            s.successCount++;
+            s.workerIndex++;
+            runNextNetworkWorker(s);
+        } else if ("NET_ROSTER_SYNCED".equals(ev.type) && "HUB_ROSTER".equals(s.phase)) {
+            finishNetworkProvisioning(s);
+        } else if ("NET_INVITE_FAILED".equals(ev.type) || "NET_STEP_FAILED".equals(ev.type)) {
+            onNetworkWorkerFailed(s, ev.detail != null && !ev.detail.isEmpty() ? ev.detail : ev.type);
+        }
+    }
+
+    private void onNetworkWorkerFailed(NetworkProvisionSession s, String reason) {
+        if (activeNetProvision != s) return;
+        stopHubInviteClipboardFallbackPoll(s);
+        if (s.timeoutRunnable != null) {
+            mainHandler.removeCallbacks(s.timeoutRunnable);
+            s.timeoutRunnable = null;
+        }
+        long workerId = s.currentWorkerId();
+        String err = reason == null ? "failed" : reason;
+        s.lastFailureReason = err;
+        if (workerId > 0L) {
+            if (!s.failedWorkerIds.contains(workerId)) s.failedWorkerIds.add(workerId);
+            if (mergedPools != null) {
+                mergedPools.updateMemberNetworkState(s.poolId, workerId,
+                        null, null, MergedPoolStore.PEER_STATE_FAILED, err, System.currentTimeMillis());
+            }
+        }
+        s.failedCount++;
+        s.workerIndex++;
+        runNextNetworkWorker(s);
+    }
+
+    private void finishNetworkProvisioning(NetworkProvisionSession s) {
+        if (activeNetProvision != s) return;
+        stopHubInviteClipboardFallbackPoll(s);
+        if (s.timeoutRunnable != null) {
+            mainHandler.removeCallbacks(s.timeoutRunnable);
+            s.timeoutRunnable = null;
+        }
+        for (WorkerProvisionSlot slot : s.activeSlots.values()) {
+            if (slot.timeoutRunnable != null) {
+                mainHandler.removeCallbacks(slot.timeoutRunnable);
+                slot.timeoutRunnable = null;
+            }
+        }
+        s.activeSlots.clear();
+        pendingNetReadyCallbacks.clear();
+        pendingNetProvisionAccountId = -1L;
+        pendingNetProvisionAction = null;
+        activeNetProvision = null;
+        if (s.dialog != null) {
+            try {
+                s.dialog.dismiss();
+            } catch (Exception ignored) {
+            }
+            s.dialog = null;
+        }
+        if (s.rollbackOnEmptySuccess && s.successCount == 0 && mergedPools != null) {
+            List<UnpairTarget> rollbackTargets = collectResidualRollbackTargets(s, false);
+            rollbackFailedNewPool(s);
+            Runnable doneToast = () -> toast(getString(R.string.pool_net_create_failed_rollback_fmt,
+                    formatNetworkError(s.lastFailureReason)));
+            if (!rollbackTargets.isEmpty()) {
+                startNetworkUnpairTargetsFlow(s.poolId, s.hubAccountId, s.hubHandle,
+                        !s.hubDisplayName.isEmpty() ? s.hubDisplayName : resolveAccountName(s.hubAccountId),
+                        rollbackTargets, getString(R.string.pool_net_rollback_unpair_title), () -> {
+                            if (store.getCurrentId() != s.hubAccountId || currentWebView == null) {
+                                switchTo(s.hubAccountId, false);
+                            }
+                            renderAccounts();
+                            refreshMergedPoolBar();
+                            doneToast.run();
+                        });
+            } else {
+                doneToast.run();
+            }
+            return;
+        }
+        List<UnpairTarget> partialRollbackTargets = collectResidualRollbackTargets(s, true);
+        if (s.rollbackOnEmptySuccess && s.successCount > 0 && !s.failedWorkerIds.isEmpty() && mergedPools != null) {
+            MergedPoolStore.MergedAccountPool cur = mergedPools.getPool(s.poolId);
+            if (cur != null) {
+                List<Long> kept = new ArrayList<>();
+                for (Long id : cur.memberAccountIds) {
+                    if (id != null && !s.failedWorkerIds.contains(id)) kept.add(id);
+                }
+                if (kept.size() >= 2) {
+                    try {
+                        mergedPools.updatePoolMembers(cur.id, cur.name, kept,
+                                buildPoolAccountNameMap(cur), System.currentTimeMillis());
+                        for (Long fid : s.failedWorkerIds) {
+                            WebView fwv = webViews.snapshot().get(fid);
+                            if (fwv != null) fwv.evaluateJavascript(MergedPoolBridgeHelper.buildStopScript(), null);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+        if (mergedPools != null) {
+            mergedPools.recomputePoolNetworkStatus(s.poolId);
+            mergedPools.setPoolActiveMember(s.poolId, s.hubAccountId);
+        }
+        if (store.getCurrentId() != s.hubAccountId || currentWebView == null) {
+            switchTo(s.hubAccountId, false);
+        }
+        // 确保主号与各子号 WebView 保持后台自动审批在线
+        for (Long id : s.workerIds) {
+            if (s.rollbackOnEmptySuccess && s.failedWorkerIds.contains(id)) continue;
+            WebView wv = webViews.get(id);
+            if (wv != null) {
+                wv.setVisibility(View.INVISIBLE);
+                wv.onResume();
+                wv.evaluateJavascript(AutoApproveHelper.buildStartScript(true), null);
+            }
+        }
+        WebView hubWv = webViews.get(s.hubAccountId);
+        if (hubWv != null) {
+            hubWv.evaluateJavascript(AutoApproveHelper.buildStartScript(true), null);
+        }
+        renderAccounts();
+        refreshMergedPoolBar();
+        Runnable showSummaryToast = () -> {
+            if (s.failedCount == 0) {
+                toast(getString(R.string.pool_net_done_ok_fmt, s.successCount));
+            } else if (s.rollbackOnEmptySuccess) {
+                toast(getString(R.string.pool_net_create_partial_trimmed_fmt, s.successCount, s.failedCount));
+            } else {
+                toast(getString(R.string.pool_net_done_partial_fmt, s.successCount, s.failedCount));
+            }
+        };
+        if (!partialRollbackTargets.isEmpty()) {
+            startNetworkUnpairTargetsFlow(s.poolId, s.hubAccountId, s.hubHandle,
+                    !s.hubDisplayName.isEmpty() ? s.hubDisplayName : resolveAccountName(s.hubAccountId),
+                    partialRollbackTargets, getString(R.string.pool_net_rollback_unpair_title), () -> {
+                        if (store.getCurrentId() != s.hubAccountId || currentWebView == null) {
+                            switchTo(s.hubAccountId, false);
+                        }
+                        renderAccounts();
+                        refreshMergedPoolBar();
+                        showSummaryToast.run();
+                    });
+        } else {
+            showSummaryToast.run();
+        }
+    }
+
+    /**
+     * 收集本次组网会话中已触发配对（S2接受或S3确认）但最终未留存/未就绪的子号，
+     * 用于自动撤回残留的 Muse Network 互联，防止多号合并失败或中途取消后留下孤立连接。
+     * 仅针对本次会话新建的互联，绝不误删组网前原本就存在的老连接。
+     */
+    private List<UnpairTarget> collectResidualRollbackTargets(NetworkProvisionSession s, boolean excludeReady) {
+        List<UnpairTarget> out = new ArrayList<>();
+        if (s == null) return out;
+        Set<Long> candidates = new LinkedHashSet<>();
+        candidates.addAll(s.newlyAcceptedWorkers);
+        candidates.addAll(s.newlyPairedHandles.keySet());
+        MergedPoolStore.MergedAccountPool pool = mergedPools != null ? mergedPools.getPool(s.poolId) : null;
+        for (Long wid : candidates) {
+            if (wid == null || wid == s.hubAccountId) continue;
+            if (excludeReady && s.readyWorkerIds.contains(wid)) continue;
+            String handle = s.newlyPairedHandles.get(wid);
+            if ((handle == null || handle.isEmpty()) && pool != null) {
+                MergedPoolStore.PoolMemberStats st = pool.memberStats.get(String.valueOf(wid));
+                if (st != null && st.networkHandle != null) handle = st.networkHandle;
+            }
+            if (handle == null) handle = "";
+            String dname = resolveAccountName(wid);
+            if (!handle.isEmpty() || !s.hubHandle.isEmpty()) {
+                out.add(new UnpairTarget(wid, handle, dname));
+            }
+        }
+        return out;
+    }
+
+    private void rollbackFailedNewPool(NetworkProvisionSession s) {
+        if (s == null || mergedPools == null) return;
+        MergedPoolStore.MergedAccountPool p = mergedPools.getPool(s.poolId);
+        List<Long> members = p != null ? new ArrayList<>(p.memberAccountIds) : new ArrayList<>();
+        mergedPools.deletePool(s.poolId);
+        for (Long id : members) {
+            WebView wv = webViews.snapshot().get(id);
+            if (wv != null) wv.evaluateJavascript(MergedPoolBridgeHelper.buildStopScript(), null);
+        }
+        if (store.getCurrentId() != s.hubAccountId || currentWebView == null) {
+            switchTo(s.hubAccountId, false);
+        }
+        renderAccounts();
+        refreshMergedPoolBar();
+    }
+
+    private void cancelNetworkProvisioning(boolean showToast) {
+        NetworkProvisionSession s = activeNetProvision;
+        pendingNetProvisionAccountId = -1L;
+        pendingNetProvisionAction = null;
+        if (s == null) return;
+        activeNetProvision = null;
+        stopHubInviteClipboardFallbackPoll(s);
+        if (s.timeoutRunnable != null) {
+            mainHandler.removeCallbacks(s.timeoutRunnable);
+            s.timeoutRunnable = null;
+        }
+        for (WorkerProvisionSlot slot : s.activeSlots.values()) {
+            if (slot.timeoutRunnable != null) {
+                mainHandler.removeCallbacks(slot.timeoutRunnable);
+                slot.timeoutRunnable = null;
+            }
+        }
+        s.activeSlots.clear();
+        pendingNetReadyCallbacks.clear();
+        if (s.dialog != null) {
+            try {
+                s.dialog.dismiss();
+            } catch (Exception ignored) {
+            }
+            s.dialog = null;
+        }
+        String stopJs = MuseNetworkPoolHelper.buildStopProvisionScript();
+        for (WebView wv : webViews.snapshot().values()) {
+            if (wv != null) wv.evaluateJavascript(stopJs, null);
+        }
+        if (s.rollbackOnEmptySuccess && s.successCount == 0 && mergedPools != null) {
+            List<UnpairTarget> rollbackTargets = showToast ? collectResidualRollbackTargets(s, false) : Collections.emptyList();
+            rollbackFailedNewPool(s);
+            if (!rollbackTargets.isEmpty()) {
+                startNetworkUnpairTargetsFlow(s.poolId, s.hubAccountId, s.hubHandle,
+                        !s.hubDisplayName.isEmpty() ? s.hubDisplayName : resolveAccountName(s.hubAccountId),
+                        rollbackTargets, getString(R.string.pool_net_rollback_unpair_title), () -> {
+                            if (store.getCurrentId() != s.hubAccountId || currentWebView == null) {
+                                switchTo(s.hubAccountId, false);
+                            }
+                            renderAccounts();
+                            refreshMergedPoolBar();
+                            toast(getString(R.string.pool_net_create_cancelled_rollback));
+                        });
+            } else if (showToast) {
+                toast(getString(R.string.pool_net_create_cancelled_rollback));
+            }
+            return;
+        }
+        List<UnpairTarget> cancelRollbackTargets = showToast ? collectResidualRollbackTargets(s, true) : Collections.emptyList();
+        if (s.rollbackOnEmptySuccess && s.successCount > 0 && mergedPools != null) {
+            MergedPoolStore.MergedAccountPool cur = mergedPools.getPool(s.poolId);
+            if (cur != null) {
+                List<Long> kept = new ArrayList<>();
+                for (Long id : cur.memberAccountIds) {
+                    if (id != null && (id == s.hubAccountId || s.readyWorkerIds.contains(id))) kept.add(id);
+                }
+                if (kept.size() >= 2 && kept.size() < cur.memberAccountIds.size()) {
+                    try {
+                        mergedPools.updatePoolMembers(cur.id, cur.name, kept,
+                                buildPoolAccountNameMap(cur), System.currentTimeMillis());
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+        if (mergedPools != null) {
+            mergedPools.recomputePoolNetworkStatus(s.poolId);
+        }
+        renderAccounts();
+        refreshMergedPoolBar();
+        if (!cancelRollbackTargets.isEmpty()) {
+            startNetworkUnpairTargetsFlow(s.poolId, s.hubAccountId, s.hubHandle,
+                    !s.hubDisplayName.isEmpty() ? s.hubDisplayName : resolveAccountName(s.hubAccountId),
+                    cancelRollbackTargets, getString(R.string.pool_net_rollback_unpair_title), () -> {
+                        if (store.getCurrentId() != s.hubAccountId || currentWebView == null) {
+                            switchTo(s.hubAccountId, false);
+                        }
+                        renderAccounts();
+                        refreshMergedPoolBar();
+                        toast(getString(R.string.pool_net_cancelled));
+                    });
+        } else if (showToast) {
+            toast(getString(R.string.pool_net_cancelled));
+        }
+    }
+
+    // ---------- 退出工作组 / 移出成员 / 更换主号 自动解除 Muse Network 互联 ----------
+
+    private static final class UnpairTarget {
+        final long accountId;
+        final String handle;
+        final String displayName;
+
+        UnpairTarget(long accountId, String handle, String displayName) {
+            this.accountId = accountId;
+            this.handle = handle == null ? "" : handle;
+            this.displayName = displayName == null ? "" : displayName;
+        }
+    }
+
+    private static final class UnpairSlot {
+        final UnpairTarget target;
+        final String slotToken;
+        boolean workerPhase;
+        Runnable timeoutRunnable;
+
+        UnpairSlot(UnpairTarget target, String slotToken) {
+            this.target = target;
+            this.slotToken = slotToken;
+        }
+    }
+
+    private static final class NetworkUnpairSession {
+        final String runToken;
+        final String poolId;
+        final long hubAccountId;
+        final String hubHandle;
+        final String hubDisplayName;
+        final List<UnpairTarget> targets;
+        final Runnable onComplete;
+        final int concurrency;
+        final Map<String, UnpairSlot> activeUnpairSlots = new LinkedHashMap<>();
+        int index;
+        int nextQueueIdx;
+        int completedCount;
+        boolean cleanupWorkerSide;
+        AlertDialog dialog;
+        TextView tvStatus;
+        TextView tvDetail;
+        Runnable timeoutRunnable;
+
+        NetworkUnpairSession(String runToken, String poolId, long hubAccountId,
+                             String hubHandle, String hubDisplayName,
+                             List<UnpairTarget> targets, Runnable onComplete, int concurrency) {
+            this.runToken = runToken;
+            this.poolId = poolId;
+            this.hubAccountId = hubAccountId;
+            this.hubHandle = hubHandle == null ? "" : hubHandle.trim();
+            this.hubDisplayName = hubDisplayName == null ? "" : hubDisplayName.trim();
+            this.targets = targets;
+            this.onComplete = onComplete;
+            this.concurrency = AccountsStore.clampNetworkConcurrency(concurrency);
+        }
+
+        boolean isConcurrentMode() {
+            return concurrency > 1 && targets.size() >= 2;
+        }
+
+        boolean involvesAccount(long id) {
+            if (id == hubAccountId) return true;
+            for (UnpairTarget t : targets) if (t.accountId == id) return true;
+            return false;
+        }
+    }
+
+    private void startNetworkUnpairFlow(MergedPoolStore.MergedAccountPool pool, long hubAccountId,
+                                        List<Long> workerAccountIds, String dialogTitle, Runnable onFinished) {
+        if (pool == null || workerAccountIds == null || workerAccountIds.isEmpty()) {
+            if (onFinished != null) onFinished.run();
+            return;
+        }
+        cancelNetworkProvisioning(false);
+        cancelNetworkUnpair(false);
+
+        List<UnpairTarget> targets = new ArrayList<>();
+        for (Long wid : workerAccountIds) {
+            if (wid == null || wid == hubAccountId) continue;
+            MergedPoolStore.PoolMemberStats st = pool.memberStats.get(String.valueOf(wid));
+            String handle = st != null && st.networkHandle != null ? st.networkHandle : "";
+            String dname = st != null && st.networkDisplayName != null && !st.networkDisplayName.isEmpty()
+                    ? st.networkDisplayName : resolveAccountName(wid);
+            // 若该子号曾配对过或工作组已启用互联，则自动执行解除
+            if (pool.networkEnabled || !handle.isEmpty()
+                    || (st != null && MergedPoolStore.PEER_STATE_READY.equals(st.networkPeerState))) {
+                targets.add(new UnpairTarget(wid, handle, dname));
+            }
+        }
+        if (targets.isEmpty()) {
+            if (onFinished != null) onFinished.run();
+            return;
+        }
+
+        MergedPoolStore.PoolMemberStats hubSt = pool.memberStats.get(String.valueOf(hubAccountId));
+        String hubHandle = hubSt != null && hubSt.networkHandle != null ? hubSt.networkHandle : "";
+        String hubDisplayName = hubSt != null && hubSt.networkDisplayName != null && !hubSt.networkDisplayName.isEmpty()
+                ? hubSt.networkDisplayName : resolveAccountName(hubAccountId);
+        startNetworkUnpairTargetsFlow(pool.id, hubAccountId, hubHandle, hubDisplayName, targets, dialogTitle, onFinished);
+    }
+
+    private void startNetworkUnpairTargetsFlow(String poolId, long hubAccountId,
+                                               String hubHandle, String hubDisplayName,
+                                               List<UnpairTarget> targets, String dialogTitle, Runnable onFinished) {
+        if (targets == null || targets.isEmpty()) {
+            if (onFinished != null) onFinished.run();
+            return;
+        }
+        cancelNetworkUnpair(false);
+        if (drawerLayout != null && drawerContent != null && drawerLayout.isDrawerOpen(drawerContent)) {
+            drawerLayout.closeDrawer(drawerContent);
+        }
+
+        String token = "unpair_" + System.currentTimeMillis() + "_" + (int) (Math.random() * 10000);
+        NetworkUnpairSession s = new NetworkUnpairSession(token, poolId, hubAccountId, hubHandle, hubDisplayName,
+                targets, onFinished, AccountsStore.clampNetworkConcurrency(networkConcurrency));
+        activeNetUnpair = s;
+
+        Context tc = themedContext();
+        LinearLayout box = new LinearLayout(tc);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(14), dp(20), dp(8));
+
+        TextView tvStatus = new TextView(tc);
+        tvStatus.setTextColor(ContextCompat.getColor(tc, R.color.text_primary));
+        tvStatus.setTextSize(14f);
+        tvStatus.setTypeface(Typeface.DEFAULT_BOLD);
+        box.addView(tvStatus);
+
+        TextView tvDetail = new TextView(tc);
+        tvDetail.setTextColor(ContextCompat.getColor(tc, R.color.text_muted));
+        tvDetail.setTextSize(12f);
+        tvDetail.setPadding(0, dp(6), 0, 0);
+        box.addView(tvDetail);
+
+        s.tvStatus = tvStatus;
+        s.tvDetail = tvDetail;
+        s.dialog = new AlertDialog.Builder(this,
+                darkTheme ? androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert
+                        : androidx.appcompat.R.style.Theme_AppCompat_Light_Dialog_Alert)
+                .setTitle(dialogTitle)
+                .setView(box)
+                .setCancelable(false)
+                .setNeutralButton(R.string.pool_net_unpair_skip_btn, (d, w) -> finishNetworkUnpair(s, true))
+                .setNegativeButton(R.string.btn_cancel, (d, w) -> cancelNetworkUnpair(true))
+                .create();
+        s.dialog.show();
+
+        if (s.isConcurrentMode()) {
+            startConcurrentNetworkUnpair(s);
+        } else {
+            runNextNetworkUnpair(s);
+        }
+    }
+
+    private void startConcurrentNetworkUnpair(NetworkUnpairSession s) {
+        if (activeNetUnpair != s) return;
+        if (s.tvStatus != null) {
+            s.tvStatus.setText(getString(R.string.pool_net_unpair_step_fmt, 1, s.targets.size(),
+                    resolveAccountName(s.targets.get(0).accountId)));
+        }
+        if (s.tvDetail != null) {
+            s.tvDetail.setText(getString(R.string.pool_net_unpair_concurrent_detail_fmt,
+                    Math.min(s.concurrency, s.targets.size())));
+        }
+        ensureBackgroundWebViewReady(s.hubAccountId, true, () -> {
+            if (activeNetUnpair != s) return;
+            pumpConcurrentUnpairSlots(s);
+        });
+    }
+
+    private void pumpConcurrentUnpairSlots(NetworkUnpairSession s) {
+        if (activeNetUnpair != s) return;
+        while (s.activeUnpairSlots.size() < s.concurrency && s.nextQueueIdx < s.targets.size()) {
+            UnpairTarget t = s.targets.get(s.nextQueueIdx++);
+            String slotToken = s.runToken + "_u" + t.accountId;
+            UnpairSlot slot = new UnpairSlot(t, slotToken);
+            s.activeUnpairSlots.put(slotToken, slot);
+            startConcurrentUnpairSlot(s, slot);
+        }
+        if (s.tvStatus != null) {
+            List<String> names = new ArrayList<>();
+            for (UnpairSlot sl : s.activeUnpairSlots.values()) names.add(resolveAccountName(sl.target.accountId));
+            s.tvStatus.setText(getString(R.string.pool_net_concurrent_status_fmt,
+                    s.completedCount, s.targets.size(), names.size(),
+                    names.isEmpty() ? "-" : TextUtils.join("、", names)));
+        }
+        if (s.activeUnpairSlots.isEmpty() && s.nextQueueIdx >= s.targets.size()) {
+            finishNetworkUnpair(s, true);
+        }
+    }
+
+    private void startConcurrentUnpairSlot(NetworkUnpairSession s, UnpairSlot slot) {
+        if (activeNetUnpair != s) return;
+        UnpairTarget t = slot.target;
+        slot.workerPhase = false;
+        if (slot.timeoutRunnable != null) mainHandler.removeCallbacks(slot.timeoutRunnable);
+        slot.timeoutRunnable = () -> finishConcurrentUnpairSlot(s, slot);
+        mainHandler.postDelayed(slot.timeoutRunnable, 22_000L);
+        if (!t.handle.isEmpty() || s.hubHandle.isEmpty()) {
+            WebView hubWv = webViews.get(s.hubAccountId);
+            if (hubWv == null) {
+                finishConcurrentUnpairSlot(s, slot);
+                return;
+            }
+            hubWv.evaluateJavascript(
+                    MuseNetworkPoolHelper.buildHubConcurrentDisconnectScript(
+                            slot.slotToken, s.poolId, s.hubAccountId, t.handle, t.displayName), null);
+        } else {
+            runConcurrentUnpairWorkerCleanup(s, slot);
+        }
+    }
+
+    private void runConcurrentUnpairWorkerCleanup(NetworkUnpairSession s, UnpairSlot slot) {
+        if (activeNetUnpair != s || !s.activeUnpairSlots.containsKey(slot.slotToken)) return;
+        slot.workerPhase = true;
+        if (slot.timeoutRunnable != null) mainHandler.removeCallbacks(slot.timeoutRunnable);
+        slot.timeoutRunnable = () -> finishConcurrentUnpairSlot(s, slot);
+        mainHandler.postDelayed(slot.timeoutRunnable, 16_000L);
+        ensureBackgroundWebViewReady(slot.target.accountId, false, () -> {
+            if (activeNetUnpair != s || !s.activeUnpairSlots.containsKey(slot.slotToken)) return;
+            WebView wWv = webViews.get(slot.target.accountId);
+            if (wWv == null) {
+                finishConcurrentUnpairSlot(s, slot);
+                return;
+            }
+            wWv.evaluateJavascript(
+                    MuseNetworkPoolHelper.buildDisconnectPeerRpcOnlyScript(
+                            slot.slotToken, s.poolId, slot.target.accountId, s.hubHandle, s.hubDisplayName), null);
+        });
+    }
+
+    private void finishConcurrentUnpairSlot(NetworkUnpairSession s, UnpairSlot slot) {
+        if (activeNetUnpair != s || slot == null) return;
+        if (slot.timeoutRunnable != null) {
+            mainHandler.removeCallbacks(slot.timeoutRunnable);
+            slot.timeoutRunnable = null;
+        }
+        if (s.activeUnpairSlots.remove(slot.slotToken) == null) return;
+        if (mergedPools != null && mergedPools.getPool(s.poolId) != null) {
+            mergedPools.updateMemberNetworkState(s.poolId, slot.target.accountId, null, null,
+                    MergedPoolStore.PEER_STATE_NONE, "", System.currentTimeMillis());
+        }
+        s.completedCount++;
+        pumpConcurrentUnpairSlots(s);
+    }
+
+    private void handleConcurrentUnpairEvent(NetworkUnpairSession s, UnpairSlot slot,
+                                             long accountId, MergedPoolBridgeHelper.ParsedPoolEvent ev) {
+        if (activeNetUnpair != s || slot == null) return;
+        if (!slot.workerPhase && accountId == s.hubAccountId && !s.hubHandle.isEmpty()) {
+            runConcurrentUnpairWorkerCleanup(s, slot);
+            return;
+        }
+        finishConcurrentUnpairSlot(s, slot);
+    }
+
+    private void runNextNetworkUnpair(NetworkUnpairSession s) {
+        if (activeNetUnpair != s) return;
+        if (s.index >= s.targets.size()) {
+            finishNetworkUnpair(s, true);
+            return;
+        }
+        UnpairTarget t = s.targets.get(s.index);
+        // 优先在主号侧移除子号 handle；主号断开后，若已知主号 handle，再对称在子号侧做快速纯 RPC 清理（消除半开残留与前端缓存）。
+        final boolean runOnWorkerSide = s.cleanupWorkerSide || (t.handle.isEmpty() && !s.hubHandle.isEmpty());
+        final long executorAccountId = runOnWorkerSide ? t.accountId : s.hubAccountId;
+        final String peerHandleToRemove = runOnWorkerSide ? s.hubHandle : t.handle;
+        final String peerNameToRemove = runOnWorkerSide ? s.hubDisplayName : t.displayName;
+        String label = !t.handle.isEmpty() ? (resolveAccountName(t.accountId) + " (" + t.handle + ")")
+                : resolveAccountName(t.accountId);
+        if (s.tvStatus != null) {
+            s.tvStatus.setText(getString(R.string.pool_net_unpair_step_fmt, s.index + 1, s.targets.size(), label));
+        }
+        if (s.tvDetail != null) {
+            s.tvDetail.setText(getString(R.string.pool_net_unpair_detail, resolveAccountName(executorAccountId)));
+        }
+        if (s.timeoutRunnable != null) mainHandler.removeCallbacks(s.timeoutRunnable);
+        final boolean isWorkerCleanup = s.cleanupWorkerSide;
+        s.timeoutRunnable = () -> {
+            if (activeNetUnpair != s) return;
+            s.cleanupWorkerSide = false;
+            s.index++;
+            runNextNetworkUnpair(s);
+        };
+        mainHandler.postDelayed(s.timeoutRunnable, isWorkerCleanup ? 15_000L : 95_000L);
+
+        boolean alreadyLoaded = Boolean.TRUE.equals(webLoaded.get((int) executorAccountId))
+                && webViews.get(executorAccountId) != null;
+        if (store.getCurrentId() != executorAccountId || currentWebView == null) {
+            switchTo(executorAccountId, false);
+        }
+        WebView execWv = webViews.get(executorAccountId);
+        if (execWv == null) {
+            s.cleanupWorkerSide = false;
+            s.index++;
+            runNextNetworkUnpair(s);
+            return;
+        }
+        Runnable fire = () -> {
+            if (activeNetUnpair != s) return;
+            WebView wv = webViews.get(executorAccountId);
+            if (wv == null) {
+                s.cleanupWorkerSide = false;
+                s.index++;
+                runNextNetworkUnpair(s);
+                return;
+            }
+            if (isWorkerCleanup) {
+                wv.evaluateJavascript(
+                        MuseNetworkPoolHelper.buildDisconnectPeerRpcOnlyScript(
+                                s.runToken, s.poolId, executorAccountId, peerHandleToRemove, peerNameToRemove), null);
+            } else {
+                wv.evaluateJavascript(AutoApproveHelper.buildStartScript(true), null);
+                wv.evaluateJavascript(
+                        MuseNetworkPoolHelper.buildDisconnectPeerScript(
+                                s.runToken, s.poolId, executorAccountId, peerHandleToRemove, peerNameToRemove), null);
+            }
+        };
+        if (alreadyLoaded && MuseUrlHelper.isMusePage(execWv.getUrl())) {
+            mainHandler.postDelayed(fire, 600L);
+        } else {
+            pendingNetProvisionAccountId = executorAccountId;
+            pendingNetProvisionAction = fire;
+            mainHandler.postDelayed(() -> {
+                if (activeNetUnpair == s && pendingNetProvisionAccountId == executorAccountId && pendingNetProvisionAction != null) {
+                    Runnable fb = pendingNetProvisionAction;
+                    pendingNetProvisionAccountId = -1L;
+                    pendingNetProvisionAction = null;
+                    fb.run();
+                }
+            }, 8000L);
+        }
+    }
+
+    private void handleNetworkUnpairEvent(long accountId, MergedPoolBridgeHelper.ParsedPoolEvent ev) {
+        NetworkUnpairSession s = activeNetUnpair;
+        if (s == null || ev == null) return;
+        if (s.isConcurrentMode() && ev.token != null && s.activeUnpairSlots.containsKey(ev.token)) {
+            handleConcurrentUnpairEvent(s, s.activeUnpairSlots.get(ev.token), accountId, ev);
+            return;
+        }
+        if (!s.runToken.equals(ev.token)) return;
+        if (s.timeoutRunnable != null) {
+            mainHandler.removeCallbacks(s.timeoutRunnable);
+            s.timeoutRunnable = null;
+        }
+        if (s.index >= 0 && s.index < s.targets.size()) {
+            UnpairTarget t = s.targets.get(s.index);
+            if (mergedPools != null && mergedPools.getPool(s.poolId) != null) {
+                mergedPools.updateMemberNetworkState(s.poolId, t.accountId, null, null,
+                        MergedPoolStore.PEER_STATE_NONE, "", System.currentTimeMillis());
+            }
+            // 主号侧断连完成后，再对称对子号做一次纯 RPC 清理，消除子号端残留的半开连接与前端缓存
+            if (!s.cleanupWorkerSide && accountId == s.hubAccountId && !s.hubHandle.isEmpty()) {
+                s.cleanupWorkerSide = true;
+                runNextNetworkUnpair(s);
+                return;
+            }
+        }
+        s.cleanupWorkerSide = false;
+        s.index++;
+        runNextNetworkUnpair(s);
+    }
+
+    private void finishNetworkUnpair(NetworkUnpairSession s, boolean runCallback) {
+        if (activeNetUnpair != s) return;
+        activeNetUnpair = null;
+        pendingNetProvisionAccountId = -1L;
+        pendingNetProvisionAction = null;
+        if (s.timeoutRunnable != null) {
+            mainHandler.removeCallbacks(s.timeoutRunnable);
+            s.timeoutRunnable = null;
+        }
+        for (UnpairSlot sl : s.activeUnpairSlots.values()) {
+            if (sl.timeoutRunnable != null) {
+                mainHandler.removeCallbacks(sl.timeoutRunnable);
+                sl.timeoutRunnable = null;
+            }
+        }
+        s.activeUnpairSlots.clear();
+        pendingNetReadyCallbacks.clear();
+        if (s.dialog != null) {
+            try {
+                s.dialog.dismiss();
+            } catch (Exception ignored) {
+            }
+            s.dialog = null;
+        }
+        String stopJs = MuseNetworkPoolHelper.buildStopProvisionScript();
+        WebView hubWv = webViews.get(s.hubAccountId);
+        if (hubWv != null) hubWv.evaluateJavascript(stopJs, null);
+        for (UnpairTarget t : s.targets) {
+            if (t == null) continue;
+            WebView wv = webViews.get(t.accountId);
+            if (wv != null && wv != hubWv) wv.evaluateJavascript(stopJs, null);
+        }
+        if (runCallback && s.onComplete != null) {
+            s.onComplete.run();
+        }
+    }
+
+    private void cancelNetworkUnpair(boolean showToast) {
+        NetworkUnpairSession s = activeNetUnpair;
+        if (s == null) return;
+        finishNetworkUnpair(s, false);
+        if (showToast) toast(getString(R.string.pool_net_unpair_cancelled));
     }
 
     private void confirmDissolveMergedPool(MergedPoolStore.MergedAccountPool pool) {
         if (mergedPools == null) return;
+        long hubId = MergedPoolStore.resolveHubAccountId(pool);
+        List<Long> workers = new ArrayList<>();
+        for (Long id : pool.memberAccountIds) {
+            if (id != null && id != hubId) workers.add(id);
+        }
+        Runnable doDissolve = () -> {
+            for (Long id : pool.memberAccountIds) {
+                WebView wv = webViews.snapshot().get(id);
+                if (wv != null) wv.evaluateJavascript(MergedPoolBridgeHelper.buildStopScript(), null);
+            }
+            AvatarStore.clearPool(this, pool.id);
+            ShortcutsHelper.disablePool(this, pool.id);
+            mergedPools.deletePool(pool.id);
+            expandedPoolIds.remove(pool.id);
+            renderAccounts();
+            refreshMergedPoolBar();
+            toast(getString(R.string.toast_pool_dissolved_fmt, pool.name));
+        };
         new AlertDialog.Builder(this)
                 .setTitle(R.string.pool_dissolve_title)
-                .setMessage(getString(R.string.pool_dissolve_confirm_fmt, pool.name))
+                .setMessage(getString(pool.networkEnabled && !workers.isEmpty()
+                        ? R.string.pool_dissolve_unpair_confirm_fmt
+                        : R.string.pool_dissolve_confirm_fmt, pool.name))
                 .setPositiveButton(R.string.pool_btn_dissolve, (d, w) -> {
-                    for (Long id : pool.memberAccountIds) {
-                        WebView wv = webViews.snapshot().get(id);
-                        if (wv != null) wv.evaluateJavascript(MergedPoolBridgeHelper.buildStopScript(), null);
+                    if (pool.networkEnabled && !workers.isEmpty()) {
+                        startNetworkUnpairFlow(pool, hubId, workers,
+                                getString(R.string.pool_net_unpair_title), doDissolve);
+                    } else {
+                        doDissolve.run();
                     }
-                    AvatarStore.clearPool(this, pool.id);
-                    ShortcutsHelper.disablePool(this, pool.id);
-                    mergedPools.deletePool(pool.id);
-                    expandedPoolIds.remove(pool.id);
-                    renderAccounts();
-                    refreshMergedPoolBar();
-                    toast(getString(R.string.toast_pool_dissolved_fmt, pool.name));
                 })
                 .setNegativeButton(R.string.btn_cancel, null)
                 .show();

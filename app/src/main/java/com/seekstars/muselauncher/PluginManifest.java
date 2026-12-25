@@ -22,7 +22,7 @@ public final class PluginManifest {
     public static final int SUPPORTED_BRIDGE_VERSION = 1;
     private static final Pattern ID_PATTERN = Pattern.compile("^[a-z0-9][a-z0-9-]{1,31}$");
     private static final Set<String> KNOWN_PERMISSIONS = Collections.unmodifiableSet(
-            new HashSet<>(Arrays.asList("muse.fuel", "storage", "tts", "stt")));
+            new HashSet<>(Arrays.asList("muse.fuel", "muse.fuel.multi", "storage", "tts", "stt")));
 
     public final String id;
     public final String name;

@@ -35,7 +35,7 @@ public class PluginManagerTest {
             + "\"bridgeVersion\":1,"
             + "\"entry\":\"index.html\","
             + "\"description\":\"测试插件\","
-            + "\"permissions\":[\"muse.fuel\",\"storage\",\"tts\",\"stt\",\"unknown.perm\"]"
+            + "\"permissions\":[\"muse.fuel\",\"muse.fuel.multi\",\"storage\",\"tts\",\"stt\",\"unknown.perm\"]"
             + "}";
 
     private static byte[] buildZip(String... nameAndContentPairs) throws IOException {
@@ -68,6 +68,7 @@ public class PluginManagerTest {
         assertEquals(1, m.bridgeVersion);
         assertEquals("index.html", m.entry);
         assertTrue(m.hasPermission("muse.fuel"));
+        assertTrue(m.hasPermission("muse.fuel.multi"));
         assertTrue(m.hasPermission("tts"));
         assertFalse(m.hasPermission("unknown.perm"));
     }

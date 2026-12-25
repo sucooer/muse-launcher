@@ -111,4 +111,25 @@ public class LruAccountRegistryTest {
         assertTrue(r.contains(6L));
         assertEquals(2, r.size());
     }
+
+    @Test
+    public void protectedIds_neverEvictedEvenOverCapacity() {
+        LruAccountRegistry<String> r = new LruAccountRegistry<>(3);
+        r.put(1L, "hub");
+        r.put(2L, "w1");
+        r.put(3L, "w2");
+        r.put(4L, "standalone");
+        r.put(5L, "w3");
+        java.util.Set<Long> prot = new java.util.HashSet<>(java.util.Arrays.asList(1L, 2L, 3L, 5L, 6L));
+        List<Long> evict = r.touchAndEvict(6L, "w4", prot);
+        // Only the unprotected standalone account (4L) is evicted; all 5 protected pool members stay alive
+        assertEquals(java.util.Collections.singletonList(4L), evict);
+        assertFalse(r.contains(4L));
+        assertTrue(r.contains(1L));
+        assertTrue(r.contains(2L));
+        assertTrue(r.contains(3L));
+        assertTrue(r.contains(5L));
+        assertTrue(r.contains(6L));
+        assertEquals(5, r.size());
+    }
 }
