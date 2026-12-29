@@ -3433,6 +3433,7 @@ public class MainActivity extends AppCompatActivity {
             }
         } catch (Exception ignored) {
         }
+        CloudBrowserCompat.install(wv);
         wv.loadUrl(targetUrl);
         webContainer.addView(wv);
         webViews.put(a.id, wv);
