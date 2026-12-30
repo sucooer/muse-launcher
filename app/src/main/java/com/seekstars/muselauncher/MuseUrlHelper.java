@@ -19,6 +19,52 @@ public final class MuseUrlHelper {
     }
 
     /**
+     * 是否处于登录 / 验证码 / 身份确认流程页。
+     * 在这些页面切回或加载时，不应注入额度探测 fetch 劫持或触发额外在线恢复请求，
+     * 避免干扰 Meta/Muse 登录校验与验证码确认流程（Issue #15）。
+     */
+    public static boolean isAuthOrLoginPage(String url) {
+        if (url == null || url.trim().isEmpty()) return false;
+        try {
+            URI uri = URI.create(url.trim());
+            String host = extractHttpHost(url);
+            if (host == null) return false;
+            if (isHostOrSubdomain(host, "auth.meta.com")
+                    || isHostOrSubdomain(host, "accountscenter.meta.com")
+                    || isHostOrSubdomain(host, "accounts.google.com")
+                    || isHostOrSubdomain(host, "appleid.apple.com")
+                    || isHostOrSubdomain(host, "login.microsoftonline.com")) {
+                return true;
+            }
+            String path = uri.getPath();
+            String lowerPath = path == null ? "" : path.toLowerCase(Locale.ROOT);
+            if (isHostOrSubdomain(host, "facebook.com") || isHostOrSubdomain(host, "instagram.com")) {
+                return lowerPath.contains("/login")
+                        || lowerPath.contains("/checkpoint")
+                        || lowerPath.contains("/two_step")
+                        || lowerPath.contains("/auth")
+                        || lowerPath.contains("/oauth");
+            }
+            if (isHostOrSubdomain(host, "muse.ai") || isHostOrSubdomain(host, "meta.com")
+                    || isHostOrSubdomain(host, "meta.ai")) {
+                return lowerPath.equals("/login") || lowerPath.startsWith("/login/")
+                        || lowerPath.equals("/signin") || lowerPath.startsWith("/signin/")
+                        || lowerPath.equals("/sign-in") || lowerPath.startsWith("/sign-in/")
+                        || lowerPath.equals("/auth") || lowerPath.startsWith("/auth/")
+                        || lowerPath.equals("/verify") || lowerPath.startsWith("/verify/")
+                        || lowerPath.equals("/confirm") || lowerPath.startsWith("/confirm/")
+                        || lowerPath.contains("/checkpoint")
+                        || lowerPath.contains("/two_factor")
+                        || lowerPath.contains("/two-factor")
+                        || lowerPath.contains("/oauth");
+            }
+            return false;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /**
      * 是否已跳转到非 muse.ai 的外部网页（需要显示「返回 Muse」悬浮按钮）。
      * 空串、about:blank、非 http(s) 协议不视为外部网页。
      */

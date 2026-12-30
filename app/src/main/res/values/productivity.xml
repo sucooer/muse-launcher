@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="btn_close">Close</string>
+    <string name="btn_save">Save</string>
+
+    <string name="prod_nav_quick_ask">Ask</string>
+    <string name="prod_nav_favorites">Saved</string>
+    <string name="prod_nav_templates">Templates</string>
+    <string name="prod_exit_fullscreen">Exit Fullscreen</string>
+
+    <string name="gs_task_history_title">Persist Task History</string>
+    <string name="gs_task_history_sub_on">Keep local task records across restarts</string>
+    <string name="gs_task_history_sub_off">Paused; existing history is kept</string>
+
+
+    <string name="prod_quick_ask_title">Quick Ask</string>
+    <string name="prod_quick_ask_no_account">No active (non-hibernated) Muse account available</string>
+    <string name="prod_quick_ask_target">Account</string>
+    <string name="prod_quick_ask_image_note">%s\nReview the image and send in chat.</string>
+    <string name="prod_quick_image_attach">Add to chat draft</string>
+    <string name="prod_quick_caption">Add a message (optional)</string>
+    <string name="prod_quick_image_reading">Reading image…</string>
+    <string name="prod_quick_image_retry">Read again</string>
+    <string name="prod_quick_image_invalid">Cannot read this image. Share one JPG, PNG, GIF or WebP with read access.</string>
+    <string name="prod_quick_image_size">The image exceeds 8 MiB. Share a smaller image.</string>
+    <string name="prod_quick_image_timeout">Reading the image timed out. Try again.</string>
+    <string name="prod_quick_image_login">Select a signed-in account.</string>
+    <string name="prod_quick_image_failed">Could not confirm the attachment. Check the chat draft before retrying.</string>
+    <string name="prod_quick_image_filled">Check the image and message in %s before sending.</string>
+    <string name="prod_quick_ask_open_web">Fill in chat</string>
+    <string name="prod_quick_ask_send">Send in side chat</string>
+    <string name="prod_quick_ask_empty">Prompt cannot be empty</string>
+    <string name="prod_quick_ask_sending">Sending Quick Ask to %s…</string>
+    <string name="prod_quick_ask_done_title">Quick Ask Reply (%s)</string>
+    <string name="prod_quick_ask_save_fav">Save reply</string>
+    <string name="prod_quick_ask_filled">Prompt filled in %s (not auto-sent)</string>
+    <string name="prod_quick_ask_failed">Quick Ask failed: %s</string>
+
+    <string name="prod_fav_title">Saved items</string>
+    <string name="prod_fav_search_hint">Search text, tags or accounts</string>
+    <string name="prod_fav_show_archived">Include archived items</string>
+    <string name="prod_fav_empty">No saved items yet</string>
+    <string name="prod_fav_add_btn">New favorite</string>
+    <string name="prod_fav_title_hint">Title (optional, auto-derived from first line)</string>
+    <string name="prod_fav_content_hint">Content</string>
+    <string name="prod_fav_tags_hint">Tags (comma separated, optional)</string>
+    <string name="prod_fav_saved">Saved to Favorites</string>
+    <string name="prod_fav_export_md">Copy Markdown</string>
+    <string name="prod_copied_md">Markdown copied to clipboard</string>
+    <string name="prod_fav_archive">Archive</string>
+    <string name="prod_fav_unarchive">Unarchive</string>
+    <string name="prod_fav_open_source">Open Source Chat</string>
+    <string name="prod_fav_deleted">Deleted from Favorites</string>
+
+    <string name="prod_pm_title">Templates and memory</string>
+    <string name="prod_pm_no_cards">No memory cards yet</string>
+    <string name="prod_pm_extra_hint">Optional extra instructions…</string>
+    <string name="prod_pm_preview_send">Preview in Quick Ask</string>
+    <string name="prod_pm_missing_vars">Missing required variables: %s</string>
+    <string name="prod_pm_new_card">New memory</string>
+    <string name="prod_pm_new_tpl">New template</string>
+    <string name="prod_pm_card_tag_hint">Scope tag (e.g. brand, style)</string>
+    <string name="prod_pm_tpl_cat_hint">Category (e.g. copywriting, review)</string>
+    <string name="prod_pm_card_body_hint">Reusable project background / format rules</string>
+    <string name="prod_pm_tpl_body_hint">Template body, e.g. Write an intro for {{campaign}} targeting {{audience}}</string>
+    <string name="prod_pm_saved">Saved</string>
+
+    <string name="prod_import_preview_title">Offline Workspace Migration Preview</string>
+    <string name="prod_import_skip">Skip</string>
+    <string name="prod_import_create_new">Create as New</string>
+    <string name="prod_import_continue">Choose Local Accounts</string>
+    <string name="prod_import_skipped">Import skipped (existing workspace preserved)</string>
+</resources>

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="work_ask">#84B5FF</color>
+    <color name="work_compare">#5AD1BF</color>
+    <color name="work_favorite">#F8BE67</color>
+    <color name="work_template">#C3A2FB</color>
+    <color name="work_primary">#286BD3</color>
+    <color name="work_separator">#33363E</color>
+</resources>

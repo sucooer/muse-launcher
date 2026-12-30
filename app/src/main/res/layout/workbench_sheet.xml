@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="@drawable/bg_sheet_surface"
+    android:orientation="vertical"
+    android:paddingHorizontal="18dp"
+    android:paddingTop="10dp"
+    android:paddingBottom="16dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/workTitle"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:accessibilityHeading="true"
+            android:drawablePadding="10dp"
+            android:ellipsize="end"
+            android:gravity="center_vertical"
+            android:maxLines="2"
+            android:textColor="@color/text_primary"
+            android:textSize="18sp"
+            android:textStyle="bold" />
+
+        <ImageButton
+            android:id="@android:id/button2"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:layout_marginEnd="-10dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="@string/btn_close"
+            android:src="@drawable/ic_close"
+            android:tint="@color/icon_primary"
+            android:tooltipText="@string/btn_close" />
+    </LinearLayout>
+
+    <ScrollView
+        android:id="@+id/workScroll"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:clipToPadding="false"
+        android:overScrollMode="ifContentScrolls"
+        android:paddingVertical="6dp">
+
+        <LinearLayout
+            android:id="@+id/workBody"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical" />
+    </ScrollView>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:baselineAligned="false"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingTop="10dp">
+
+        <Button
+            android:id="@android:id/button3"
+            style="@style/WorkbenchAction"
+            android:layout_marginEnd="10dp"
+            android:background="@drawable/bg_work_secondary"
+            android:textColor="@color/btn_gray_text"
+            android:visibility="gone" />
+
+        <Button
+            android:id="@android:id/button1"
+            style="@style/WorkbenchAction"
+            android:background="@drawable/bg_work_primary"
+            android:textColor="@android:color/white" />
+    </LinearLayout>
+</LinearLayout>

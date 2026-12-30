@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="selection_favorite">收藏</string>
+    <string name="selection_quote">引用速问</string>
+    <string name="selection_forward">转交</string>
+    <string name="selection_invalid">请重新选择一段较短、不含敏感信息的聊天正文。</string>
+</resources>

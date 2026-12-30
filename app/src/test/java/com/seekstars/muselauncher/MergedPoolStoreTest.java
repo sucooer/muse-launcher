@@ -32,6 +32,7 @@ public class MergedPoolStoreTest {
         assertEquals("金融组", p1.name);
         assertEquals(Arrays.asList(1L, 2L, 3L), p1.memberAccountIds);
         assertEquals(1L, p1.activeAccountId);
+        assertFalse(p1.networkEnabled);
 
         try {
             store.createPool("冲突组", Arrays.asList(3L, 4L), 1_001_000L);
@@ -43,6 +44,20 @@ public class MergedPoolStoreTest {
         MergedPoolStore.MergedAccountPool found = reloaded.findPoolForAccount(2L);
         assertNotNull(found);
         assertEquals(p1.id, found.id);
+    }
+
+    @Test
+    public void createPool_networkModeIsExplicitAndPersists() throws Exception {
+        File dir = tmp.newFolder("pool-network-opt-in");
+        MergedPoolStore store = new MergedPoolStore(dir);
+        MergedPoolStore.MergedAccountPool pool = store.createPool(
+                "互联组", Arrays.asList(1L, 2L), true, 2_000_000L);
+
+        assertTrue(pool.networkEnabled);
+        MergedPoolStore.MergedAccountPool reloaded = new MergedPoolStore(dir).findPoolForAccount(1L);
+        assertNotNull(reloaded);
+        assertTrue(reloaded.networkEnabled);
+        assertEquals(MergedPoolStore.NETWORK_STATUS_PROVISIONING, reloaded.networkStatus);
     }
 
     @Test

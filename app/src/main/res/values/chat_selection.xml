@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="selection_favorite" type="id" />
+    <item name="selection_quote" type="id" />
+    <item name="selection_forward" type="id" />
+    <string name="selection_favorite">Save</string>
+    <string name="selection_quote">Ask about this</string>
+    <string name="selection_forward">Forward</string>
+    <string name="selection_invalid">Select a shorter passage of chat text without sensitive information.</string>
+</resources>

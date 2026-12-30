@@ -12,6 +12,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -20,11 +24,13 @@ import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
+import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
@@ -41,7 +47,11 @@ public final class SharedSpaceStore {
     public static final int MAX_ARCHIVE_ENTRIES = 500;
     public static final long MAX_SINGLE_FILE_BYTES = 256L * 1024L * 1024L;
     public static final long MAX_TOTAL_ARCHIVE_BYTES = 1024L * 1024L * 1024L;
+    public static final int MAX_RETURN_SUMMARY_CHARS = 1000;
     private static final long BUNDLE_RETENTION_MS = 24L * 60L * 60L * 1000L;
+    private static final long HANDOFF_HISTORY_RETENTION_MS = 90L * 24L * 60L * 60L * 1000L;
+    private static final int MAX_HANDOFF_RECORDS = 100;
+    private static final long MAX_METADATA_BYTES = 16L * 1024L * 1024L;
 
     private static final SecureRandom RNG = new SecureRandom();
     private static final char[] HEX = "0123456789abcdef".toCharArray();
@@ -147,7 +157,126 @@ public final class SharedSpaceStore {
             this.bundleZip = bundleZip;
             this.itemCount = itemCount;
             this.handoffPrompt = handoffPrompt;
-            this.items = items;
+            this.items = Collections.unmodifiableList(new ArrayList<>(items));
+        }
+    }
+
+    public enum HandoffRecordState {
+        DRAFT,
+        WAITING_FOR_PICKER,
+        PREPARING,
+        HANDING_TO_PICKER,
+        PICKER_RETURNED,
+        TARGET_OPENED,
+        MISSING_REPORTED,
+        VERIFIED_BY_USER,
+        SUPPLEMENT_DRAFT,
+        SUPERSEDED,
+        RETURN_DRAFT_READY
+    }
+
+    /** Minimal local references for recovery; this never contains the artifact bytes. */
+    public static final class HandoffRecord {
+        public final String id;
+        public final String workspaceId;
+        public final String workspaceName;
+        public final long sourceAccountId;
+        public final String sourceChatUrl;
+        public final String sourceTaskKey;
+        public final String sourceTaskTitle;
+        public final long targetAccountId;
+        public final String targetAccountName;
+        public final String targetChatUrl;
+        public final String targetTitle;
+        public final List<ArtifactItem> items;
+        public final HandoffRecordState state;
+        public final String parentId;
+        public final String returnSummary;
+        public final long createdAtMs;
+        public final long updatedAtMs;
+        private final Map<String, String> digests;
+
+        HandoffRecord(String id, String workspaceId, String workspaceName, long sourceAccountId,
+                      String sourceChatUrl, String sourceTaskKey, String sourceTaskTitle,
+                      long targetAccountId, String targetAccountName, String targetChatUrl, String targetTitle,
+                      List<ArtifactItem> items, Map<String, String> digests, HandoffRecordState state,
+                      String parentId, String returnSummary, long createdAtMs, long updatedAtMs) {
+            this.id = id == null ? "" : id;
+            this.workspaceId = workspaceId == null ? "" : workspaceId;
+            this.workspaceName = workspaceName == null ? "" : workspaceName;
+            this.sourceAccountId = sourceAccountId;
+            this.sourceChatUrl = sourceChatUrl == null ? "" : sourceChatUrl;
+            this.sourceTaskKey = sourceTaskKey == null ? "" : sourceTaskKey;
+            this.sourceTaskTitle = sourceTaskTitle == null ? "" : sourceTaskTitle;
+            this.targetAccountId = targetAccountId;
+            this.targetAccountName = targetAccountName == null ? "" : targetAccountName;
+            this.targetChatUrl = targetChatUrl == null ? "" : targetChatUrl;
+            this.targetTitle = targetTitle == null ? "" : targetTitle;
+            List<ArtifactItem> refs = new ArrayList<>();
+            for (ArtifactItem item : items) {
+                refs.add(new ArtifactItem(item.id, item.fileName, item.storedName, item.mimeType, item.kind,
+                        item.sizeBytes, item.sourceAccountId, item.sourceAccountName, "", item.createdAtMs));
+            }
+            this.items = Collections.unmodifiableList(refs);
+            Map<String, String> hashes = new HashMap<>();
+            if (digests != null) hashes.putAll(digests);
+            this.digests = Collections.unmodifiableMap(hashes);
+            this.state = state;
+            this.parentId = parentId == null ? "" : parentId;
+            this.returnSummary = returnSummary == null ? "" : returnSummary;
+            this.createdAtMs = createdAtMs;
+            this.updatedAtMs = updatedAtMs;
+        }
+
+        public String digestFor(String itemId) {
+            return digests.get(itemId);
+        }
+
+        public boolean canResume() {
+            return state == HandoffRecordState.DRAFT || state == HandoffRecordState.SUPPLEMENT_DRAFT
+                    || state == HandoffRecordState.WAITING_FOR_PICKER || state == HandoffRecordState.PREPARING;
+        }
+
+        public boolean canInspectTarget() {
+            return state == HandoffRecordState.HANDING_TO_PICKER || state == HandoffRecordState.PICKER_RETURNED
+                    || state == HandoffRecordState.MISSING_REPORTED || state == HandoffRecordState.TARGET_OPENED;
+        }
+
+        public boolean canVerify() {
+            return state == HandoffRecordState.TARGET_OPENED;
+        }
+
+        public boolean canReportMissing() {
+            return state == HandoffRecordState.TARGET_OPENED;
+        }
+
+        HandoffRecord withState(HandoffRecordState next, String note, long now) {
+            return new HandoffRecord(id, workspaceId, workspaceName, sourceAccountId, sourceChatUrl,
+                    sourceTaskKey, sourceTaskTitle, targetAccountId, targetAccountName, targetChatUrl,
+                    targetTitle, items, digests, next, parentId, note, createdAtMs, Math.max(updatedAtMs, now));
+        }
+    }
+
+    public enum FeedFailureReason {
+        NO_SELECTION,
+        SELECTION_CHANGED,
+        FILES_UNAVAILABLE,
+        SIZE_LIMIT
+    }
+
+    public static final class FeedPreparationException extends IOException {
+        public final FeedFailureReason reason;
+        public final int selectedCount;
+        public final int availableCount;
+        public final List<String> affectedNames;
+
+        FeedPreparationException(FeedFailureReason reason, int selectedCount,
+                                 int availableCount, List<String> affectedNames) {
+            super(reason.name());
+            this.reason = reason;
+            this.selectedCount = selectedCount;
+            this.availableCount = availableCount;
+            this.affectedNames = Collections.unmodifiableList(new ArrayList<>(affectedNames));
         }
     }
 
@@ -163,6 +292,7 @@ public final class SharedSpaceStore {
 
     private static final class IndexEntry {
         String id;
+        String sourceWorkspaceId = "";
         String name;
         List<Long> boundAccountIds = new ArrayList<>();
         List<String> boundAccountNames = new ArrayList<>();
@@ -181,6 +311,7 @@ public final class SharedSpaceStore {
     private final File workspacesDir;
     private final File bundlesDir;
     private final File indexFile;
+    private final File handoffHistoryFile;
 
     public SharedSpaceStore(File rootDirectory) throws IOException {
         if (rootDirectory == null) throw new IllegalArgumentException("rootDirectory == null");
@@ -188,12 +319,292 @@ public final class SharedSpaceStore {
         this.workspacesDir = new File(this.rootDir, "workspaces");
         this.bundlesDir = new File(this.rootDir, "bundles");
         this.indexFile = new File(this.rootDir, "workspaces.json");
+        this.handoffHistoryFile = new File(this.rootDir, "handoffs.json");
         ensureDir(this.workspacesDir);
         ensureDir(this.bundlesDir);
     }
 
     public File getRootDirectory() {
         return rootDir;
+    }
+
+    public HandoffRecord createHandoffRecord(SharedHandoff request, String workspaceName,
+                                              long sourceAccountId, String sourceChatUrl,
+                                              String sourceTaskTitle, String targetAccountName,
+                                              String targetTitle, HandoffRecordState state,
+                                              String parentId, long now) {
+        Map<String, String> hashes = new HashMap<>();
+        for (ArtifactItem item : request.items) {
+            byte[] digest = request.digestFor(item.id);
+            if (digest != null) hashes.put(item.id, hex(digest));
+        }
+        return new HandoffRecord(request.batchId, request.target.workspaceId, workspaceName,
+                sourceAccountId, sourceChatUrl, request.sourceTaskKey, sourceTaskTitle,
+                request.target.accountId, targetAccountName, request.target.chatUrl, targetTitle,
+                request.items, hashes, state, parentId, "", now, now);
+    }
+
+    public void saveHandoffRecord(HandoffRecord record) throws IOException {
+        if (!isValidHandoffRecord(record) || !record.canResume() || !record.parentId.isEmpty()
+                || record.state == HandoffRecordState.SUPPLEMENT_DRAFT) {
+            throw new IOException("Invalid new handoff record");
+        }
+        synchronized (gate) {
+            List<HandoffRecord> records = loadHandoffRecordsNoLock();
+            if (findHandoffRecord(records, record.id) != null) throw new IOException("Handoff record already exists");
+            IndexEntry workspace = requireEntryNoLock(loadIndexNoLock(), record.workspaceId);
+            ensureAccountBoundNoLock(workspace, record.targetAccountId);
+            if (record.sourceAccountId > 0) ensureAccountBoundNoLock(workspace, record.sourceAccountId);
+            records.add(0, record);
+            List<HandoffRecord> kept = pruneHandoffRecords(records, System.currentTimeMillis());
+            if (findHandoffRecord(kept, record.id) == null) throw new IOException("Handoff record has expired");
+            saveHandoffRecordsNoLock(kept);
+        }
+    }
+
+    public HandoffRecord getHandoffRecord(String id) {
+        if (id == null || id.isEmpty()) return null;
+        synchronized (gate) {
+            try {
+                return findHandoffRecord(loadHandoffRecordsNoLock(), id);
+            } catch (IOException ex) {
+                return null;
+            }
+        }
+    }
+
+    public List<HandoffRecord> listHandoffRecords() throws IOException {
+        synchronized (gate) {
+            return Collections.unmodifiableList(loadHandoffRecordsNoLock());
+        }
+    }
+
+    public boolean updateHandoffRecordState(String id, HandoffRecordState state, long now) throws IOException {
+        return updateHandoffRecord(id, state, null, false, now);
+    }
+
+    public boolean updateHandoffReturnDraft(String id, String summary, boolean keepOnDevice,
+                                            long now) throws IOException {
+        String text = summary == null ? "" : summary.trim();
+        if (text.isEmpty() || text.length() > MAX_RETURN_SUMMARY_CHARS) return false;
+        return updateHandoffRecord(id, HandoffRecordState.RETURN_DRAFT_READY,
+                keepOnDevice ? text : "", true, now);
+    }
+
+    public HandoffRecord createSupplementDraft(String parentId, Collection<String> missingItemIds,
+                                                long now) throws IOException {
+        if (parentId == null || missingItemIds == null || missingItemIds.isEmpty()) {
+            throw new IOException("No missing items selected");
+        }
+        synchronized (gate) {
+            List<HandoffRecord> records = loadHandoffRecordsNoLock();
+            HandoffRecord parent = findHandoffRecord(records, parentId);
+            if (parent == null || parent.state != HandoffRecordState.MISSING_REPORTED) {
+                throw new IOException("Handoff is not ready for missing-item review");
+            }
+            Set<String> wanted = new HashSet<>(missingItemIds);
+            for (HandoffRecord existing : records) {
+                if (!parentId.equals(existing.parentId) || !existing.canResume()) continue;
+                for (ArtifactItem item : existing.items) {
+                    if (wanted.contains(item.id)) throw new IOException("A supplement draft already includes this item");
+                }
+            }
+            List<ArtifactItem> selected = new ArrayList<>();
+            Map<String, String> hashes = new HashMap<>();
+            for (ArtifactItem item : parent.items) {
+                if (!wanted.remove(item.id)) continue;
+                String digest = parent.digestFor(item.id);
+                if (digest == null) throw new IOException("Missing original file digest");
+                selected.add(item);
+                hashes.put(item.id, digest);
+            }
+            if (!wanted.isEmpty() || selected.isEmpty()) throw new IOException("Missing item selection changed");
+            String childId = generateId("ho");
+            long timestamp = Math.max(now, parent.updatedAtMs);
+            HandoffRecord child = new HandoffRecord(childId, parent.workspaceId, parent.workspaceName,
+                    parent.sourceAccountId, parent.sourceChatUrl, parent.sourceTaskKey, parent.sourceTaskTitle,
+                    parent.targetAccountId, parent.targetAccountName, parent.targetChatUrl, parent.targetTitle,
+                    selected, hashes, HandoffRecordState.SUPPLEMENT_DRAFT, parent.id, "", timestamp, timestamp);
+            removeHandoffRecordNoLock(records, parent.id);
+            records.add(0, parent.withState(HandoffRecordState.MISSING_REPORTED, parent.returnSummary, timestamp));
+            records.add(0, child);
+            List<HandoffRecord> kept = pruneHandoffRecords(records, System.currentTimeMillis());
+            if (findHandoffRecord(kept, parentId) == null || findHandoffRecord(kept, childId) == null) {
+                throw new IOException("Handoff record has expired");
+            }
+            saveHandoffRecordsNoLock(kept);
+            return child;
+        }
+    }
+
+    public boolean deleteHandoffRecord(String id) throws IOException {
+        if (id == null || id.isEmpty()) return false;
+        synchronized (gate) {
+            List<HandoffRecord> records = loadHandoffRecordsNoLock();
+            int before = records.size();
+            removeHandoffRecordNoLock(records, id);
+            if (before == records.size()) return false;
+            saveHandoffRecordsNoLock(records);
+            return true;
+        }
+    }
+
+    public void clearHandoffRecords() throws IOException {
+        synchronized (gate) {
+            saveHandoffRecordsNoLock(Collections.emptyList());
+        }
+    }
+
+    SharedHandoff restoreHandoffRequest(HandoffRecord record, SharedHandoff.Target target) throws IOException {
+        if (record == null) throw new IOException("Handoff record is unavailable");
+        synchronized (gate) {
+            record = findHandoffRecord(loadHandoffRecordsNoLock(), record.id);
+            if (record == null || !record.canResume()) throw new IOException("Handoff cannot be resumed");
+        }
+        if (target == null || !record.workspaceId.equals(target.workspaceId)
+                || record.targetAccountId != target.accountId || !record.targetChatUrl.equals(target.chatUrl)) {
+            throw new IOException("Handoff target changed");
+        }
+        Map<String, byte[]> digests = new HashMap<>();
+        for (ArtifactItem item : record.items) {
+            byte[] digest = parseDigest(record.digestFor(item.id));
+            if (digest == null) throw new IOException("Handoff verification data is unavailable");
+            digests.put(item.id, digest);
+        }
+        return SharedHandoff.restore(target, record.items, record.sourceTaskKey,
+                record.id, digests);
+    }
+
+    private boolean updateHandoffRecord(String id, HandoffRecordState state, String note,
+                                        boolean replaceNote, long now) throws IOException {
+        if (id == null || id.isEmpty() || state == null) return false;
+        synchronized (gate) {
+            List<HandoffRecord> records = loadHandoffRecordsNoLock();
+            for (int i = 0; i < records.size(); i++) {
+                HandoffRecord current = records.get(i);
+                if (!id.equals(current.id)) continue;
+                if (!canTransitionHandoff(current, state, replaceNote)) return false;
+                records.remove(i);
+                records.add(0, current.withState(state, replaceNote ? note : current.returnSummary, now));
+                if (state == HandoffRecordState.VERIFIED_BY_USER) {
+                    closeUnsubmittedSupplements(records, current.id, now);
+                }
+                List<HandoffRecord> kept = pruneHandoffRecords(records, System.currentTimeMillis());
+                if (findHandoffRecord(kept, id) == null) return false;
+                saveHandoffRecordsNoLock(kept);
+                return true;
+            }
+            return false;
+        }
+    }
+
+    private static void closeUnsubmittedSupplements(List<HandoffRecord> records, String parentId, long now) {
+        Set<String> descendants = new HashSet<>();
+        descendants.add(parentId);
+        // Traverse submitted supplements as well: they can have drafts of their own.
+        boolean added;
+        do {
+            added = false;
+            for (HandoffRecord record : records) {
+                if (descendants.contains(record.parentId)) added |= descendants.add(record.id);
+            }
+        } while (added);
+        descendants.remove(parentId);
+        for (int i = 0; i < records.size(); i++) {
+            HandoffRecord record = records.get(i);
+            if (descendants.contains(record.id) && record.canResume()) {
+                records.set(i, record.withState(HandoffRecordState.SUPERSEDED, record.returnSummary, now));
+            }
+        }
+    }
+
+    private static boolean canTransitionHandoff(HandoffRecord current, HandoffRecordState next,
+                                                boolean savingReturnDraft) {
+        switch (next) {
+            case DRAFT:
+            case WAITING_FOR_PICKER:
+            case PREPARING:
+                return current.canResume();
+            case HANDING_TO_PICKER:
+                return current.state == HandoffRecordState.PREPARING;
+            case PICKER_RETURNED:
+                return current.state == HandoffRecordState.HANDING_TO_PICKER;
+            case TARGET_OPENED:
+                return current.state == HandoffRecordState.HANDING_TO_PICKER
+                        || current.state == HandoffRecordState.PICKER_RETURNED
+                        || current.state == HandoffRecordState.MISSING_REPORTED
+                        || current.state == HandoffRecordState.TARGET_OPENED;
+            case MISSING_REPORTED:
+                return current.canReportMissing();
+            case VERIFIED_BY_USER:
+                return current.canVerify();
+            case RETURN_DRAFT_READY:
+                return savingReturnDraft && current.sourceAccountId > 0
+                        && (current.state == HandoffRecordState.VERIFIED_BY_USER
+                        || current.state == HandoffRecordState.RETURN_DRAFT_READY);
+            default:
+                return false;
+        }
+    }
+
+    private static HandoffRecord findHandoffRecord(List<HandoffRecord> records, String id) {
+        for (HandoffRecord record : records) if (record.id.equals(id)) return record;
+        return null;
+    }
+
+    private static void removeHandoffRecordNoLock(List<HandoffRecord> records, String id) {
+        for (int i = records.size() - 1; i >= 0; i--) {
+            if (id.equals(records.get(i).id)) records.remove(i);
+        }
+    }
+
+    private static List<HandoffRecord> pruneHandoffRecords(List<HandoffRecord> records, long now) {
+        long cutoff = now - HANDOFF_HISTORY_RETENTION_MS;
+        List<HandoffRecord> kept = new ArrayList<>();
+        for (HandoffRecord record : records) {
+            if (record.updatedAtMs >= cutoff) kept.add(record);
+        }
+        Collections.sort(kept, (a, b) -> Long.compare(b.updatedAtMs, a.updatedAtMs));
+        if (kept.size() > MAX_HANDOFF_RECORDS) {
+            kept = new ArrayList<>(kept.subList(0, MAX_HANDOFF_RECORDS));
+        }
+        return kept;
+    }
+
+    private static boolean isValidHandoffRecord(HandoffRecord record) {
+        if (record == null || record.state == null || !isSafeSingleSegment(record.id) || !isSafeSingleSegment(record.workspaceId)
+                || record.targetAccountId <= 0 || record.items.isEmpty()
+                || record.items.size() > MAX_ARCHIVE_ENTRIES - 2
+                || record.createdAtMs <= 0 || record.updatedAtMs < record.createdAtMs
+                || record.targetChatUrl.isEmpty()
+                || !record.targetChatUrl.equals(SharedHandoff.Target.conversationUrl(record.targetChatUrl))
+                || (!record.parentId.isEmpty() && (!isSafeSingleSegment(record.parentId) || record.parentId.equals(record.id)))
+                || ((record.state == HandoffRecordState.SUPPLEMENT_DRAFT
+                        || record.state == HandoffRecordState.SUPERSEDED) && record.parentId.isEmpty())
+                || record.returnSummary.length() > MAX_RETURN_SUMMARY_CHARS) return false;
+        if (record.sourceAccountId > 0) {
+            if (record.sourceChatUrl.isEmpty()
+                    || !record.sourceChatUrl.equals(SharedHandoff.Target.conversationUrl(record.sourceChatUrl))
+                    || !record.sourceTaskKey.equals(TaskBoardStore.buildKey(record.sourceAccountId, record.sourceChatUrl))) {
+                return false;
+            }
+        } else if (record.sourceAccountId != 0 || !record.sourceChatUrl.isEmpty() || !record.sourceTaskKey.isEmpty()
+                || record.state == HandoffRecordState.RETURN_DRAFT_READY || !record.returnSummary.isEmpty()) {
+            return false;
+        }
+        Set<String> itemIds = new HashSet<>();
+        Set<String> storedNames = new HashSet<>();
+        long total = 0L;
+        for (ArtifactItem item : record.items) {
+            String digest = record.digestFor(item.id);
+            if (!isSafeSingleSegment(item.id) || !isSafeSingleSegment(item.storedName)
+                    || !itemIds.add(item.id) || !storedNames.add(item.storedName)
+                    || item.fileName == null || item.fileName.isEmpty() || item.sizeBytes <= 0
+                    || item.sizeBytes > MAX_SINGLE_FILE_BYTES || total > MAX_TOTAL_ARCHIVE_BYTES - item.sizeBytes
+                    || digest == null || !digest.matches("[0-9a-f]{64}")) return false;
+            total += item.sizeBytes;
+        }
+        return true;
     }
 
     public String getActiveWorkspaceId() {
@@ -537,7 +948,7 @@ public final class SharedSpaceStore {
 
             List<ArtifactItem> picked = new ArrayList<>();
             if (selectedItemIds == null || selectedItemIds.isEmpty()) {
-                picked.addAll(m.items);
+                throw new FeedPreparationException(FeedFailureReason.NO_SELECTION, 0, 0, Collections.emptyList());
             } else {
                 Set<String> wanted = new HashSet<>(selectedItemIds);
                 for (ArtifactItem item : m.items) {
@@ -559,66 +970,252 @@ public final class SharedSpaceStore {
                 throw new IOException("No available files in shared workspace");
             }
 
-            ensureDir(bundlesDir);
-            String stamp = utcTimestamp();
+            return packageFeed(e, resolvedItems, resolvedFiles, chinesePrompt, null);
+        }
+    }
 
-            if (resolvedItems.size() == 1) {
-                ArtifactItem item = resolvedItems.get(0);
-                File src = resolvedFiles.get(0);
-                File stageDir = new File(bundlesDir, "single_" + stamp + "_" + randomHex(4));
-                ensureDir(stageDir);
-                String cleanName = sanitizeDisplayFileName(item.fileName, "artifact.bin");
-                File staged = new File(stageDir, cleanName);
-                copyFile(src, staged);
-                String prompt = buildSingleFilePrompt(e.name, item, chinesePrompt);
-                return new FeedPayload(staged, cleanName, false, 1, prompt, Collections.singletonList(item));
+    // Manual handoffs must match the original selection, not just the surviving manifest rows.
+    SharedHandoff reviewHandoff(SharedHandoff request) throws IOException {
+        List<File> files = new ArrayList<>();
+        synchronized (gate) {
+            checkHandoffNoLock(request, files);
+        }
+        Map<String, byte[]> hashes = new HashMap<>();
+        for (int i = 0; i < files.size(); i++) {
+            ArtifactItem item = request.items.get(i);
+            try (InputStream in = new FileInputStream(files.get(i))) {
+                hashes.put(item.id, digest(in, item.sizeBytes));
+            } catch (IOException ex) {
+                throw unavailable(request.items.size(), item, ex);
             }
+        }
+        return request.reviewed(hashes);
+    }
 
-            String wsSlug = sanitizeSlug(e.name, "shared_space");
-            String zipName = wsSlug + "_bundle_" + stamp + ".zip";
-            File zipFile = new File(bundlesDir, zipName);
-            File tmpZip = new File(bundlesDir, zipName + ".tmp." + randomHex(4));
+    private static FeedPreparationException unavailable(int count, ArtifactItem item, IOException cause) {
+        FeedPreparationException failure = new FeedPreparationException(FeedFailureReason.FILES_UNAVAILABLE,
+                count, count - 1, Collections.singletonList(item.fileName));
+        failure.initCause(cause);
+        return failure;
+    }
 
+    private IndexEntry checkHandoffNoLock(SharedHandoff request, List<File> files) throws IOException {
+        WorkspaceIndex index = loadIndexNoLock();
+        IndexEntry e = requireEntryNoLock(index, request.target.workspaceId);
+        ensureAccountBoundNoLock(e, request.target.accountId);
+        List<ArtifactItem> selected = request.items;
+        if (selected.isEmpty()) {
+            throw new FeedPreparationException(FeedFailureReason.NO_SELECTION, 0, 0, Collections.emptyList());
+        }
+        Map<String, ArtifactItem> live = new HashMap<>();
+        for (ArtifactItem item : loadManifestNoLock(e).items) {
+            if (live.put(item.id, item) != null) {
+                throw new FeedPreparationException(FeedFailureReason.SELECTION_CHANGED,
+                        selected.size(), 0, Collections.singletonList(item.fileName));
+            }
+        }
+        List<String> unavailable = new ArrayList<>();
+        long total = 0;
+        for (ArtifactItem item : selected) {
+            ArtifactItem current = live.remove(item.id);
+            File src = new File(workspaceFilesDir(e.id), item.storedName);
+            if (current == null || !current.storedName.equals(item.storedName)
+                    || !current.fileName.equals(item.fileName) || current.sizeBytes != item.sizeBytes
+                    || current.sourceAccountId != item.sourceAccountId || current.createdAtMs != item.createdAtMs
+                    || !current.mimeType.equals(item.mimeType) || !current.kind.equals(item.kind)
+                    || !current.sourceAccountName.equals(item.sourceAccountName)
+                    || !isSafeSingleSegment(item.storedName) || !src.isFile() || !src.canRead()
+                    || item.sizeBytes <= 0 || src.length() != item.sizeBytes) {
+                unavailable.add(item.fileName);
+                continue;
+            }
+            if (item.sizeBytes > MAX_SINGLE_FILE_BYTES || total > MAX_TOTAL_ARCHIVE_BYTES - item.sizeBytes
+                    || selected.size() > MAX_ARCHIVE_ENTRIES - 2) {
+                throw new FeedPreparationException(FeedFailureReason.SIZE_LIMIT,
+                        selected.size(), files.size(), Collections.singletonList(item.fileName));
+            }
+            total += item.sizeBytes;
+            files.add(src);
+        }
+        if (!unavailable.isEmpty()) {
+            throw new FeedPreparationException(FeedFailureReason.FILES_UNAVAILABLE,
+                    selected.size(), files.size(), unavailable);
+        }
+        return e;
+    }
+
+    FeedPayload prepareManualHandoff(SharedHandoff request, boolean chinese) throws IOException {
+        List<File> files = new ArrayList<>();
+        IndexEntry workspace;
+        synchronized (gate) {
+            pruneOldBundlesNoLock();
+            workspace = checkHandoffNoLock(request, files);
+        }
+        // Don't hold the workspace lock across large reads, compression or verification.
+        return packageFeed(workspace, request.items, files, chinese, request);
+    }
+
+    private FeedPayload packageFeed(IndexEntry e, List<ArtifactItem> selected, List<File> files,
+                                    boolean chinese, SharedHandoff manual) throws IOException {
+        String batch = manual != null ? manual.stageId : generateId("wf");
+        ensureDir(bundlesDir);
+        File stage = new File(bundlesDir, batch);
+        if (!stage.mkdir()) throw new IOException("Cannot create a new handoff batch");
+        boolean complete = false;
+        try {
+            // Pin entry names and contents before writing anything to the bundle.
             Set<String> usedNames = new HashSet<>();
-            List<ArtifactItem> bundleItems = new ArrayList<>(resolvedItems.size());
-            StringBuilder handoff = new StringBuilder();
-            handoff.append("Workspace: ").append(e.name).append(" (").append(e.id).append(")\n");
-            handoff.append("BoundAccounts: ").append(joinStrings(e.boundAccountNames, ", ")).append('\n');
-            handoff.append("ExportedAtUtc: ").append(isoUtcNow()).append('\n');
-            handoff.append("ItemCount: ").append(resolvedItems.size()).append("\n\n");
-            handoff.append("Files:\n");
-
-            try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(tmpZip))) {
-                for (int i = 0; i < resolvedItems.size(); i++) {
-                    ArtifactItem item = resolvedItems.get(i);
-                    File src = resolvedFiles.get(i);
-                    String cleanEntry = deduplicateEntryName(
-                            sanitizeDisplayFileName(item.fileName, "artifact.bin"), usedNames);
-                    addFileToZip(zos, "files/" + cleanEntry, src);
-                    bundleItems.add(item.withStoredName(cleanEntry));
-                    String from = item.sourceAccountName.isEmpty() ? "-" : item.sourceAccountName;
-                    handoff.append("- files/").append(cleanEntry)
-                            .append("  [").append(item.kind)
-                            .append(", ").append(formatByteSize(item.sizeBytes))
-                            .append(", from=").append(from).append("]\n");
-                    if (!item.summary.isEmpty()) {
-                        handoff.append("  Summary: ").append(item.summary).append('\n');
+            List<ArtifactItem> entries = new ArrayList<>();
+            Map<String, byte[]> digests = new HashMap<>();
+            for (int i = 0; i < selected.size(); i++) {
+                ArtifactItem item = selected.get(i);
+                String name = deduplicateEntryName(sanitizeDisplayFileName(item.fileName, "artifact.bin"), usedNames);
+                entries.add(item.withStoredName(name));
+                if (manual != null) {
+                    byte[] hash = manual.digestFor(item.id);
+                    if (hash == null) throw new FeedPreparationException(FeedFailureReason.SELECTION_CHANGED,
+                            selected.size(), 0, Collections.singletonList(item.fileName));
+                    digests.put(item.id, hash);
+                }
+            }
+            FeedPayload result;
+            if (selected.size() == 1) {
+                ArtifactItem item = selected.get(0);
+                File staged = new File(stage, entries.get(0).storedName);
+                try {
+                    copyFile(files.get(0), staged);
+                    if (manual != null) {
+                        try (InputStream in = new FileInputStream(staged)) {
+                            verifyEntry(in, item, digests.get(item.id));
+                        }
+                    }
+                } catch (IOException ex) {
+                    if (manual == null) throw ex;
+                    throw unavailable(1, item, ex);
+                }
+                result = new FeedPayload(staged, staged.getName(), false, 1,
+                        buildSingleFilePrompt(e.name, item, chinese), Collections.singletonList(item));
+            } else {
+                String zipName = sanitizeSlug(e.name, "shared_space") + "_bundle_" + utcTimestamp()
+                        + "_" + batch.substring(0, 8) + ".zip";
+                File zipFile = new File(stage, zipName);
+                String manifest = serializeManifest(new WorkspaceManifest(CURRENT_SCHEMA_VERSION, e.id, e.name,
+                        e.boundAccountIds, e.boundAccountNames, e.createdAtMs, System.currentTimeMillis(), entries));
+                String readme = buildHandoffReadme(e, entries);
+                try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(zipFile))) {
+                    for (int i = 0; i < entries.size(); i++) {
+                        zos.putNextEntry(new ZipEntry("files/" + entries.get(i).storedName));
+                        try (InputStream in = new FileInputStream(files.get(i))) {
+                            copyBounded(in, zos, manual != null ? selected.get(i).sizeBytes : MAX_SINGLE_FILE_BYTES);
+                        } catch (IOException ex) {
+                            if (manual == null) throw ex;
+                            throw unavailable(selected.size(), selected.get(i), ex);
+                        }
+                        zos.closeEntry();
+                    }
+                    addTextToZip(zos, "manifest.json", manifest);
+                    addTextToZip(zos, "README_HANDOFF.txt", readme);
+                }
+                if (manual != null) verifyFeedBundle(zipFile, entries, digests, manifest, readme);
+                result = new FeedPayload(zipFile, zipName, true, entries.size(),
+                        buildMultiFilePrompt(e.name, zipName, entries, chinese), entries);
+            }
+            if (manual != null) {
+                // A source may have been changed or removed after its ZIP entry was written.
+                for (int i = 0; i < files.size(); i++) {
+                    ArtifactItem item = selected.get(i);
+                    try (InputStream in = new FileInputStream(files.get(i))) {
+                        verifyEntry(in, item, digests.get(item.id));
+                    } catch (IOException ex) {
+                        throw unavailable(selected.size(), item, ex);
                     }
                 }
-                WorkspaceManifest bm = new WorkspaceManifest(
-                        CURRENT_SCHEMA_VERSION, e.id, e.name, e.boundAccountIds, e.boundAccountNames,
-                        e.createdAtMs, System.currentTimeMillis(), bundleItems);
-                addTextToZip(zos, "manifest.json", serializeManifest(bm));
-                addTextToZip(zos, "README_HANDOFF.txt", handoff.toString());
-            } catch (IOException ex) {
-                //noinspection ResultOfMethodCallIgnored
-                tmpZip.delete();
-                throw ex;
+                synchronized (gate) {
+                    checkHandoffNoLock(manual, new ArrayList<>());
+                }
             }
-            atomicRename(tmpZip, zipFile);
+            complete = true;
+            return result;
+        } finally {
+            if (!complete) deleteRecursive(stage);
+        }
+    }
 
-            String prompt = buildMultiFilePrompt(e.name, zipName, bundleItems, chinesePrompt);
-            return new FeedPayload(zipFile, zipName, true, bundleItems.size(), prompt, bundleItems);
+    void discardHandoff(SharedHandoff request) {
+        deleteRecursive(new File(bundlesDir, request.stageId));
+    }
+
+    private static String buildHandoffReadme(IndexEntry e, List<ArtifactItem> items) {
+        StringBuilder handoff = new StringBuilder();
+        handoff.append("Workspace: ").append(e.name).append(" (").append(e.id).append(")\n");
+        handoff.append("BoundAccounts: ").append(joinStrings(e.boundAccountNames, ", ")).append('\n');
+        handoff.append("ExportedAtUtc: ").append(isoUtcNow()).append('\n');
+        handoff.append("ItemCount: ").append(items.size()).append("\n\nFiles:\n");
+        for (ArtifactItem item : items) {
+            String from = item.sourceAccountName.isEmpty() ? "-" : item.sourceAccountName;
+            handoff.append("- files/").append(item.storedName)
+                    .append("  [").append(item.kind)
+                    .append(", ").append(formatByteSize(item.sizeBytes))
+                    .append(", from=").append(from).append("]\n");
+            if (!item.summary.isEmpty()) handoff.append("  Summary: ").append(item.summary).append('\n');
+        }
+        return handoff.toString();
+    }
+
+    private static byte[] digest(InputStream in, long expectedBytes) throws IOException {
+        MessageDigest sha;
+        try {
+            sha = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new AssertionError(impossible);
+        }
+        byte[] buffer = new byte[65536];
+        long count = 0L;
+        int n;
+        while ((n = in.read(buffer)) != -1) {
+            if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException();
+            count += n;
+            if (count > expectedBytes) throw new IOException("Handoff file grew during preparation");
+            sha.update(buffer, 0, n);
+        }
+        if (count != expectedBytes || count == 0) throw new IOException("Incomplete handoff file");
+        return sha.digest();
+    }
+
+    private static void verifyEntry(InputStream in, ArtifactItem item, byte[] expected) throws IOException {
+        if (!MessageDigest.isEqual(expected, digest(in, item.sizeBytes))) {
+            throw new IOException("Handoff content mismatch: " + item.fileName);
+        }
+    }
+
+    private static void verifyMetadata(ZipFile zip, String name, String expected) throws IOException {
+        ZipEntry entry = zip.getEntry(name);
+        byte[] bytes = expected.getBytes(StandardCharsets.UTF_8);
+        if (entry == null || entry.getSize() != bytes.length) throw new IOException("Incomplete " + name);
+        try (InputStream in = zip.getInputStream(entry)) {
+            ByteArrayOutputStream actual = new ByteArrayOutputStream();
+            copyBounded(in, actual, bytes.length);
+            if (!java.util.Arrays.equals(bytes, actual.toByteArray())) throw new IOException("Invalid " + name);
+        }
+    }
+
+    static void verifyFeedBundle(File archive, List<ArtifactItem> expected, Map<String, byte[]> digests,
+                                 String manifest, String readme) throws IOException {
+        try (ZipFile zip = new ZipFile(archive)) {
+            if (zip.size() != expected.size() + 2) throw new IOException("Incomplete handoff bundle");
+            verifyMetadata(zip, "manifest.json", manifest);
+            verifyMetadata(zip, "README_HANDOFF.txt", readme);
+            for (ArtifactItem item : expected) {
+                ZipEntry entry = zip.getEntry("files/" + item.storedName);
+                if (entry == null || entry.isDirectory() || entry.getSize() != item.sizeBytes) {
+                    throw unavailable(expected.size(), item, new IOException("Incomplete handoff entry"));
+                }
+                try (InputStream in = zip.getInputStream(entry)) {
+                    verifyEntry(in, item, digests.get(item.id));
+                } catch (IOException ex) {
+                    throw unavailable(expected.size(), item, ex);
+                }
+            }
         }
     }
 
@@ -700,57 +1297,9 @@ public final class SharedSpaceStore {
             ensureDir(targetFilesDir);
 
             try (ZipFile zip = new ZipFile(sourceZip)) {
-                int entryCount = zip.size();
-                if (entryCount == 0 || entryCount > MAX_ARCHIVE_ENTRIES) {
-                    throw new IOException("Invalid archive entry count (max " + MAX_ARCHIVE_ENTRIES + ")");
-                }
-
-                ZipEntry manifestEntry = null;
-                ZipEntry workflowEntry = null;
-                Map<String, ZipEntry> fileEntries = new HashMap<>();
-                long declaredTotal = 0L;
-
-                java.util.Enumeration<? extends ZipEntry> en = zip.entries();
-                while (en.hasMoreElements()) {
-                    ZipEntry ze = en.nextElement();
-                    String normalized = normalizeSafeZipEntryName(ze.getName());
-                    if (normalized.isEmpty()) continue;
-                    long declaredSize = ze.getSize();
-                    if (declaredSize > MAX_SINGLE_FILE_BYTES) {
-                        throw new IOException("Archive contains oversized file");
-                    }
-                    if (declaredSize > 0) {
-                        declaredTotal += declaredSize;
-                        if (declaredTotal > MAX_TOTAL_ARCHIVE_BYTES) {
-                            throw new IOException("Archive total size exceeds safety limit");
-                        }
-                    }
-                    if ("manifest.json".equals(normalized)) {
-                        manifestEntry = ze;
-                    } else if ("workflow.json".equals(normalized)) {
-                        workflowEntry = ze;
-                    } else if (normalized.startsWith("files/")) {
-                        String seg = normalized.substring("files/".length());
-                        if (!isSafeSingleSegment(seg)) {
-                            throw new IOException("Unsafe file entry: " + ze.getName());
-                        }
-                        fileEntries.put(seg, ze);
-                    }
-                }
-
-                if (manifestEntry == null) {
-                    throw new IOException("Archive missing manifest.json");
-                }
-
-                ByteArrayOutputStream manifestBytes = new ByteArrayOutputStream();
-                try (InputStream mis = zip.getInputStream(manifestEntry)) {
-                    copyBounded(mis, manifestBytes, 8L * 1024L * 1024L);
-                }
-                WorkspaceManifest imported = parseManifestJson(new String(manifestBytes.toByteArray(), StandardCharsets.UTF_8));
-                if (imported.schemaVersion != CURRENT_SCHEMA_VERSION) {
-                    throw new IOException("Unsupported manifest schemaVersion: " + imported.schemaVersion);
-                }
-
+                InspectedArchive archive = inspectArchive(zip);
+                WorkspaceManifest imported = archive.manifest;
+                ZipEntry workflowEntry = archive.workflowEntry;
                 long now = System.currentTimeMillis();
                 String wsName = sanitizeWorkspaceName(
                         (overrideName != null && !overrideName.trim().isEmpty())
@@ -760,16 +1309,8 @@ public final class SharedSpaceStore {
                 List<ArtifactItem> rebuilt = new ArrayList<>();
                 Map<String, String> itemIdMap = new HashMap<>();
                 long totalCopied = 0L;
-                for (ArtifactItem item : imported.items) {
-                    if (item == null || item.storedName == null || item.storedName.isEmpty()) continue;
-                    if (!isSafeSingleSegment(item.storedName)) {
-                        throw new IOException("Unsafe storedName in manifest: " + item.storedName);
-                    }
-                    ZipEntry fileEntry = fileEntries.get(item.storedName);
-                    if (fileEntry == null) {
-                        throw new IOException("Missing archived file: " + item.storedName);
-                    }
-
+                for (ArtifactItem item : archive.items) {
+                    ZipEntry fileEntry = archive.files.get(item.storedName);
                     String newItemId = generateId("it");
                     if (item.id != null && !item.id.isEmpty()) itemIdMap.put(item.id, newItemId);
                     String cleanDisplay = sanitizeDisplayFileName(item.fileName, item.storedName);
@@ -828,6 +1369,7 @@ public final class SharedSpaceStore {
                 WorkspaceIndex index = loadIndexNoLock();
                 IndexEntry e = new IndexEntry();
                 e.id = newId;
+                e.sourceWorkspaceId = imported.workspaceId.trim();
                 e.name = wsName;
                 e.boundAccountIds = new ArrayList<>(bound.ids);
                 e.boundAccountNames = new ArrayList<>(bound.names);
@@ -843,6 +1385,247 @@ public final class SharedSpaceStore {
                 throw new IOException(ex.getMessage(), ex);
             }
         }
+    }
+
+    private static final class InspectedArchive {
+        final WorkspaceManifest manifest;
+        final ZipEntry workflowEntry;
+        final Map<String, ZipEntry> files;
+        final List<ArtifactItem> items;
+        final List<String> ignoredSensitiveEntries;
+
+        InspectedArchive(WorkspaceManifest manifest, ZipEntry workflowEntry, Map<String, ZipEntry> files,
+                         List<ArtifactItem> items, Set<String> ignored) {
+            this.manifest = manifest;
+            this.workflowEntry = workflowEntry;
+            this.files = files;
+            this.items = items;
+            this.ignoredSensitiveEntries = new ArrayList<>(ignored);
+        }
+    }
+
+    // Preview and direct import must agree on which entries can be extracted.
+    private static InspectedArchive inspectArchive(ZipFile zip) throws IOException {
+        int entryCount = zip.size();
+        if (entryCount == 0 || entryCount > MAX_ARCHIVE_ENTRIES) {
+            throw new IOException("Invalid archive entry count (max " + MAX_ARCHIVE_ENTRIES + ")");
+        }
+
+        ZipEntry manifestEntry = null;
+        ZipEntry workflowEntry = null;
+        Map<String, ZipEntry> fileEntries = new HashMap<>();
+        Set<String> ignored = new LinkedHashSet<>();
+        long declaredTotal = 0L;
+
+        java.util.Enumeration<? extends ZipEntry> en = zip.entries();
+        while (en.hasMoreElements()) {
+            ZipEntry ze = en.nextElement();
+            String normalized = normalizeSafeZipEntryName(ze.getName());
+            if (normalized.isEmpty()) continue;
+            long declaredSize = ze.getSize();
+            if (declaredSize > MAX_SINGLE_FILE_BYTES) {
+                throw new IOException("Archive contains oversized file");
+            }
+            if (declaredSize > 0) {
+                declaredTotal += declaredSize;
+                if (declaredTotal > MAX_TOTAL_ARCHIVE_BYTES) {
+                    throw new IOException("Archive total size exceeds safety limit");
+                }
+            }
+            if (isSensitiveCredentialEntry(normalized)) {
+                ignored.add(normalized);
+                continue;
+            }
+            if ("manifest.json".equals(normalized)) {
+                manifestEntry = ze;
+            } else if ("workflow.json".equals(normalized)) {
+                workflowEntry = ze;
+            } else if (normalized.startsWith("files/")) {
+                String seg = normalized.substring("files/".length());
+                if (!isSafeSingleSegment(seg)) {
+                    throw new IOException("Unsafe file entry: " + ze.getName());
+                }
+                fileEntries.put(seg, ze);
+            }
+        }
+
+        if (manifestEntry == null) {
+            throw new IOException("Archive missing manifest.json");
+        }
+
+        ByteArrayOutputStream manifestBytes = new ByteArrayOutputStream();
+        try (InputStream mis = zip.getInputStream(manifestEntry)) {
+            copyBounded(mis, manifestBytes, 8L * 1024L * 1024L);
+        }
+        WorkspaceManifest imported = parseManifestJson(new String(manifestBytes.toByteArray(), StandardCharsets.UTF_8));
+        if (imported.schemaVersion != CURRENT_SCHEMA_VERSION) {
+            throw new IOException("Unsupported manifest schemaVersion: " + imported.schemaVersion);
+        }
+
+        List<ArtifactItem> items = new ArrayList<>();
+        for (ArtifactItem item : imported.items) {
+            if (item == null || item.storedName == null || item.storedName.isEmpty()) continue;
+            if (!isSafeSingleSegment(item.storedName)) {
+                throw new IOException("Unsafe storedName in manifest: " + item.storedName);
+            }
+            if (isSensitiveCredentialEntry(item.storedName) || isSensitiveCredentialEntry(item.fileName)) {
+                ignored.add("files/" + item.storedName);
+                continue;
+            }
+            if (!fileEntries.containsKey(item.storedName)) {
+                throw new IOException("Missing archived file: " + item.storedName);
+            }
+            items.add(item);
+        }
+        return new InspectedArchive(imported, workflowEntry, fileEntries, items, ignored);
+    }
+
+    private static final Pattern CREDENTIAL_NAME = Pattern.compile(
+            "cookie|credential|musecred|login data|local state|passwd|password|keystore|private_key|secret|proxy"
+                    + "|auth_token|access_token|refresh_token|session_token|id_token|tokens?([^a-z]|$)"
+                    + "|(^|[^a-z])(oauth2?|auth|authorization|authentication)([^a-z]|$)");
+
+    private static boolean isSensitiveCredentialEntry(String entryName) {
+        if (entryName == null) return false;
+        String path = entryName.trim().replace('\\', '/').toLowerCase(Locale.ROOT);
+        String name = path.substring(path.lastIndexOf('/') + 1);
+        return isOneOf(extensionOf(name), ".musecred", ".key", ".pem", ".pfx", ".p12", ".kdbx", ".env")
+                || isOneOf(name, "web data", "accounts.json", ".env")
+                || CREDENTIAL_NAME.matcher(path).find();
+    }
+
+    public enum ConflictPolicy {
+        CREATE_NEW,
+        SKIP
+    }
+
+    public static final class ArchiveImportPreview {
+        public final String workspaceName;
+        public final String sourceWorkspaceId;
+        public final List<String> sourceAccountNames;
+        public final int itemCount;
+        public final long totalBytes;
+        public final boolean hasWorkflow;
+        public final boolean nameConflict;
+        public final boolean duplicateSourceConflict;
+        public final String suggestedNewName;
+        public final List<String> fileNames;
+        public final List<String> ignoredSensitiveEntries;
+
+        public ArchiveImportPreview(String workspaceName, String sourceWorkspaceId,
+                                    List<String> sourceAccountNames, int itemCount, long totalBytes,
+                                    boolean hasWorkflow, boolean nameConflict, boolean duplicateSourceConflict,
+                                    String suggestedNewName, List<String> fileNames,
+                                    List<String> ignoredSensitiveEntries) {
+            this.workspaceName = workspaceName == null ? "" : workspaceName;
+            this.sourceWorkspaceId = sourceWorkspaceId == null ? "" : sourceWorkspaceId;
+            this.sourceAccountNames = Collections.unmodifiableList(new ArrayList<>(sourceAccountNames));
+            this.itemCount = itemCount;
+            this.totalBytes = totalBytes;
+            this.hasWorkflow = hasWorkflow;
+            this.nameConflict = nameConflict;
+            this.duplicateSourceConflict = duplicateSourceConflict;
+            this.suggestedNewName = suggestedNewName == null ? "" : suggestedNewName;
+            this.fileNames = Collections.unmodifiableList(new ArrayList<>(fileNames));
+            this.ignoredSensitiveEntries = Collections.unmodifiableList(new ArrayList<>(ignoredSensitiveEntries));
+        }
+
+        public boolean hasConflict() {
+            return nameConflict || duplicateSourceConflict;
+        }
+    }
+
+    public ArchiveImportPreview previewWorkspaceArchive(InputStream zipInputStream) throws IOException {
+        if (zipInputStream == null) throw new IllegalArgumentException("zipInputStream == null");
+        ensureDir(bundlesDir);
+        File tempZip = new File(bundlesDir, "preview_" + System.currentTimeMillis() + "_" + randomHex(4) + ".zip");
+        try {
+            try (OutputStream out = new FileOutputStream(tempZip)) {
+                copyBounded(zipInputStream, out, MAX_TOTAL_ARCHIVE_BYTES);
+            }
+            return previewWorkspaceArchive(tempZip);
+        } finally {
+            //noinspection ResultOfMethodCallIgnored
+            tempZip.delete();
+        }
+    }
+
+    /**
+     * 离线项目迁移导入前预览：校验归档安全与结构、检测同名/重复来源冲突、列出源账号名称以便映射，
+     * 绝不读取或导入任何登录态/Cookie/代理凭据文件。
+     */
+    public ArchiveImportPreview previewWorkspaceArchive(File sourceZip) throws IOException {
+        if (sourceZip == null || !sourceZip.isFile()) {
+            throw new IOException("Archive file does not exist");
+        }
+        synchronized (gate) {
+            try (ZipFile zip = new ZipFile(sourceZip)) {
+                InspectedArchive archive = inspectArchive(zip);
+                WorkspaceManifest imported = archive.manifest;
+                List<String> fileNames = new ArrayList<>();
+                long totalBytes = 0L;
+                for (ArtifactItem item : archive.items) {
+                    ZipEntry fe = archive.files.get(item.storedName);
+                    fileNames.add(sanitizeDisplayFileName(item.fileName, item.storedName));
+                    totalBytes += Math.max(0L, fe.getSize() >= 0L ? fe.getSize() : item.sizeBytes);
+                }
+
+                String cleanName = sanitizeWorkspaceName(imported.workspaceName);
+                String sourceId = imported.workspaceId.trim();
+                WorkspaceIndex index = loadIndexNoLock();
+                boolean nameConflict = false;
+                boolean dupSource = false;
+                Set<String> existingNamesLower = new HashSet<>();
+                for (IndexEntry e : index.workspaces) {
+                    if (e.name != null) existingNamesLower.add(e.name.trim().toLowerCase(Locale.ROOT));
+                    if (e.name != null && e.name.trim().equalsIgnoreCase(cleanName)) {
+                        nameConflict = true;
+                    }
+                    if (!sourceId.isEmpty() && (sourceId.equals(e.id) || sourceId.equals(e.sourceWorkspaceId))) {
+                        dupSource = true;
+                    }
+                }
+                String suggested = cleanName;
+                for (int n = 2; existingNamesLower.contains(suggested.toLowerCase(Locale.ROOT)); n++) {
+                    String suffix = " (" + n + ")";
+                    suggested = truncateWorkspaceName(cleanName, 40 - suffix.length()) + suffix;
+                }
+
+                return new ArchiveImportPreview(
+                        cleanName,
+                        sourceId,
+                        imported.boundAccountNames,
+                        fileNames.size(),
+                        totalBytes,
+                        archive.workflowEntry != null,
+                        nameConflict,
+                        dupSource,
+                        suggested,
+                        fileNames,
+                        archive.ignoredSensitiveEntries);
+            }
+        }
+    }
+
+    /**
+     * 带冲突策略与显式本机账号映射的离线导入：
+     * - 存在同名/重复冲突且 policy == SKIP 时返回 null，绝不静默覆盖；
+     * - 仅绑定用户本次显式选择的本机账号 ID，绝不按源设备数字 ID 静默覆盖。
+     */
+    public WorkspaceInfo importWorkspaceArchiveWithPlan(File sourceZip,
+                                                        Collection<Long> boundAccountIds,
+                                                        Map<Long, String> accountNames,
+                                                        ConflictPolicy policy,
+                                                        String overrideName) throws IOException {
+        ArchiveImportPreview preview = previewWorkspaceArchive(sourceZip);
+        ConflictPolicy effective = policy == null ? ConflictPolicy.CREATE_NEW : policy;
+        if (preview.hasConflict() && effective == ConflictPolicy.SKIP) {
+            return null;
+        }
+        String targetName = (overrideName != null && !overrideName.trim().isEmpty())
+                ? overrideName.trim()
+                : (preview.hasConflict() ? preview.suggestedNewName : preview.workspaceName);
+        return importWorkspaceArchive(sourceZip, boundAccountIds, accountNames, targetName);
     }
 
     // ===== 静态工具方法（与 Windows 端规则完全对齐） =====
@@ -889,7 +1672,13 @@ public final class SharedSpaceStore {
     public static String sanitizeWorkspaceName(String raw) {
         String c = collapseWhitespace(raw == null ? "" : raw);
         if (c.isEmpty()) return DEFAULT_WORKSPACE_NAME_ZH;
-        return c.length() > 40 ? c.substring(0, 40) : c;
+        return truncateWorkspaceName(c, 40);
+    }
+
+    private static String truncateWorkspaceName(String name, int limit) {
+        if (name.length() <= limit) return name;
+        if (Character.isHighSurrogate(name.charAt(limit - 1))) limit--;
+        return name.substring(0, limit).trim();
     }
 
     public static String sanitizeDisplayFileName(String raw, String fallback) {
@@ -1073,6 +1862,7 @@ public final class SharedSpaceStore {
                     if (!isSafeSingleSegment(id)) continue;
                     IndexEntry e = new IndexEntry();
                     e.id = id;
+                    e.sourceWorkspaceId = w.optString("sourceWorkspaceId", "").trim();
                     e.name = sanitizeWorkspaceName(w.optString("name", DEFAULT_WORKSPACE_NAME_ZH));
                     e.boundAccountIds = readLongArray(w.optJSONArray("boundAccountIds"));
                     e.boundAccountNames = readStringArray(w.optJSONArray("boundAccountNames"));
@@ -1095,6 +1885,7 @@ public final class SharedSpaceStore {
             for (IndexEntry e : idx.workspaces) {
                 JSONObject o = new JSONObject();
                 o.put("id", e.id);
+                o.put("sourceWorkspaceId", e.sourceWorkspaceId);
                 o.put("name", e.name);
                 o.put("boundAccountIds", toLongJsonArray(e.boundAccountIds));
                 o.put("boundAccountNames", toStringJsonArray(e.boundAccountNames));
@@ -1175,6 +1966,146 @@ public final class SharedSpaceStore {
         } catch (JSONException ex) {
             throw new IOException("Failed to serialize manifest", ex);
         }
+    }
+
+    private List<HandoffRecord> loadHandoffRecordsNoLock() throws IOException {
+        if (!handoffHistoryFile.exists()) return new ArrayList<>();
+        try {
+            JSONObject root = new JSONObject(readUtf8(handoffHistoryFile));
+            if (root.optInt("schemaVersion", 0) != 1) throw new IOException("Unknown handoff history version");
+            JSONArray array = root.getJSONArray("records");
+            List<HandoffRecord> records = new ArrayList<>();
+            Set<String> ids = new HashSet<>();
+            Set<String> duplicateIds = new HashSet<>();
+            for (int i = 0; i < array.length(); i++) {
+                JSONObject object = array.optJSONObject(i);
+                if (object == null) continue;
+                String id = object.optString("id", "");
+                if (!ids.add(id)) duplicateIds.add(id);
+                try {
+                    HandoffRecord record = parseHandoffRecord(object);
+                    if (isValidHandoffRecord(record)) records.add(record);
+                } catch (JSONException | IllegalArgumentException ignored) {
+                    // Discard the entire row; never recover a subset of the selected files.
+                }
+            }
+            records.removeIf(record -> duplicateIds.contains(record.id));
+            List<HandoffRecord> kept = pruneHandoffRecords(records, System.currentTimeMillis());
+            if (kept.size() != array.length()) saveHandoffRecordsNoLock(kept);
+            return kept;
+        } catch (JSONException ex) {
+            throw new IOException("Invalid handoff history", ex);
+        }
+    }
+
+    private void saveHandoffRecordsNoLock(List<HandoffRecord> records) throws IOException {
+        try {
+            JSONObject root = new JSONObject();
+            root.put("schemaVersion", 1);
+            JSONArray array = new JSONArray();
+            for (HandoffRecord record : records) {
+                if (!isValidHandoffRecord(record)) throw new IOException("Invalid handoff record");
+                JSONObject object = new JSONObject();
+                object.put("id", record.id);
+                object.put("workspaceId", record.workspaceId);
+                object.put("workspaceName", record.workspaceName);
+                object.put("sourceAccountId", record.sourceAccountId);
+                object.put("sourceChatUrl", record.sourceChatUrl);
+                object.put("sourceTaskKey", record.sourceTaskKey);
+                object.put("sourceTaskTitle", record.sourceTaskTitle);
+                object.put("targetAccountId", record.targetAccountId);
+                object.put("targetAccountName", record.targetAccountName);
+                object.put("targetChatUrl", record.targetChatUrl);
+                object.put("targetTitle", record.targetTitle);
+                object.put("state", record.state.name());
+                object.put("parentId", record.parentId);
+                object.put("returnSummary", record.returnSummary);
+                object.put("createdAtMs", record.createdAtMs);
+                object.put("updatedAtMs", record.updatedAtMs);
+                JSONArray items = new JSONArray();
+                for (ArtifactItem item : record.items) {
+                    JSONObject ref = new JSONObject();
+                    ref.put("id", item.id);
+                    ref.put("fileName", item.fileName);
+                    ref.put("storedName", item.storedName);
+                    ref.put("mimeType", item.mimeType);
+                    ref.put("kind", item.kind);
+                    ref.put("sizeBytes", item.sizeBytes);
+                    ref.put("sourceAccountId", item.sourceAccountId);
+                    ref.put("sourceAccountName", item.sourceAccountName);
+                    ref.put("createdAtMs", item.createdAtMs);
+                    ref.put("sha256", record.digestFor(item.id));
+                    items.put(ref);
+                }
+                object.put("items", items);
+                array.put(object);
+            }
+            root.put("records", array);
+            writeHandoffHistoryAtomically(root.toString().getBytes(StandardCharsets.UTF_8));
+        } catch (JSONException ex) {
+            throw new IOException("Failed to serialize handoff history", ex);
+        }
+    }
+
+    private void writeHandoffHistoryAtomically(byte[] json) throws IOException {
+        if (json.length > MAX_METADATA_BYTES) throw new IOException("Handoff history exceeds the storage limit");
+        File temp = File.createTempFile("handoffs-", ".tmp", rootDir);
+        try {
+            try (FileOutputStream out = new FileOutputStream(temp)) {
+                out.write(json);
+                out.getFD().sync();
+            }
+            Files.move(temp.toPath(), handoffHistoryFile.toPath(), StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            //noinspection ResultOfMethodCallIgnored
+            temp.delete();
+        }
+    }
+
+    private static HandoffRecord parseHandoffRecord(JSONObject object) throws JSONException {
+        String id = object.optString("id", "");
+        HandoffRecordState state = HandoffRecordState.valueOf(object.getString("state"));
+        List<ArtifactItem> items = new ArrayList<>();
+        Map<String, String> digests = new HashMap<>();
+        JSONArray array = object.getJSONArray("items");
+        if (array.length() > MAX_ARCHIVE_ENTRIES - 2) throw new JSONException("Too many handoff items");
+        for (int i = 0; i < array.length(); i++) {
+            JSONObject item = array.getJSONObject(i);
+            String itemId = item.getString("id");
+            items.add(new ArtifactItem(itemId, item.getString("fileName"), item.getString("storedName"),
+                    item.getString("mimeType"), item.getString("kind"), item.getLong("sizeBytes"),
+                    item.getLong("sourceAccountId"), item.getString("sourceAccountName"), "", item.getLong("createdAtMs")));
+            digests.put(itemId, item.getString("sha256"));
+        }
+        return new HandoffRecord(id, object.optString("workspaceId", ""),
+                object.optString("workspaceName", ""), object.optLong("sourceAccountId", 0L),
+                object.optString("sourceChatUrl", ""), object.optString("sourceTaskKey", ""),
+                object.optString("sourceTaskTitle", ""), object.optLong("targetAccountId", 0L),
+                object.optString("targetAccountName", ""), object.optString("targetChatUrl", ""),
+                object.optString("targetTitle", ""), items, digests, state,
+                object.optString("parentId", ""), object.optString("returnSummary", ""),
+                object.optLong("createdAtMs", 0L), object.optLong("updatedAtMs", 0L));
+    }
+
+    static byte[] parseDigest(String hex) {
+        if (hex == null || !hex.matches("[0-9a-f]{64}")) return null;
+        byte[] out = new byte[32];
+        for (int i = 0; i < out.length; i++) {
+            int hi = Character.digit(hex.charAt(i * 2), 16);
+            int lo = Character.digit(hex.charAt(i * 2 + 1), 16);
+            out[i] = (byte) ((hi << 4) | lo);
+        }
+        return out;
+    }
+
+    private static String hex(byte[] bytes) {
+        StringBuilder out = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) {
+            out.append(HEX[(b >>> 4) & 0x0f]);
+            out.append(HEX[b & 0x0f]);
+        }
+        return out.toString();
     }
 
     private static WorkspaceManifest parseManifestJson(String json) throws IOException {
@@ -1287,10 +2218,10 @@ public final class SharedSpaceStore {
         String src = item.sourceAccountName == null ? "" : item.sourceAccountName.trim();
         if (chinese) {
             String fromPart = src.isEmpty() ? "" : "（来源：" + src + "）";
-            return "[共享区接力 · " + wsName + "] 已附上前置产物 `" + item.fileName + "`" + fromPart + "，请结合该附件继续完成后续任务。";
+            return "[共享区接力 · " + wsName + "] 本机已备齐前置产物「" + item.fileName + "」" + fromPart + "。请在附件提交后检查该文件，再继续完成后续任务。";
         }
         String fromEn = src.isEmpty() ? "" : " (from " + src + ")";
-        return "[Shared Space · " + wsName + "] Attached upstream artifact `" + item.fileName + "`" + fromEn + ". Please inspect it and continue the task.";
+        return "[Shared Space · " + wsName + "] The local handoff has prepared upstream artifact '" + item.fileName + "'" + fromEn + ". After attaching it, inspect the file and continue the task.";
     }
 
     private static String buildMultiFilePrompt(String wsName, String zipName, List<ArtifactItem> items, boolean chinese) {
@@ -1298,15 +2229,15 @@ public final class SharedSpaceStore {
         int limit = Math.min(5, items.size());
         for (int i = 0; i < limit; i++) {
             if (i > 0) names.append(", ");
-            names.append(items.get(i).fileName);
+            names.append(items.get(i).storedName);
         }
         if (items.size() > 5) names.append(" ... (+").append(items.size() - 5).append(')');
         if (chinese) {
-            return "[共享区接力 · " + wsName + "] 已附上打包产物 `" + zipName + "`（共 " + items.size()
-                    + " 个文件：" + names + "）。请先解压并阅读 `manifest.json` / `README_HANDOFF.txt`，然后基于这些前置产物继续执行任务。";
+            return "[共享区接力 · " + wsName + "] 本机已核对交接包「" + zipName + "」（共 " + items.size()
+                    + " 个所选文件：" + names + "）。附件提交后，请解压并阅读 manifest.json / README_HANDOFF.txt，再基于这些前置产物继续执行任务。";
         }
-        return "[Shared Space · " + wsName + "] Attached workspace bundle `" + zipName + "` (" + items.size()
-                + " files: " + names + "). Please unzip it, read `manifest.json` / `README_HANDOFF.txt` first, and continue the task.";
+        return "[Shared Space · " + wsName + "] The local handoff bundle '" + zipName + "' is verified (" + items.size()
+                + " selected files: " + names + "). After attaching it, unzip it, read manifest.json / README_HANDOFF.txt, and continue the task.";
     }
 
     private static String tryExtractFileSummary(File file, String kind) {
@@ -1405,6 +2336,7 @@ public final class SharedSpaceStore {
         long total = 0L;
         int n;
         while ((n = in.read(buf)) > 0) {
+            if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException();
             total += n;
             if (total > maxBytes) throw new IOException("Stream exceeds safety limit");
             out.write(buf, 0, n);
@@ -1447,7 +2379,7 @@ public final class SharedSpaceStore {
     private static String readUtf8(File file) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try (InputStream in = new FileInputStream(file)) {
-            copyBounded(in, out, 16L * 1024L * 1024L);
+            copyBounded(in, out, MAX_METADATA_BYTES);
         }
         return new String(out.toByteArray(), StandardCharsets.UTF_8);
     }

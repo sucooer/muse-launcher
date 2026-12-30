@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shared_sub_handoffs">Handoffs</string>
+    <string name="shared_handoffs_empty">No local handoffs yet</string>
+    <string name="shared_handoffs_retention">On this device · up to 100 records for 90 days</string>
+    <string name="shared_handoffs_clear">Clear history</string>
+    <string name="shared_handoffs_clear_prompt">Clear all local handoff records and saved review notes? Workspace files and conversations will not be affected.</string>
+    <string name="shared_handoffs_delete_prompt">Delete this local handoff record? Workspace files and conversations will not be affected.</string>
+    <string name="shared_handoff_history_error">Could not read or save the local handoff record.</string>
+    <string name="shared_handoff_start">Start review handoff</string>
+    <string name="shared_handoff_pick_project">Choose a shared project</string>
+    <string name="shared_handoff_pick_conversation">Choose the review conversation</string>
+    <string name="shared_handoff_no_project">No shared project binds this account to another active account.</string>
+    <string name="shared_handoff_no_conversation">No conversation is available for another account in this project. Open a specific chat on that account before starting the handoff.</string>
+    <string name="shared_handoff_project_unavailable">This shared project is no longer available for the target account.</string>
+    <string name="shared_handoff_return_label">Muse review draft</string>
+    <string name="shared_handoff_return_copied">Draft copied. Paste it in the source conversation when ready.</string>
+
+    <string name="shared_handoffs_state_draft">Handoff draft</string>
+    <string name="shared_handoffs_state_waiting">Awaiting page file picker</string>
+    <string name="shared_handoffs_state_preparing">Preparing files · page selection not confirmed</string>
+    <string name="shared_handoffs_state_picker_uncertain">Page selection uncertain · check the target chat</string>
+    <string name="shared_handoffs_state_picker_returned">Passed to page picker · sending not confirmed</string>
+    <string name="shared_handoffs_state_target_opened">Target chat opened · manual check pending</string>
+    <string name="shared_handoffs_target_opened">Target chat opened; review status updated.</string>
+    <string name="shared_handoffs_state_missing">Missing files reported by user</string>
+    <string name="shared_handoffs_state_verified">Files checked by user</string>
+    <string name="shared_handoffs_state_supplement">Missing-files draft</string>
+    <string name="shared_handoffs_state_superseded">Supplement closed · files checked in original handoff</string>
+    <string name="shared_handoffs_state_return">Return draft prepared · sending not confirmed</string>
+
+    <string name="shared_handoffs_source_fmt">Source (#%1$d): %2$s</string>
+    <string name="shared_handoffs_target_fmt">Target %1$s (#%2$d): %3$s</string>
+    <plurals name="shared_handoffs_files">
+        <item quantity="one">%d file</item>
+        <item quantity="other">%d files</item>
+    </plurals>
+    <string name="shared_handoffs_parent">Supplement to handoff #%s</string>
+    <string name="shared_handoffs_open_parent">Open original handoff</string>
+    <string name="shared_handoffs_more">Actions</string>
+    <string name="shared_handoffs_open_target">Open target chat</string>
+    <string name="shared_handoffs_open_source">Open source chat</string>
+    <string name="shared_handoffs_resume">Continue draft</string>
+    <string name="shared_handoffs_verify">Confirm manual check</string>
+    <string name="shared_handoffs_verify_prompt">Have you checked the open target conversation and confirmed all listed files are there? This records your own check, not a delivery receipt. Any supplement drafts not yet passed to the page picker will be closed.</string>
+    <string name="shared_handoffs_missing">Report missing files</string>
+    <string name="shared_handoffs_missing_prompt">Select only files confirmed missing</string>
+    <string name="shared_handoffs_create_supplement">Create draft</string>
+    <string name="shared_handoffs_return">Draft review result</string>
+    <string name="shared_handoffs_return_hint">Enter the review result to paste in the source chat</string>
+    <string name="shared_handoffs_keep_summary">Keep a copy in this local record</string>
+    <string name="shared_handoffs_saved_summary">Review note saved on this device</string>
+    <string name="shared_handoffs_copy_and_return">Copy and open source</string>
+</resources>

@@ -3,6 +3,7 @@ package com.seekstars.muselauncher;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
@@ -110,6 +111,46 @@ public class LruAccountRegistryTest {
         assertTrue(r.contains(5L));
         assertTrue(r.contains(6L));
         assertEquals(2, r.size());
+    }
+
+    @Test
+    public void evictedEntries_returnOriginalObjectsOnceInLruOrderAndSkipProtected() {
+        LruAccountRegistry<Object> r = new LruAccountRegistry<>(2);
+        Object protectedView = new Object();
+        Object recent = new Object();
+        Object eldest = new Object();
+        Object target = new Object();
+        r.put(1L, protectedView);
+        r.put(2L, recent);
+        r.put(3L, eldest);
+        r.get(2L);
+
+        Map<Long, Object> evicted = r.touchAndEvictEntries(4L, target, java.util.Collections.singleton(1L));
+
+        assertEquals(java.util.Arrays.asList(3L, 2L), new java.util.ArrayList<>(evicted.keySet()));
+        assertSame(eldest, evicted.get(3L));
+        assertSame(recent, evicted.get(2L));
+        assertFalse(r.contains(2L));
+        assertFalse(r.contains(3L));
+        assertSame(protectedView, r.get(1L));
+        assertSame(target, r.get(4L));
+        assertTrue(r.touchAndEvictEntries(4L, target, java.util.Collections.singleton(1L)).isEmpty());
+    }
+
+    @Test
+    public void deferredEvictionRespectsRecencyAndRechecksProtection() {
+        LruAccountRegistry<String> r = new LruAccountRegistry<>(2);
+        r.put(1L, "old");
+        r.put(2L, "newer");
+        r.put(3L, "current");
+        assertEquals(Map.of(1L, "old"), r.evictionCandidates(3L, null));
+        assertEquals(3, r.size());
+        assertEquals(Map.of(1L, "old"), r.evictionCandidates(3L, null));
+        assertEquals(Map.of(2L, "newer"), r.evictionCandidates(3L, java.util.Set.of(1L)));
+        r.get(1L);
+        assertEquals(Map.of(2L, "newer"), r.evictionCandidates(3L, null));
+        r.remove(2L);
+        assertTrue(r.evictionCandidates(3L, null).isEmpty());
     }
 
     @Test

@@ -58,6 +58,32 @@ public class AccountsStoreTest {
     }
 
     @Test
+    public void nativeSelectionPersistsPerAccountButNeverEnablesL3() {
+        FakeKv kv = new FakeKv();
+        AccountsStore store = new AccountsStore(kv);
+        long first = store.addDefault().id;
+        long second = store.addDefault().id;
+        store.setNativeApprovalSelected(first, true);
+        assertFalse(store.hasNativeApprovalSelection(first));
+        assertEquals(AutoApproveHelper.LEVEL_OFF, store.getAutoApproveLevel());
+        store.setAutoApproveLevel(AutoApproveHelper.LEVEL_FULL_BACKGROUND);
+        store.setNativeApprovalSelected(first, true);
+        AccountsStore reopened = new AccountsStore(kv);
+        assertTrue(reopened.hasNativeApprovalSelection(first));
+        assertFalse(reopened.hasNativeApprovalSelection(second));
+        reopened.setNativeApprovalSelected(second, true);
+        reopened.setNativeApprovalSelected(first, false);
+        assertFalse(store.hasNativeApprovalSelection(first));
+        assertTrue(store.hasNativeApprovalSelection(second));
+        reopened.setNativeApprovalSelected(first, true);
+        assertTrue(reopened.remove(first));
+        assertFalse(reopened.hasNativeApprovalSelection(first));
+        reopened.setAutoApproveLevel(AutoApproveHelper.LEVEL_MULTI_ACCOUNT);
+        reopened.setAutoApproveLevel(AutoApproveHelper.LEVEL_FULL_BACKGROUND);
+        assertFalse(new AccountsStore(kv).hasNativeApprovalSelection(second));
+    }
+
+    @Test
     public void roundTripAcrossInstances() {
         FakeKv kv = new FakeKv();
         AccountsStore s1 = new AccountsStore(kv);
@@ -378,5 +404,33 @@ public class AccountsStoreTest {
         s2.setDownloadTreeUri("");
         AccountsStore s3 = new AccountsStore(kv);
         assertEquals("", s3.getDownloadTreeUri());
+    }
+
+    /** 快捷工具栏 4 项功能默认全部关闭，彼此独立持久化 */
+    @Test
+    public void workbenchFeatureToggles_defaultOffAndPersistIndependently() {
+        FakeKv kv = new FakeKv();
+        AccountsStore s1 = new AccountsStore(kv);
+        assertFalse(s1.isQuickAskEnabled());
+        assertFalse(s1.isDualCompareEnabled());
+        assertFalse(s1.isFavoritesEnabled());
+        assertFalse(s1.isTemplatesEnabled());
+
+        s1.setQuickAskEnabled(true);
+        s1.setDualCompareEnabled(true);
+        AccountsStore s2 = new AccountsStore(kv);
+        assertTrue(s2.isQuickAskEnabled());
+        assertTrue(s2.isDualCompareEnabled());
+        assertFalse(s2.isFavoritesEnabled());
+        assertFalse(s2.isTemplatesEnabled());
+
+        s2.setQuickAskEnabled(false);
+        s2.setFavoritesEnabled(true);
+        s2.setTemplatesEnabled(true);
+        AccountsStore s3 = new AccountsStore(kv);
+        assertFalse(s3.isQuickAskEnabled());
+        assertTrue(s3.isDualCompareEnabled());
+        assertTrue(s3.isFavoritesEnabled());
+        assertTrue(s3.isTemplatesEnabled());
     }
 }

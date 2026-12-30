@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shared_sub_handoffs">交接记录</string>
+    <string name="shared_handoff_start">发起复核交接</string>
+    <string name="shared_handoff_pick_project">选择共享项目</string>
+    <string name="shared_handoff_pick_conversation">选择复核会话</string>
+    <string name="shared_handoff_no_project">没有同时绑定此账号和另一可用账号的共享项目。</string>
+    <string name="shared_handoff_no_conversation">这个项目没有可选的其他账号会话。请先在另一账号打开具体会话，再发起交接。</string>
+    <string name="shared_handoff_project_unavailable">该共享项目已不可用，或不再绑定目标账号。</string>
+    <string name="shared_handoff_return_label">Muse 复核回填草稿</string>
+    <string name="shared_handoff_return_copied">已复制回填草稿，请在来源会话中手动粘贴。</string>
+    <string name="shared_handoffs_empty">暂无本地交接记录</string>
+    <string name="shared_handoffs_retention">仅本机 · 保留 90 天，最多 100 条</string>
+    <string name="shared_handoffs_clear">清空记录</string>
+    <string name="shared_handoffs_clear_prompt">清空所有本地交接记录及已保存的复核结论？共享区文件和会话不受影响。</string>
+    <string name="shared_handoffs_delete_prompt">删除这条本地交接记录？共享区文件和会话不受影响。</string>
+    <string name="shared_handoff_history_error">无法读取或保存本地交接记录。</string>
+
+    <string name="shared_handoffs_state_draft">交接草稿</string>
+    <string name="shared_handoffs_state_waiting">待网页选件</string>
+    <string name="shared_handoffs_state_preparing">准备文件中 · 未确认网页选件</string>
+    <string name="shared_handoffs_state_picker_uncertain">网页选件状态未知 · 待人工核实</string>
+    <string name="shared_handoffs_state_picker_returned">已交给网页选件 · 未确认发送</string>
+    <string name="shared_handoffs_state_target_opened">已打开目标会话 · 待人工核实</string>
+    <string name="shared_handoffs_target_opened">已打开目标会话，已更新核实状态。</string>
+    <string name="shared_handoffs_state_missing">用户确认有缺件</string>
+    <string name="shared_handoffs_state_verified">已人工核实文件</string>
+    <string name="shared_handoffs_state_supplement">缺件补交草稿</string>
+    <string name="shared_handoffs_state_superseded">补交草稿已关闭 · 原交接文件已人工核实</string>
+    <string name="shared_handoffs_state_return">回填草稿已准备 · 未确认发送</string>
+
+    <string name="shared_handoffs_source_fmt">来源（#%1$d）：%2$s</string>
+    <string name="shared_handoffs_target_fmt">目标 %1$s（#%2$d）：%3$s</string>
+    <plurals name="shared_handoffs_files">
+        <item quantity="other">%d 个文件</item>
+    </plurals>
+    <string name="shared_handoffs_parent">补交自记录 #%s</string>
+    <string name="shared_handoffs_open_parent">打开原交接记录</string>
+    <string name="shared_handoffs_more">操作</string>
+    <string name="shared_handoffs_open_target">打开目标会话</string>
+    <string name="shared_handoffs_open_source">打开来源会话</string>
+    <string name="shared_handoffs_resume">继续草稿</string>
+    <string name="shared_handoffs_verify">确认人工核实</string>
+    <string name="shared_handoffs_verify_prompt">你已打开目标会话并查看，确认清单中的文件都在吗？这里只记录你的人工核实，不是送达回执。尚未交给网页选件的补交草稿将关闭。</string>
+    <string name="shared_handoffs_missing">报告缺件</string>
+    <string name="shared_handoffs_missing_prompt">只勾选已确认缺少的文件</string>
+    <string name="shared_handoffs_create_supplement">生成补交草稿</string>
+    <string name="shared_handoffs_return">起草复核结论</string>
+    <string name="shared_handoffs_return_hint">填写复核结论，用于粘贴到来源会话</string>
+    <string name="shared_handoffs_keep_summary">在这条本地记录中保留副本</string>
+    <string name="shared_handoffs_saved_summary">本机保存的复核结论</string>
+    <string name="shared_handoffs_copy_and_return">复制并打开来源会话</string>
+</resources>

@@ -14,6 +14,9 @@ import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
 
+import java.nio.charset.StandardCharsets;
+import java.util.UUID;
+
 /**
  * 原生 Android 系统通知管理器（适配 Android 13+ POST_NOTIFICATIONS 与多账号标识直达）：
  * - 应用启动即注册 3 个通知渠道（新消息/定时任务、任务完成、待审批确认），解锁系统通知设置开关；
@@ -113,6 +116,13 @@ public final class MuseNotificationManager {
             tapIntent.putExtra(EXTRA_NOTIFY_TOKEN, intentToken);
         }
         int id = notificationId(accountId, resolvedChannel);
+        // Extras do not participate in PendingIntent identity. A later chat must not retarget an earlier tap.
+        String tag = null;
+        if (!CHANNEL_MESSAGES.equals(resolvedChannel) && tapIntent.hasExtra(EXTRA_NOTIFY_CHAT_URL)) {
+            String key = TaskBoardStore.buildKey(accountId, chatUrl) + ":" + resolvedChannel;
+            tag = "task:" + UUID.nameUUIDFromBytes(key.getBytes(StandardCharsets.UTF_8));
+            tapIntent.setIdentifier(tag);
+        }
         PendingIntent pi = PendingIntent.getActivity(
                 ctx,
                 id,
@@ -137,7 +147,7 @@ public final class MuseNotificationManager {
                 .setContentIntent(pi);
 
         try {
-            NotificationManagerCompat.from(ctx).notify(id, builder.build());
+            NotificationManagerCompat.from(ctx).notify(tag, id, builder.build());
             return true;
         } catch (SecurityException ignored) {
             return false;
@@ -151,9 +161,23 @@ public final class MuseNotificationManager {
         try {
             NotificationManagerCompat nm = NotificationManagerCompat.from(ctx);
             nm.cancel(notificationId(accountId, CHANNEL_MESSAGES));
+            // Only clear legacy untagged slots. The system cancels each tapped chat independently.
             nm.cancel(notificationId(accountId, CHANNEL_TASKS));
             nm.cancel(notificationId(accountId, CHANNEL_APPROVALS));
         } catch (Exception ignored) {
+        }
+    }
+
+    public static void cancelTaskNotifications(Context ctx, long accountId) {
+        NotificationManager manager = ctx.getSystemService(NotificationManager.class);
+        if (manager == null) return;
+        for (android.service.notification.StatusBarNotification item : manager.getActiveNotifications()) {
+            String tag = item.getTag();
+            if (tag == null || !tag.startsWith("task:")) continue;
+            if (accountId <= 0 || item.getId() == notificationId(accountId, CHANNEL_TASKS)
+                    || item.getId() == notificationId(accountId, CHANNEL_APPROVALS)) {
+                manager.cancel(tag, item.getId());
+            }
         }
     }
 

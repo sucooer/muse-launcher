@@ -69,21 +69,27 @@ public class LruAccountRegistry<T> {
      * 从最久未用的非受保护项开始返回应驱逐的 id。受保护项（如当前激活工作组成员）和 id 本身绝不会被驱逐。
      */
     public List<Long> touchAndEvict(long id, T value, Set<Long> protectedIds) {
+        return new ArrayList<>(touchAndEvictEntries(id, value, protectedIds).keySet());
+    }
+
+    /** 按驱逐顺序交还已移除的资源，供调用方销毁；无需再次 remove。 */
+    public Map<Long, T> touchAndEvictEntries(long id, T value, Set<Long> protectedIds) {
         map.put(id, value); // accessOrder=true：put 同时刷新为最新
-        List<Long> evict = new ArrayList<>();
-        if (map.size() <= maxAlive) return evict;
-        List<Long> candidates = new ArrayList<>();
-        for (Long key : map.keySet()) {
+        Map<Long, T> evicted = evictionCandidates(id, protectedIds);
+        for (long key : evicted.keySet()) map.remove(key);
+        return evicted;
+    }
+
+    /** 异步交接时只选候选页，确认后才移除，避免失败的交接刷新访问顺序。 */
+    Map<Long, T> evictionCandidates(long id, Set<Long> protectedIds) {
+        Map<Long, T> evicted = new LinkedHashMap<>();
+        for (Map.Entry<Long, T> entry : map.entrySet()) {
+            if (map.size() - evicted.size() <= maxAlive) break;
+            Long key = entry.getKey();
             if (key == null || key == id) continue;
             if (protectedIds != null && protectedIds.contains(key)) continue;
-            candidates.add(key);
+            evicted.put(key, entry.getValue());
         }
-        int excess = map.size() - maxAlive;
-        for (int i = 0; i < candidates.size() && evict.size() < excess; i++) {
-            Long key = candidates.get(i);
-            evict.add(key);
-            map.remove(key);
-        }
-        return evict;
+        return evicted;
     }
 }

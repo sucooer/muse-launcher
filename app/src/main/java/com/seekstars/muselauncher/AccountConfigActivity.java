@@ -612,7 +612,16 @@ public class AccountConfigActivity extends AppCompatActivity {
         ipLookupStage = false;
 
         testWebView = new WebView(this);
+        // 代理测活绝不借用任何业务账号 Profile：支持 MULTI_PROFILE 时立即绑定独立沙箱 Profile（必须在 getSettings 前）
+        try {
+            if (WebViewIsolationManager.getInstance(this).isMultiProfileActive()
+                    && androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.MULTI_PROFILE)) {
+                androidx.webkit.WebViewCompat.setProfile(testWebView, "plugin_sandbox");
+            }
+        } catch (Exception ignored) {
+        }
         testWebView.getSettings().setJavaScriptEnabled(true);
+        testWebView.getSettings().setCacheMode(android.webkit.WebSettings.LOAD_NO_CACHE);
         testWebView.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView v, String url) {

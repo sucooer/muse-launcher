@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="btn_close">关闭</string>
+    <string name="btn_save">保存</string>
+
+    <string name="prod_nav_quick_ask">速问</string>
+    <string name="prod_nav_favorites">收藏</string>
+    <string name="prod_nav_templates">模板</string>
+    <string name="prod_exit_fullscreen">退出全屏</string>
+
+    <string name="gs_task_history_title">保存任务历史</string>
+    <string name="gs_task_history_sub_on">重启后保留本机任务记录</string>
+    <string name="gs_task_history_sub_off">已暂停，已有历史保留</string>
+
+
+    <string name="prod_quick_ask_title">快捷提问</string>
+    <string name="prod_quick_ask_no_account">暂无可用的活跃 Muse 账号（休眠账号不会自动唤醒）</string>
+    <string name="prod_quick_ask_target">目标账号</string>
+    <string name="prod_quick_ask_image_note">%s\n请在网页中核对图片后发送。</string>
+    <string name="prod_quick_image_attach">填入图文草稿</string>
+    <string name="prod_quick_caption">添加说明（可选）</string>
+    <string name="prod_quick_image_reading">正在读取图片…</string>
+    <string name="prod_quick_image_retry">重新读取</string>
+    <string name="prod_quick_image_invalid">无法读取图片，请分享一张已授权读取的 JPG、PNG、GIF 或 WebP 图片。</string>
+    <string name="prod_quick_image_size">图片超过 8 MiB，请选择更小的图片。</string>
+    <string name="prod_quick_image_timeout">读取图片超时，请重试。</string>
+    <string name="prod_quick_image_login">请选择已登录的账号。</string>
+    <string name="prod_quick_image_failed">无法确认附件，请先检查网页草稿再重试。</string>
+    <string name="prod_quick_image_filled">请在 %s 的网页中核对图片和文字后发送。</string>
+    <string name="prod_quick_ask_open_web">填入网页</string>
+    <string name="prod_quick_ask_send">旁聊发送</string>
+    <string name="prod_quick_ask_empty">提问内容不能为空</string>
+    <string name="prod_quick_ask_sending">正在通过独立旁聊发给 %s…</string>
+    <string name="prod_quick_ask_done_title">快捷提问回复（%s）</string>
+    <string name="prod_quick_ask_save_fav">收藏回复</string>
+    <string name="prod_quick_ask_filled">已填入 %s 输入框（未自动发送）</string>
+    <string name="prod_quick_ask_failed">快捷提问失败：%s</string>
+
+    <string name="prod_fav_title">我的收藏</string>
+    <string name="prod_fav_search_hint">搜索标题、正文、标签或账号</string>
+    <string name="prod_fav_show_archived">显示已归档项</string>
+    <string name="prod_fav_empty">暂无收藏内容</string>
+    <string name="prod_fav_add_btn">新建收藏</string>
+    <string name="prod_fav_title_hint">标题（留空则自动取首行）</string>
+    <string name="prod_fav_content_hint">收藏内容</string>
+    <string name="prod_fav_tags_hint">标签（逗号分隔，可选）</string>
+    <string name="prod_fav_saved">已保存到本地收藏</string>
+    <string name="prod_fav_export_md">复制 Markdown</string>
+    <string name="prod_copied_md">已复制 Markdown 到剪贴板</string>
+    <string name="prod_fav_archive">归档</string>
+    <string name="prod_fav_unarchive">取消归档</string>
+    <string name="prod_fav_open_source">打开来源会话</string>
+    <string name="prod_fav_deleted">已删除该收藏</string>
+
+    <string name="prod_pm_title">模板与记忆卡</string>
+    <string name="prod_pm_no_cards">暂无记忆卡</string>
+    <string name="prod_pm_extra_hint">补充说明（可选）…</string>
+    <string name="prod_pm_preview_send">预览速问草稿</string>
+    <string name="prod_pm_missing_vars">请先补齐必填变量：%s</string>
+    <string name="prod_pm_new_card">新建记忆卡</string>
+    <string name="prod_pm_new_tpl">新建模板</string>
+    <string name="prod_pm_card_tag_hint">范围标签（如：品牌说明、输出格式）</string>
+    <string name="prod_pm_tpl_cat_hint">模板分类（如：文案、复核、调研）</string>
+    <string name="prod_pm_card_body_hint">可复用的项目背景或格式约束</string>
+    <string name="prod_pm_tpl_body_hint">模板正文，支持 {{变量名}}，如：请为 {{活动名}} 撰写面向 {{受众}} 的文案</string>
+    <string name="prod_pm_saved">已保存</string>
+
+    <string name="prod_import_preview_title">离线项目迁移预览</string>
+    <string name="prod_import_skip">跳过</string>
+    <string name="prod_import_create_new">改名新建导入</string>
+    <string name="prod_import_continue">选择本机映射账号</string>
+    <string name="prod_import_skipped">已跳过导入（保留本机原有项目）</string>
+</resources>

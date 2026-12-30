@@ -17,7 +17,7 @@ import java.util.regex.Pattern;
  */
 public final class NotificationProbeHelper {
 
-    public static final String SCRIPT_VERSION = "1.0-launcher";
+    public static final String SCRIPT_VERSION = "1.1-launcher";
 
     public static final String TYPE_MESSAGE = "message";
     public static final String TYPE_APPROVAL = "approval";
@@ -194,6 +194,7 @@ public final class NotificationProbeHelper {
         sb.append("  var lastRpcPollAt = 0;\n");
         sb.append("  var rpcBusy = false;\n");
         sb.append("  var seenApprovalIds = new Set();\n");
+        sb.append("  var deferredApprovalIds = new Set();\n");
         sb.append("\n");
         sb.append("  function norm(s) {\n");
         sb.append("    return String(s || '').replace(/\\s+/g, ' ').trim();\n");
@@ -284,17 +285,25 @@ public final class NotificationProbeHelper {
         sb.append("    lastRpcPollAt = now;\n");
         sb.append("    rpcBusy = true;\n");
         sb.append("    var opts = tr.targetKey ? { expectedTargetKey: tr.targetKey } : undefined;\n");
-        sb.append("    var p = opts ? tr.sendRequest('egress.approvals', {}, opts) : tr.sendRequest('egress.approvals', {});\n");
-        sb.append("    Promise.resolve(p).then(function (ap) {\n");
-        sb.append("      if (!running || !ap) return;\n");
-        sb.append("      var list = Array.isArray(ap.pending_approvals) ? ap.pending_approvals\n");
-        sb.append("        : (Array.isArray(ap.pending) ? ap.pending\n");
-        sb.append("        : (Array.isArray(ap.approvals) ? ap.approvals : []));\n");
+        sb.append("    Promise.resolve().then(function () {\n");
+        sb.append("      return tr.sendRequest('egress.approvals', {}, opts);\n");
+        sb.append("    }).then(function (ap) {\n");
+        sb.append("      if (!running || !ap || ap.error || ap.ok === false) return;\n");
+        sb.append("      var pending = Array.isArray(ap.pending_approvals) ? ap.pending_approvals : ap.pending;\n");
+        sb.append("      var list = Array.isArray(pending) ? pending : (Array.isArray(ap.approvals) ? ap.approvals : ap.items);\n");
+        sb.append("      if (!Array.isArray(list)) return;\n");
+        sb.append("      var previous = deferredApprovalIds;\n");
+        sb.append("      deferredApprovalIds = new Set();\n");
         sb.append("      for (var i = 0; i < list.length; i++) {\n");
         sb.append("        var it = list[i];\n");
-        sb.append("        if (!it || (it.status && it.status !== 'pending')) continue;\n");
+        sb.append("        if (!it || (it.status !== 'pending' && !(list === pending && it.status == null)) || it.decision || it.decided_at != null || it.resolved_at != null) continue;\n");
         sb.append("        var aid = String(it.approval_id || it.approvalId || it.id || '');\n");
         sb.append("        if (!aid || seenApprovalIds.has(aid)) continue;\n");
+        sb.append("        var assistant = window.__museAutoApprove;\n");
+        sb.append("        if (!seedOnly && !previous.has(aid) && assistant && assistant.mayHandle && assistant.mayHandle(it)) {\n");
+        sb.append("          deferredApprovalIds.add(aid);\n");
+        sb.append("          continue;\n");
+        sb.append("        }\n");
         sb.append("        seenApprovalIds.add(aid);\n");
         sb.append("        if (!seedOnly && armed) {\n");
         sb.append("          var t = norm(it.title || it.summary || it.reason || '');\n");

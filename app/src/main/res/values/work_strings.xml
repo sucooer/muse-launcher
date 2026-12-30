@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="prod_nav_compare">Compare</string>
+    <string name="work_return_compare">Back to comparison</string>
+    <string name="work_account_filter">Filter accounts</string>
+    <string name="work_all_accounts">All accounts</string>
+    <string name="work_soon">Resets within 24 hours</string>
+    <string name="work_limited">Rate limited or out of quota</string>
+    <string name="work_unknown">Unknown reset time</string>
+    <string name="work_sleeping">Hibernated</string>
+    <string name="work_filter_count">%1$s · %2$d</string>
+    <string name="work_no_target">No other active account</string>
+    <string name="work_forward">Forward to another account</string>
+    <string name="work_fill_failed">Draft not inserted. Check the chat and try again.</string>
+    <string name="work_filling">Opening chat…</string>
+    <string name="work_fill_occupied">The chat already has a draft. Nothing was replaced.</string>
+    <string name="work_export_failed">Could not save Markdown</string>
+    <string name="work_export_saved">Markdown saved</string>
+    <string name="work_too_long">Text is too long. Shorten it before sending.</string>
+    <string name="work_truncated">Only the first %1$d characters were imported.</string>
+    <string name="work_ask_placeholder">What would you like to ask?</string>
+    <string name="work_favorite_title">Title</string>
+    <string name="work_memory">Project memory</string>
+    <string name="work_template">Prompt template</string>
+    <string name="work_no_template">No template</string>
+    <string name="work_required">Required: %1$s</string>
+    <string name="work_delete_confirm">Delete “%1$s”?</string>
+    <string name="work_favorite_empty_search">No matching favorites</string>
+    <string name="work_edit_card">Edit memory</string>
+    <string name="work_edit_template">Edit template</string>
+    <string name="work_signed_out">%1$s (signed out)</string>
+    <string name="work_edit">Edit</string>
+    <string name="work_no_title">Enter a title</string>
+    <string name="work_no_body">Enter some text</string>
+    <string name="work_from">From %1$s</string>
+    <string name="work_archived">Archived</string>
+    <string name="work_new_item">New</string>
+</resources>

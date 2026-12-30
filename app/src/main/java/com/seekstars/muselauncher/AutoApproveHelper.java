@@ -5,11 +5,11 @@ package com.seekstars.muselauncher;
  * - 0: 关闭（默认）
  * - 1: 仅当前页（推荐，切号/后台暂停）
  * - 2: 多账号同步（应用内切号不中断）
- * - 3: 全后台保活（退后台不暂停定时器/不回收）
+ * - 3: 后台由前台服务调度已加载账号的协议请求
  */
 public final class AutoApproveHelper {
 
-    public static final String SCRIPT_VERSION = "2.7-launcher";
+    public static final String SCRIPT_VERSION = "3.6-launcher";
 
     public static final int LEVEL_OFF = 0;
     public static final int LEVEL_FOREGROUND = 1;
@@ -29,15 +29,75 @@ public final class AutoApproveHelper {
         switch (clampLevel(level)) {
             case LEVEL_FOREGROUND: return "仅当前页";
             case LEVEL_MULTI_ACCOUNT: return "多账号同步";
-            case LEVEL_FULL_BACKGROUND: return "全后台保活";
+            case LEVEL_FULL_BACKGROUND: return "后台协议审批";
             default: return "关闭";
         }
     }
 
+    enum Policy { OFF, CURRENT, ALL_LOADED, BACKGROUND, PEERS_ONLY }
+
+    static Policy policyFor(int level, boolean foreground, boolean current, boolean networkMember) {
+        if (!foreground && level == LEVEL_FULL_BACKGROUND) return Policy.BACKGROUND;
+        if (level == LEVEL_FULL_BACKGROUND || (foreground && level == LEVEL_MULTI_ACCOUNT)) {
+            return Policy.ALL_LOADED;
+        }
+        if (foreground && current && level == LEVEL_FOREGROUND) return Policy.CURRENT;
+        return networkMember ? Policy.PEERS_ONLY : Policy.OFF;
+    }
+
+    static String buildPolicyScript(Policy policy) {
+        return buildPolicyScript(policy, "");
+    }
+
+    static String buildPolicyScript(Policy policy, String restore) {
+        return buildPolicyScript(policy, restore, false);
+    }
+
+    static String buildL3PolicyScript(Policy policy, String restore) {
+        return buildPolicyScript(policy, restore, true);
+    }
+
+    private static String buildPolicyScript(Policy policy, String restore, boolean l3) {
+        if (policy == Policy.OFF) return buildStopScript();
+        String args = switch (policy) {
+            case CURRENT -> l3 ? "false, false, false, true" : "false";
+            case ALL_LOADED -> l3 ? "true, false, false, true" : "true";
+            case BACKGROUND -> "true, false, true";
+            case PEERS_ONLY -> "true, true";
+            case OFF -> throw new AssertionError();
+        };
+        return getCoreScript() + "\n" + restore + "window.__museAutoApprove.start(" + args + ");";
+    }
+
+    public static String buildHandoffScript() {
+        return "(function(){var a=window.__museAutoApprove;return a&&a.handoff?a.handoff():null;})();";
+    }
+
+    /** For profile-bound Muse native takeover: prefer target-matched handoff, else synchronously stop an idle page writer. */
+    public static String buildMuseHandoffScript() {
+        return "(function(){if(window!==window.top||location.protocol!=='https:'||!/(^|\\.)muse\\.ai$/i.test(location.hostname))return null;"
+                + "var a=window.__museAutoApprove;if(!a)return {idleStopped:true};"
+                + "var h=a.handoff?a.handoff():null;if(h)return h;"
+                + "return a.stopIdleForNative?a.stopIdleForNative():null;})();";
+    }
+
+    public static String buildApprovalTargetScript() {
+        return "(function(){var a=window.__museAutoApprove;return a&&a.queueTarget?a.queueTarget():null;})();";
+    }
+
+    /** Zero-secret boolean diagnostics when queueTarget() returns null. */
+    public static String buildApprovalTargetDiagScript() {
+        return "(function(){var a=window.__museAutoApprove;return a&&a.diagState?a.diagState():'no_obj';})();";
+    }
+
+    /** Read only a ready target on a stopped page. Never start a writer to renew consent. */
+    public static String buildReauthorizationTargetScript() {
+        return getCoreScript() + "\nwindow.__museAutoApprove.pausedTarget();";
+    }
+
     public static String buildSyncScript(int level) {
         int clamped = clampLevel(level);
-        if (clamped <= LEVEL_OFF) return buildStopScript();
-        return buildStartScript(clamped >= LEVEL_MULTI_ACCOUNT);
+        return buildPolicyScript(policyFor(clamped, true, true, false), "", clamped == LEVEL_FULL_BACKGROUND);
     }
 
     public static String buildSyncScript(boolean enabled) {
@@ -49,15 +109,374 @@ public final class AutoApproveHelper {
     }
 
     public static String buildStartScript(boolean allowBackground) {
-        return getCoreScript() + "\nwindow.__museAutoApprove.start(" + (allowBackground ? "true" : "false") + ");";
+        return buildPolicyScript(allowBackground ? Policy.ALL_LOADED : Policy.CURRENT);
     }
+
+    public static String buildBackgroundScript() {
+        return buildPolicyScript(Policy.BACKGROUND);
+    }
+
+    public static String buildBackgroundPulseScript() {
+        return "(function(){var a=window.__museAutoApprove;if(a&&typeof a.pulse==='function')a.pulse();})();";
+    }
+
+    // Once the protocol supplies a queue, never click through an item it left for manual review.
+    private static final String APPROVAL_RPC = """
+              var rpcJob = null;
+              var rpcAvailable = false;
+              var transportSeen = false;
+              var legacyTransport = null;
+              var legacyPageAfter = 0;
+              var peersOnly = false;
+              var nativeDriven = false;
+              var oneTimeSites = false;
+              var pageDispatchedWrites = false;
+              // A retained page can hand off and take back the same queue multiple times.
+              var claimsByTarget = new Map();
+              var lastQueueTarget = null;
+              var RPC_TIMEOUT_MS = 8000;
+
+              function queueTarget() {
+                var tr = findMuseTransport();
+                if (!running || peersOnly || !rpcAvailable || !tr || !tr.isReady ||
+                    typeof tr.targetKey !== 'string' || !tr.targetKey.trim() || tr.targetKey !== lastQueueTarget) return null;
+                return tr.targetKey;
+              }
+
+              function pausedTarget() {
+                if (running || window !== window.top || location.protocol !== 'https:' ||
+                    !/(^|\\.)muse\\.ai$/i.test(location.hostname)) return null;
+                var tr = findMuseTransport();
+                if (!tr || !tr.isReady || typeof tr.targetKey !== 'string' || !tr.targetKey.trim()) return null;
+                // A fresh document has no previous queue. A retained document must still match it.
+                if (lastQueueTarget != null && tr.targetKey !== lastQueueTarget) return null;
+                return tr.targetKey;
+              }
+
+              function handoff() {
+                var current = queueTarget();
+                if (!current) return null;
+                // stop invalidates rpcJob synchronously. Every dispatched write is already claimed.
+                stop();
+                return { target: current, ids: Array.from(claimsByTarget.get(current) || []) };
+              }
+
+              function stopIdleForNative() {
+                if (window !== window.top || location.protocol !== 'https:' ||
+                    !/(^|\\.)muse\\.ai$/i.test(location.hostname)) return null;
+                if (rpcAvailable || rpcJob || pageDispatchedWrites || totalClicks > 0 || observer) return null;
+                stop();
+                return { idleStopped: true };
+              }
+
+              function diagState() {
+                var tr = findMuseTransport();
+                return 'run=' + (running ? 1 : 0)
+                  + ',peers=' + (peersOnly ? 1 : 0)
+                  + ',rpc=' + (rpcAvailable ? 1 : 0)
+                  + ',job=' + (rpcJob ? 1 : 0)
+                  + ',tr=' + (tr ? 1 : 0)
+                  + ',rdy=' + (tr && tr.isReady ? 1 : 0)
+                  + ',tk=' + (tr && typeof tr.targetKey === 'string' && tr.targetKey.trim() ? 1 : 0)
+                  + ',gw=' + (tr && typeof tr.gatewayUrl === 'string' && tr.gatewayUrl.trim() ? 1 : 0)
+                  + ',lq=' + (lastQueueTarget ? 1 : 0)
+                  + ',obs=' + (observer ? 1 : 0);
+              }
+
+              function restoreClaims(target, ids) {
+                if (typeof target !== 'string' || !target.trim() || !Array.isArray(ids)) return;
+                var claims = claimsByTarget.get(target) || new Set();
+                for (var id of ids) if (typeof id === 'string' && id.trim()) claims.add(id);
+                if (claims.size) claimsByTarget.set(target, claims);
+              }
+
+              function pendingQueue(reply) {
+                if (!reply || reply.error || reply.ok === false) return null;
+                var box = (reply.result && typeof reply.result === 'object' && !Array.isArray(reply.result)) ? reply.result : reply;
+                if (box.error || box.ok === false) return null;
+                var fields = ['pending_approvals', 'pending', 'approvals', 'items'];
+                var present = fields.filter(function (key) { return key in box; });
+                if (oneTimeSites) {
+                  var validAliasPair = false;
+                  if (present.length === 2 && ('pending_approvals' in box) && ('pending' in box) &&
+                      Array.isArray(box.pending_approvals) && Array.isArray(box.pending) &&
+                      box.pending_approvals.length === box.pending.length) {
+                    var counts = new Map();
+                    var okIds = true;
+                    for (var r1 of box.pending_approvals) {
+                      var id1 = r1 && approvalId(r1);
+                      if (id1 == null) { okIds = false; break; }
+                      var k1 = String(id1);
+                      counts.set(k1, (counts.get(k1) || 0) + 1);
+                    }
+                    if (okIds) {
+                      for (var r2 of box.pending) {
+                        var id2 = r2 && approvalId(r2);
+                        if (id2 == null) { okIds = false; break; }
+                        var k2 = String(id2);
+                        var rem = (counts.get(k2) || 0) - 1;
+                        if (rem < 0) { okIds = false; break; }
+                        if (rem === 0) counts.delete(k2); else counts.set(k2, rem);
+                      }
+                    }
+                    validAliasPair = okIds && counts.size === 0;
+                  }
+                  if (present.length !== 1 && !validAliasPair) return null;
+                }
+                for (var key of fields) {
+                  if (!Array.isArray(box[key])) continue;
+                  var pendingOnly = key === 'pending_approvals' || key === 'pending';
+                  // A malformed snapshot is not an empty queue. Never retire claims on it.
+                  if (oneTimeSites) {
+                    var seen = new Set();
+                    for (var row of box[key]) {
+                      var id = row && approvalId(row);
+                      if (!id || seen.has(String(id))) return null;
+                      seen.add(String(id));
+                      var st = typeof row.status === 'string' ? row.status.toLowerCase() : row.status;
+                      if (!pendingOnly && ['approved', 'denied', 'resolved', 'expired'].includes(st)) continue;
+                      if (!(st === 'pending' || (pendingOnly && st == null)) ||
+                          row.resolved_at != null || row.decided_at != null || row.decision != null) return null;
+                    }
+                  }
+                  return box[key].filter(function (item) {
+                    var st = item && typeof item.status === 'string' ? item.status.toLowerCase() : (item && item.status);
+                    return item && (st === 'pending' || (pendingOnly && st == null)) &&
+                      item.resolved_at == null && item.decided_at == null && !item.decision;
+                  });
+                }
+                return null;
+              }
+
+              function approvalId(item) {
+                if (oneTimeSites && ['approval_id', 'approvalId', 'id'].filter(function (key) { return key in item; }).length !== 1) return null;
+                var id = item.approval_id || item.approvalId || item.id;
+                if (typeof id === 'number') return Number.isSafeInteger(id) && id > 0 ? id : null;
+                return typeof id === 'string' && id.trim() ? id : null;
+              }
+
+              function hasNestedUnsafe(node, depth, insideProcess, allowTopObservedCmd) {
+                if (!node || typeof node !== 'object') return false;
+                if (depth > 8) return true;
+                if (Array.isArray(node)) {
+                  for (var i = 0; i < node.length; i++) if (hasNestedUnsafe(node[i], depth + 1, insideProcess, allowTopObservedCmd)) return true;
+                  return false;
+                }
+                if (node.browser_checkout_approval || node.shopify_checkout_approval || node.stripe_link_checkout_approval ||
+                    node.browser_credential_selection || node.credential_selection_required || node.credentialSelectionRequired ||
+                    node.requires_vault_preapproval || node.requires_user_input || node.disabled === true || node.enabled === false ||
+                    node.vault_preapproval || node.connector_slug || node.connector || node.editable_message ||
+                    node.checkout_payload || node.payment_payload || node.credential_payload || node.vault_payload || node.command_payload) {
+                  return true;
+                }
+                if (!insideProcess && (node.command || (node.observed_command && !(allowTopObservedCmd && depth === 0)))) return true;
+                for (var k of Object.keys(node)) {
+                  if (depth === 0 && (k === 'decision_options' || k === 'server_presentation')) continue;
+                  var nextProc = insideProcess || (depth === 0 && k === 'process');
+                  if (hasNestedUnsafe(node[k], depth + 1, nextProc, allowTopObservedCmd)) return true;
+                }
+                return false;
+              }
+
+              function pickDecision(item) {
+                var id = approvalId(item);
+                var payloadObj0 = item && item.payload && typeof item.payload === 'object' ? item.payload : null;
+                var isNetPayload = !!(payloadObj0 && String(payloadObj0.approval_type || payloadObj0.type || payloadObj0.kind || '').toLowerCase() === 'network' && payloadObj0.network_payload && typeof payloadObj0.network_payload === 'object');
+                if (!id || hasNestedUnsafe(item, 0, false, isNetPayload)) return null;
+                var raw;
+                try { raw = JSON.stringify(item); } catch (_) { return null; }
+                if (RE_RPC_UNSAFE.test(raw)) return null;
+
+                var topKind = item.approval_type || item.type || item.kind || '';
+                var payloadObj = item.payload && typeof item.payload === 'object' ? item.payload : null;
+                var payloadKind = payloadObj ? (payloadObj.approval_type || payloadObj.type || payloadObj.kind || '') : '';
+                var nestedNetwork = false;
+                var kind = topKind;
+                if (topKind && payloadKind && topKind !== payloadKind) {
+                  var topSite = /^(browser_navigation|browser_site_access|browser_access|site_access|website_access|domain_access|url_access|web_access|egress|network_egress|http_egress)$/.test(topKind);
+                  var paySite = payloadKind === 'network'
+                    ? !!(payloadObj && payloadObj.network_payload && typeof payloadObj.network_payload === 'object')
+                    : /^(browser_navigation|browser_site_access|browser_access|site_access|website_access|domain_access|url_access|web_access|egress|network_egress|http_egress)$/.test(payloadKind);
+                  if (!(topSite && paySite)) return null;
+                }
+                if (!kind && payloadObj) {
+                  if (payloadKind === 'network' && payloadObj.network_payload && typeof payloadObj.network_payload === 'object') {
+                    kind = 'site_access';
+                    nestedNetwork = true;
+                  } else {
+                    kind = payloadKind;
+                  }
+                }
+                var peer = /^(peer_connection|peer_transfer|peer_media|peer_file|incoming_peer|outgoing_peer|contact_file|sharing_rule|sharing_rules)$/.test(kind);
+                if (!kind || kind === 'outgoing_media') {
+                  var summary = [item.title, item.summary, item.reason].join(' ');
+                  peer = RE_RPC_PEER_SAFE.test(summary) || ((kind === 'outgoing_media' || item.outgoing_media_approval) &&
+                    !!(item.peer_id || item.contact_id || /contact|peer|联系人|互联/i.test(summary)));
+                }
+                var site = /^(browser_navigation|browser_site_access|browser_access|site_access|website_access|domain_access|url_access|web_access|egress|network_egress|http_egress)$/.test(kind);
+                if (!peer && (peersOnly || !site)) return null;
+
+                var sp = item.server_presentation || {};
+                var onceOnly = (oneTimeSites || nestedNetwork) && !peer;
+                if (onceOnly && (item.enabled === false || item.disabled || sp.enabled === false || sp.disabled || sp.requires_user_input)) return null;
+                var buttons = [sp.decision_buttons, sp.buttons, sp.actions].find(Array.isArray);
+                var rawOptions = item.decision_options;
+                if (rawOptions != null && !Array.isArray(rawOptions)) return null;
+                var options = null;
+                if (rawOptions) {
+                  options = [];
+                  for (var opt of rawOptions) {
+                    if (typeof opt === 'string') {
+                      options.push(opt);
+                    } else if (opt && typeof opt === 'object') {
+                      var okind = opt.kind || opt.decision || opt.value || '';
+                      if (!okind) continue;
+                      if (opt.disabled === true || opt.enabled === false || (onceOnly && opt.requires_user_input)) continue;
+                      if (okind === 'allow_once' && (opt.scope || (opt.label && opt.label.scope))) continue;
+                      options.push(okind);
+                    } else {
+                      return null;
+                    }
+                  }
+                }
+                // When both lists are supplied, only their intersection is actionable.
+                for (var decision of (onceOnly ? ['allow_once'] : ['allow_always', 'allow_once', 'allow_session'])) {
+                  var button = buttons && buttons.find(function (b) { return b && b.kind === decision; });
+                  if ((!options && !buttons) || (options && !options.includes(decision)) ||
+                      (buttons && (!button || button.disabled || button.enabled === false || (onceOnly && button.requires_user_input)))) continue;
+                  var payload = { approval_id: id, decision: decision, notification_channel: 'ui' };
+                  if (decision === 'allow_always') {
+                    var label = button && button.label;
+                    var scope = (label && label.kind === 'allow_always_scoped' && label.scope) ||
+                      item.always_scope || item.allow_always_scope;
+                    if (label && label.kind === 'allow_always_scoped' && !scope) continue;
+                    if (scope) payload.always_scope = payload.allow_always_scope = scope;
+                  }
+                  return payload;
+                }
+                return null;
+              }
+
+              function currentJob(job) {
+                return running && rpcJob === job && Date.now() < job.deadline && !isHiddenBlocked() && job.tr.isReady &&
+                  job.tr.targetKey === job.target && findMuseTransport() === job.tr;
+              }
+
+              async function request(job, method, params) {
+                var timer;
+                try {
+                  var opts = job.target ? { expectedTargetKey: job.target } : undefined;
+                  job.deadline = Date.now() + RPC_TIMEOUT_MS;
+                  var reply = job.tr.sendRequest(method, params, opts);
+                  if (nativeDriven) return await reply;
+                  return await Promise.race([reply, new Promise(function (_, reject) {
+                    timer = setTimeout(function () { reject(new Error('approval timeout')); }, RPC_TIMEOUT_MS);
+                  })]);
+                } finally { clearTimeout(timer); }
+              }
+
+              async function pollRpcApprovals(job) {
+                try {
+                  var reply = await request(job, 'egress.approvals', {});
+                  if (!currentJob(job)) return;
+                  var list = pendingQueue(reply);
+                  if (!list) return;
+                  rpcAvailable = true;
+                  lastQueueTarget = job.target;
+                  if (observer) { observer.disconnect(); observer = null; }
+                  // Missing rows on a partial page cannot retire either page or native claims.
+                  var env = (reply.result && typeof reply.result === 'object' && !Array.isArray(reply.result)) ? reply.result : reply;
+                  var splitRecentHistory = Array.isArray(env.pending_approvals) &&
+                    (Array.isArray(env.recent_approvals) || Array.isArray(env.recent));
+                  var pageInfoIncomplete = function (o) {
+                    if (!o || o.page_info == null) return false;
+                    if (typeof o.page_info !== 'object' || Array.isArray(o.page_info)) return true;
+                    return !!(o.page_info.has_next_page || o.page_info.hasNextPage || o.page_info.has_more ||
+                      (!splitRecentHistory && o.page_info.next_cursor != null && String(o.page_info.next_cursor).trim() !== ''));
+                  };
+                  if (reply.partial || reply.truncated || reply.has_more || env.partial || env.truncated || env.has_more ||
+                      pageInfoIncomplete(reply) || pageInfoIncomplete(env) ||
+                      ((reply.next_cursor != null || env.next_cursor != null) && !splitRecentHistory) ||
+                      reply.complete === false || reply.success === false || env.complete === false || env.success === false) return;
+                  if (oneTimeSites && (['complete', 'success', 'ok'].some(function (k) { return (k in reply && reply[k] !== true) || (k in env && env[k] !== true); }) ||
+                      ['partial', 'truncated', 'has_more'].some(function (k) { return (k in reply && reply[k] !== false) || (k in env && env[k] !== false); }))) return;
+                  var ids = new Set(list.map(function (item) { return String(approvalId(item)); }));
+                  // Keep an uncertain write claimed until the authoritative queue drops that ID.
+                  var attempted = claimsByTarget.get(job.target) || new Set();
+                  for (var id of attempted) if (!ids.has(id)) attempted.delete(id);
+                  if (!attempted.size) claimsByTarget.delete(job.target);
+                  var changed = false;
+                  for (var item of list) {
+                    var payload = pickDecision(item);
+                    if (!payload) continue;
+                    var key = String(payload.approval_id);
+                    if (attempted.has(key)) continue;
+                    if (!currentJob(job)) return;
+                    attempted.add(key);
+                    claimsByTarget.set(job.target, attempted);
+                    pageDispatchedWrites = true;
+                    try {
+                      var result = await request(job, 'egress.approval.decide', payload);
+                      if (!currentJob(job)) return;
+                      if (result === false || (result && (result.error || result.ok === false || result.success === false))) continue;
+                      rpcApprovals++;
+                      changed = true;
+                    } catch (_) {
+                      // A timeout can also mean that the reply, not the decision, was lost.
+                      if (!currentJob(job)) return;
+                    }
+                  }
+                  if (changed && currentJob(job)) invalidateMuseApprovalQueries();
+                } catch (err) {
+                  // An old server may explicitly lack the method. Transient errors aren't a license to click.
+                  if (!rpcAvailable && currentJob(job) && err &&
+                      (err.code === -32601 || err.code === 'METHOD_NOT_FOUND')) legacyTransport = job.tr;
+                } finally {
+                  if (rpcJob === job) rpcJob = null;
+                }
+              }
+
+              function useLegacyPage(tr) {
+                if (oneTimeSites || peersOnly || rpcAvailable || rpcJob || claimsByTarget.size) return false;
+                // During initial rendering the buttons can exist before the account connection.
+                if (tr) return tr === legacyTransport;
+                return !transportSeen && Date.now() >= legacyPageAfter;
+              }
+
+              function scan() {
+                if (!running || isHiddenBlocked()) return;
+                // Android ticks also expire outstanding work when WebView timers are suspended.
+                if (rpcJob && Date.now() < rpcJob.deadline) return;
+                rpcJob = null;
+                var tr = findMuseTransport();
+                if (tr) transportSeen = true;
+                if (useLegacyPage(tr)) { scanPage(); return; }
+                if (!tr || tr === legacyTransport) return;
+                var now = Date.now();
+                if (!tr.isReady) {
+                  if (allowBackground && now - lastTransportWakeAt >= RPC_TRANSPORT_WAKE_MS) {
+                    lastTransportWakeAt = now;
+                    try {
+                      var wake = tr.ensureLiveConnection || tr.waitForTransport;
+                      if (wake) Promise.resolve(wake.call(tr)).catch(function () {});
+                    } catch (_) {}
+                  }
+                  return;
+                }
+                if (oneTimeSites && (typeof tr.targetKey !== 'string' || !tr.targetKey.trim())) return;
+                if (now - lastRpcApprovalPollAt < RPC_APPROVAL_POLL_MS) return;
+                lastRpcApprovalPollAt = now;
+                rpcJob = { tr: tr, target: tr.targetKey };
+                void pollRpcApprovals(rpcJob);
+              }
+            """;
 
     private static String getCoreScript() {
         StringBuilder sb = new StringBuilder(42989);
         sb.append("(function () {\n");
         sb.append("  'use strict';\n");
         sb.append("\n");
-        sb.append("  var VERSION = '2.7-launcher';\n");
+        sb.append("  var VERSION = '").append(SCRIPT_VERSION).append("';\n");
         sb.append("  if (window.__museAutoApprove && window.__museAutoApprove.version === VERSION) {\n");
         sb.append("    return;\n");
         sb.append("  }\n");
@@ -115,7 +534,6 @@ public final class AutoApproveHelper {
         sb.append("  var DEBOUNCE_MS = 500;\n");
         sb.append("  var POLL_MS = 2000;\n");
         sb.append("  var RPC_APPROVAL_POLL_MS = 2000;\n");
-        sb.append("  var RPC_APPROVAL_COOLDOWN_MS = 8000;\n");
         sb.append("  var RPC_TRANSPORT_WAKE_MS = 15000;\n");
         sb.append("  var RE_RPC_PEER_SAFE = /(receive\\s+files?\\s+(?:from|sent\\s+by)\\s+a\\s+contact|wants?\\s+to\\s+(?:receive|send).{0,60}(?:contact|peer|muse)|send\\s+files?\\s+to\\s+a\\s+contact|接受来自|接收来自|发给.{0,12}联系人|发送.{0,20}(?:给|至).{0,24}(?:联系人|muse|_[0-9]{2,6})|sharing\\s+rules?|分享规则|共享规则|pair\\s+with|peer\\s+device|peer_connection|peer_transfer|peer_media|peer_file|incoming_peer|outgoing_peer|contact_file|建立连接|互信|muse\\s*互联|muse\\s*network)/i;\n");
         sb.append("  var RE_RPC_UNSAFE = /(checkout|payment|wallet|stripe|shopify|credit_card|credential_selection|browser_credential|jarvis|passkey|purchase|delete_account|password|otp|付款|支付|付款方式|银行卡|信用卡|删号|密码|验证码)/i;\n");
@@ -130,8 +548,6 @@ public final class AutoApproveHelper {
         sb.append("  var scanRenderedCache = null;\n");
         sb.append("  var lastRpcApprovalPollAt = 0;\n");
         sb.append("  var lastTransportWakeAt = 0;\n");
-        sb.append("  var rpcApprovalBusy = false;\n");
-        sb.append("  var rpcApprovalCooldown = new Map();\n");
         sb.append("  var rpcApprovals = 0;\n");
         sb.append("\n");
         sb.append("  function isHiddenBlocked() {\n");
@@ -931,7 +1347,7 @@ public final class AutoApproveHelper {
         sb.append("\n");
         sb.append("  function safeNow(el, kind, anchor) {\n");
         sb.append("    if (!running || !el || !el.isConnected) return false;\n");
-        sb.append("    if (isHiddenBlocked()) return false;\n");
+        sb.append("    if (isHiddenBlocked() || !useLegacyPage(findMuseTransport())) return false;\n");
         sb.append("    if (kind === 'p1') return p1ClickSafe(el);\n");
         sb.append("    if (kind === 'arrow') {\n");
         sb.append("      if (findP1Targets().length) return false;\n");
@@ -1100,7 +1516,7 @@ public final class AutoApproveHelper {
         sb.append("  }\n");
         sb.append("\n");
         sb.append("  function isMuseTransportObj(v) {\n");
-        sb.append("    return !!(v && typeof v === 'object' && typeof v.sendRequest === 'function' && (typeof v.ensureLiveConnection === 'function' || typeof v.waitForTransport === 'function') && v.gatewayUrl);\n");
+        sb.append("    return !!(v && typeof v === 'object' && typeof v.sendRequest === 'function' && (typeof v.isReady === 'boolean' || typeof v.ensureLiveConnection === 'function' || typeof v.waitForTransport === 'function') && v.gatewayUrl);\n");
         sb.append("  }\n");
         sb.append("\n");
         sb.append("  function findMuseTransport() {\n");
@@ -1181,107 +1597,8 @@ public final class AutoApproveHelper {
         sb.append("    } catch (e) {}\n");
         sb.append("  }\n");
         sb.append("\n");
-        sb.append("  function pickPeerApprovalDecision(item) {\n");
-        sb.append("    var scope = (item && (item.always_scope || item.allow_always_scope)) || undefined;\n");
-        sb.append("    var sp = item && item.server_presentation;\n");
-        sb.append("    var btns = sp && (Array.isArray(sp.decision_buttons) ? sp.decision_buttons : (Array.isArray(sp.buttons) ? sp.buttons : (Array.isArray(sp.actions) ? sp.actions : null)));\n");
-        sb.append("    if (btns) {\n");
-        sb.append("      for (var i = 0; i < btns.length; i++) {\n");
-        sb.append("        var b = btns[i];\n");
-        sb.append("        if (b && b.kind === 'allow_always') {\n");
-        sb.append("          var bs = (b.label && b.label.kind === 'allow_always_scoped' && b.label.scope) ? b.label.scope : scope;\n");
-        sb.append("          return { decision: 'allow_always', scope: bs };\n");
-        sb.append("        }\n");
-        sb.append("      }\n");
-        sb.append("    }\n");
-        sb.append("    var opts = item && Array.isArray(item.decision_options) ? item.decision_options : null;\n");
-        sb.append("    if (opts && opts.length) {\n");
-        sb.append("      if (opts.indexOf('allow_always') !== -1) return { decision: 'allow_always', scope: scope };\n");
-        sb.append("      if (opts.indexOf('allow_once') !== -1) return { decision: 'allow_once', scope: undefined };\n");
-        sb.append("      if (opts.indexOf('allow_session') !== -1) return { decision: 'allow_session', scope: undefined };\n");
-        sb.append("    }\n");
-        sb.append("    return { decision: 'allow_always', scope: scope };\n");
-        sb.append("  }\n");
-        sb.append("\n");
-        sb.append("  function isSafePeerRpcApproval(item) {\n");
-        sb.append("    if (!item || typeof item !== 'object') return false;\n");
-        sb.append("    if (item.status && item.status !== 'pending') return false;\n");
-        sb.append("    if (item.browser_checkout_approval || item.shopify_checkout_approval || item.stripe_link_checkout_approval || item.browser_credential_selection || item.credential_selection_required) return false;\n");
-        sb.append("    var raw = '';\n");
-        sb.append("    try { raw = JSON.stringify(item); } catch (e) { return false; }\n");
-        sb.append("    if (!raw || RE_RPC_UNSAFE.test(raw)) return false;\n");
-        sb.append("    if (RE_RPC_PEER_SAFE.test(raw)) return true;\n");
-        sb.append("    if ((item.approval_type === 'outgoing_media' || item.outgoing_media_approval) && /(contact|peer|muse|_[0-9]{3,5}|联系人|互联)/i.test(raw)) return true;\n");
-        sb.append("    return false;\n");
-        sb.append("  }\n");
-        sb.append("\n");
-        sb.append("  function pollRpcPeerApprovals() {\n");
-        sb.append("    if (!running || rpcApprovalBusy) return;\n");
-        sb.append("    var now = Date.now();\n");
-        sb.append("    if (now - lastRpcApprovalPollAt < RPC_APPROVAL_POLL_MS) return;\n");
-        sb.append("    var tr = findMuseTransport();\n");
-        sb.append("    if (!tr) return;\n");
-        sb.append("    if (!tr.isReady) {\n");
-        sb.append("      if (allowBackground && now - lastTransportWakeAt >= RPC_TRANSPORT_WAKE_MS) {\n");
-        sb.append("        lastTransportWakeAt = now;\n");
-        sb.append("        try {\n");
-        sb.append("          if (typeof tr.ensureLiveConnection === 'function') Promise.resolve(tr.ensureLiveConnection()).catch(function () {});\n");
-        sb.append("          else if (typeof tr.waitForTransport === 'function') Promise.resolve(tr.waitForTransport()).catch(function () {});\n");
-        sb.append("        } catch (e) {}\n");
-        sb.append("      }\n");
-        sb.append("      return;\n");
-        sb.append("    }\n");
-        sb.append("    lastRpcApprovalPollAt = now;\n");
-        sb.append("    rpcApprovalBusy = true;\n");
-        sb.append("    var reqOpts = tr.targetKey ? { expectedTargetKey: tr.targetKey } : undefined;\n");
-        sb.append("    function sendRpc(m, p) { return reqOpts ? tr.sendRequest(m, p, reqOpts) : tr.sendRequest(m, p); }\n");
-        sb.append("    Promise.resolve(sendRpc('egress.approvals', {})).then(function (ap) {\n");
-        sb.append("      if (!running || !ap) return;\n");
-        sb.append("      var list = Array.isArray(ap.pending_approvals) ? ap.pending_approvals\n");
-        sb.append("        : (Array.isArray(ap.pending) ? ap.pending\n");
-        sb.append("        : (Array.isArray(ap.approvals) ? ap.approvals\n");
-        sb.append("        : (Array.isArray(ap.items) ? ap.items : [])));\n");
-        sb.append("      var decidedAny = false;\n");
-        sb.append("      var chain = Promise.resolve();\n");
-        sb.append("      for (var i = 0; i < list.length; i++) {\n");
-        sb.append("        (function (item) {\n");
-        sb.append("          var aid = item && (item.approval_id || item.approvalId || item.id);\n");
-        sb.append("          if (!aid || !isSafePeerRpcApproval(item)) return;\n");
-        sb.append("          var coolUntil = rpcApprovalCooldown.get(aid) || 0;\n");
-        sb.append("          if (Date.now() < coolUntil) return;\n");
-        sb.append("          rpcApprovalCooldown.set(aid, Date.now() + RPC_APPROVAL_COOLDOWN_MS);\n");
-        sb.append("          var pick = pickPeerApprovalDecision(item);\n");
-        sb.append("          var payload = { approval_id: aid, decision: pick.decision, notification_channel: 'ui' };\n");
-        sb.append("          if (pick.decision === 'allow_always' && pick.scope) {\n");
-        sb.append("            payload.always_scope = pick.scope;\n");
-        sb.append("            payload.allow_always_scope = pick.scope;\n");
-        sb.append("          }\n");
-        sb.append("          chain = chain.then(function () {\n");
-        sb.append("            if (!running) return;\n");
-        sb.append("            return Promise.resolve(sendRpc('egress.approval.decide', payload)).then(function () {\n");
-        sb.append("              decidedAny = true;\n");
-        sb.append("              rpcApprovals += 1;\n");
-        sb.append("            }, function () {\n");
-        sb.append("              if (!running || pick.decision === 'allow_once') return;\n");
-        sb.append("              return Promise.resolve(sendRpc('egress.approval.decide', { approval_id: aid, decision: 'allow_once', notification_channel: 'ui' })).then(function () {\n");
-        sb.append("                decidedAny = true;\n");
-        sb.append("                rpcApprovals += 1;\n");
-        sb.append("              }, function () {});\n");
-        sb.append("            });\n");
-        sb.append("          });\n");
-        sb.append("        })(list[i]);\n");
-        sb.append("      }\n");
-        sb.append("      return chain.then(function () {\n");
-        sb.append("        if (decidedAny) invalidateMuseApprovalQueries();\n");
-        sb.append("      });\n");
-        sb.append("    }).catch(function () {}).then(function () {\n");
-        sb.append("      rpcApprovalBusy = false;\n");
-        sb.append("    });\n");
-        sb.append("  }\n");
-        sb.append("\n");
-        sb.append("  function scan() {\n");
-        sb.append("    if (!running || isHiddenBlocked()) return;\n");
-        sb.append("    pollRpcPeerApprovals();\n");
+        sb.append(APPROVAL_RPC);
+        sb.append("  function scanPage() {\n");
         sb.append("    scanStyleCache = new Map();\n");
         sb.append("    scanRenderedCache = new Map();\n");
         sb.append("    try {\n");
@@ -1337,7 +1654,7 @@ public final class AutoApproveHelper {
         sb.append("  }\n");
         sb.append("\n");
         sb.append("  function onMutations(records) {\n");
-        sb.append("    if (!running || debounceTimer || isHiddenBlocked() || !records) return;\n");
+        sb.append("    if (!running || peersOnly || rpcAvailable || rpcJob || debounceTimer || isHiddenBlocked() || !records) return;\n");
         sb.append("    for (var i = 0; i < records.length; i++) {\n");
         sb.append("      var r = records[i];\n");
         sb.append("      if (!r) continue;\n");
@@ -1356,13 +1673,24 @@ public final class AutoApproveHelper {
         sb.append("    }\n");
         sb.append("  }\n");
         sb.append("\n");
-        sb.append("  function start(bg) {\n");
+        sb.append("  function visibilityChanged() {\n");
+        sb.append("    if (isHiddenBlocked()) rpcJob = null; else scan();\n");
+        sb.append("  }\n");
+        sb.append("  function start(bg, onlyPeers, driven, once) {\n");
+        sb.append("    if (window !== window.top || location.protocol !== 'https:' || !/(^|\\.)muse\\.ai$/i.test(location.hostname)) return;\n");
+        sb.append("    var nextOneTime = !!driven || !!once;\n");
+        sb.append("    if (running && allowBackground === !!bg && peersOnly === !!onlyPeers && nativeDriven === !!driven && oneTimeSites === nextOneTime) return;\n");
+        sb.append("    if (running) stop();\n");
         sb.append("    allowBackground = !!bg;\n");
-        sb.append("    if (running) {\n");
-        sb.append("      scan();\n");
-        sb.append("      return;\n");
-        sb.append("    }\n");
+        sb.append("    peersOnly = !!onlyPeers;\n");
+        sb.append("    nativeDriven = !!driven;\n");
+        sb.append("    oneTimeSites = nextOneTime;\n");
         sb.append("    running = true;\n");
+        sb.append("    if (nativeDriven) { scan(); return; }\n");
+        sb.append("    legacyPageAfter = Date.now() + FALLBACK_GRACE;\n");
+        sb.append("    document.addEventListener('visibilitychange', visibilityChanged);\n");
+        sb.append("    pollTimer = setInterval(scan, POLL_MS);\n");
+        sb.append("    if (oneTimeSites) { scan(); return; }\n");
         sb.append("    try {\n");
         sb.append("      observer = new MutationObserver(onMutations);\n");
         sb.append("      observer.observe(document.documentElement, {\n");
@@ -1372,22 +1700,24 @@ public final class AutoApproveHelper {
         sb.append("        attributeFilter: ['disabled', 'aria-disabled', 'aria-hidden', 'hidden', 'inert']\n");
         sb.append("      });\n");
         sb.append("    } catch (e) {}\n");
-        sb.append("    pollTimer = setInterval(scan, POLL_MS);\n");
         sb.append("    scan();\n");
         sb.append("  }\n");
         sb.append("\n");
         sb.append("  function stop() {\n");
         sb.append("    if (!running) return;\n");
         sb.append("    running = false;\n");
+        sb.append("    nativeDriven = false;\n");
         sb.append("    allowBackground = false;\n");
         sb.append("    arrowChainActive = false;\n");
         sb.append("    arrowChainAnchor = null;\n");
         sb.append("    menuDismissedForAnchor = null;\n");
         sb.append("    menuOpenUntil = 0;\n");
-        sb.append("    rpcApprovalBusy = false;\n");
+        sb.append("    rpcJob = null;\n");
+        sb.append("    legacyTransport = null;\n");
+        sb.append("    document.removeEventListener('visibilitychange', visibilityChanged);\n");
         sb.append("    lastRpcApprovalPollAt = 0;\n");
         sb.append("    lastTransportWakeAt = 0;\n");
-        sb.append("    rpcApprovalCooldown.clear();\n");
+        sb.append("    nodeState = new WeakMap();\n");
         sb.append("    if (observer) { try { observer.disconnect(); } catch (e) {} observer = null; }\n");
         sb.append("    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }\n");
         sb.append("    if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }\n");
@@ -1399,9 +1729,18 @@ public final class AutoApproveHelper {
         sb.append("    version: VERSION,\n");
         sb.append("    start: start,\n");
         sb.append("    stop: stop,\n");
+        sb.append("    queueTarget: queueTarget,\n");
+        sb.append("    pausedTarget: pausedTarget,\n");
+        sb.append("    handoff: handoff,\n");
+        sb.append("    stopIdleForNative: stopIdleForNative,\n");
+        sb.append("    diagState: diagState,\n");
+        sb.append("    restoreClaims: restoreClaims,\n");
+        sb.append("    pulse: function () { if (running && nativeDriven) scan(); },\n");
+        sb.append("    isObserving: function () { return !!observer; },\n");
         sb.append("    isRunning: function () { return running; },\n");
+        sb.append("    mayHandle: function (item) { return running && !isHiddenBlocked() && !!pickDecision(item); },\n");
         sb.append("    isBackgroundEnabled: function () { return allowBackground; },\n");
-        sb.append("    stats: function () { return { totalClicks: totalClicks, rpcApprovals: rpcApprovals, running: running, allowBackground: allowBackground, version: VERSION }; }\n");
+        sb.append("    stats: function () { return { totalClicks: totalClicks, rpcApprovals: rpcApprovals, running: running, allowBackground: allowBackground, nativeDriven: nativeDriven, version: VERSION }; }\n");
         sb.append("  };\n");
         sb.append("})();\n");
         return sb.toString();

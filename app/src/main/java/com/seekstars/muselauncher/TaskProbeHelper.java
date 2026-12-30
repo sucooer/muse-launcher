@@ -1,7 +1,7 @@
 package com.seekstars.muselauncher;
 
 /**
- * Muse 任务状态轻探针脚本生成器（默认关闭，仅在用户于全局设置启用主任务面板后注入）。
+ * Muse 任务状态轻探针脚本生成器。面板、历史或通知任一开启时监听。
  * 闲置零轮询，发起任务或元素插入审批弹窗/卡片时才开启监听；无拷贝流跟踪与 EventSource.close() 防泄漏。
  */
 public final class TaskProbeHelper {

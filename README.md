@@ -46,7 +46,7 @@ Muse Launcher 用 AndroidX WebView 的 **Multi-Profile** 能力，给每个账�
 | 🛠️ 代理中继与额度看板（v1.7.1） | 内置本地代理转发层（原生支持**带账密 SOCKS5 / HTTP / HTTPS**、断网/切 VPN 自动重连与 407 失效代理精准诊断/一键直连）、抽屉展开态**周额进度条 + 刷新日期 + 剩余词元（xxxB）**、**休眠组**（移入即离线并隐藏防误触，完整保留登录态，点「启用」一键恢复上线）、Muse 角色头像/名称手动一键同步、全屏返回键优先网页后退、鸿蒙 6 / 旧版 WebView 兼容模式 |
 | 🧩 扩展插件市场（v1.7.0） | 主程序保持零内置游戏，支持接入官方 [muse-launcher-plugins](https://github.com/seekstars306/muse-launcher-plugins) 在线商店与本地 `.zip` 导入；16:9 实机封面图、PC / 手机平台兼容性徽标与筛选、本地离线缩略图缓存，以及隔离沙箱 Bridge v1（Muse 燃料桥接 + 本地存储 + 语音识别） |
 | 🔗 合并会话 / 联合工作组（v1.6.0 · 初步测试） | 将多个隔离账号合并为一个统一工作组：**周额最优先自动无感切号**（全员周额耗尽前绝不偷偷扣余额，全耗尽后弹窗确认再切余额模式）、**跨号图文 / 250MB 视频流式无缝续聊**（双缓冲切换 + 原生风格上下文缝合 + 临时媒体阅后即焚）、**统一原生对话列表**（支持新旁聊/已有旁聊直接打开、成员变动导致失效会话可见并可一键恢复）、**与普通账号齐平的完整配置**（头像/名称/代理/标签/桌面快捷方式）与极简零滑动顶栏。*该功能经初步测试，使用中如有问题欢迎通过 Issue 反馈。* |
-| 🔐 多账号完全隔离 | 每账号独立 WebView Profile，Cookie / 存储 / 登录态互不相通 |
+| 🔐 多账号完全隔离 | 优先使用系统原生多 Profile 隔离（秒切不重载、支持并发后台）；不支持多 Profile 的系统（如鸿蒙卓易通或旧版 WebView）自动启用进程级独立目录隔离，防止串号与联动退登；另在全局设置提供手动「强隔离模式」用于排查特定机型的切号登录报错 |
 | ↕️ 账号拖动排序（v1.6.0） | 抽屉长按拖动排序，同时支持菜单「调整位置」（上移 / 下移 / 置顶 / 置底），顺序持久保存（感谢 [@does00](https://github.com/does00)） |
 | 🌍 多语言支持（v1.5.1） | 全局设置支持切换 **跟随系统 / 简体中文 / English**，原生界面与 WebView 语言同步生效 |
 | 🌐 每账号独立代理 | 支持 `http` / `https` / `socks5`（可带认证）、`vless` / `vmess`（凭据以 Android Keystore AES/GCM 加密落盘）；本应用模式下账号代理优先于全局代理，切换账号即时生效 |
@@ -64,9 +64,13 @@ Muse Launcher 用 AndroidX WebView 的 **Multi-Profile** 能力，给每个账�
 | ⬇️ 媒体下载与自定义目录 | 支持 `blob:` / `data:` / `http(s):` 流式分块下载；默认自动归档到相册（`Pictures/Muse`、`Movies/Muse`）或 `Download/Muse`，支持自定义下载目录、实时进度/取消悬浮卡及长按图片保存 |
 | 🔄 应用内一键在线更新 | 直接对接 GitHub Releases（自动复用账号代理），24 小时静默检查或手动检查，支持应用内流式下载、`.sha256` 完整性校验与自动拉起安装 |
 | ⚙️ 统一全局设置 | 集中管理外观主题、界面语言、自动审批分级、主任务面板、默认下载目录与版本更新，精简抽屉底部功能区布局 |
-| 🤖 4 档自动审批助手 | 默认关闭，支持 L0–L3 分级控制（含切号同步与全后台保活），优先永久允许，兼容动作动词权限卡与历史记录隔离 |
-| 📋 跨账号主任务面板 | 全局设置内可选开启（默认关闭），实时汇总各账号待审核 / 进行中 / 已完成对话，点击直达对应会话并自动移除 |
-| ⚡ 低资源占用 | 按设备内存动态控制 WebView 上限（2–3 个）、后台延迟 3 分钟自动回收非当前账号、空闲暂停 JS 定时器（保护语音通话与下载）、任务探针闲置零轮询、R8 精简至 ~1.9 MB |
+| 🤖 4 档自动审批助手 | 默认关闭。L1 仅当前页，L2 在前台检查已加载账号，L3 内置 Muse 原生加密协议引擎（Noise-XX + Protobuf），由前台服务独立调度，页面关闭或回收后也可继续处理普通网站单次访问审批（支持每账号独立代理）；不支持原生通道时自动回退网页兼容，不点击页面按钮。详见[原生与独立审批说明](docs/approval-gateway.md)。已授权的互联组独立生效。 |
+| 📋 跨账号主任务面板 | 面板入口、历史保存和系统通知独立设置。确认打开对应会话后标为已读，不自动删除；暂停保存期间的任务不会在恢复时补存。 |
+| 账号概览与工作台 | 按重置时间、登录状态等筛选缓存信息，不唤醒休眠账号。可收藏回复、搜索和归档本地副本，勾选记忆卡并预览模板。 |
+| 双号对比与复核 | 内置纯文字双号对比，支持选段后交给第二个账号复核、单独重试、取消及导出 Markdown。 |
+| 快捷提问 | 系统分享文字后可选账号、编辑并通过旁聊发送。分享单张 JPG、PNG、GIF 或 WebP（最多 8 MiB）时先预览，确认后填入目标网页草稿，由用户核对发送。附件失败不会改发纯文字。 |
+| 离线项目迁移 | 在共享空间导出或导入 `.musespace.zip`，预览冲突并手动选择本机账号。项目归档不用于迁移账号登录态。 |
+| ⚡ 低资源占用 | 按设备内存动态控制 WebView 上限（2–3 个）、普通后台延迟 3 分钟回收非当前账号（L3 仅回收已验证原生通道且无任务或其他依赖的闲置页）、空闲暂停 JS 定时器（保护语音通话与下载）、任务探针闲置零轮询、R8 精简构建 |
 | 📎 附件上传与空间支持 | 附件上传支持多选与 `ClipData` 解析、拍照临时文件自动清理，完整支持空间 iframe |
 | 🕵️ UA 伪装 | 去除 WebView 标识，避免 muse.ai 误判为移动端而跳转应用商店 |
 | 🧰 adb 自动化接口 | 提供一组 `am start` 参数，方便脚本批量管理账号 / 配置代理 |
@@ -131,6 +135,52 @@ adb shell am start -n io.muselauncher.plus/com.seekstars.muselauncher.MainActivi
 ./gradlew assembleDebug
 ```
 
+#### 离线项目迁移回归
+
+需要相邻的 `muse-launcher-windows` 源码、已缓存的 Gradle 依赖和 .NET 8 SDK。可选的 Swift 路径需安装 Swift 5.10+，Linux 还需 zlib 开发头文件。测试在临时目录内创建项目，不读取本机账号。
+
+```bash
+scripts/check-workspace-interop.sh
+IOS_ROOT=../muse-launcher-ios scripts/check-workspace-interop.sh
+```
+
+脚本逐字节比较笔记、二进制附件和节点输出，检查绑定账号、引用重建、旧租约清除及重复导入跳过。设置 `IOS_ROOT` 时同时验证 Android 经 Swift 到 Windows，以及反向迁移。
+
+#### 账号隔离引擎与「强隔离模式」说明
+
+可在「全局设置 → 账号隔离引擎」查看当前隔离模式与 WebView 内核信息：
+
+- **普通安卓设备（支持多 Profile 隔离，推荐默认关闭强隔离）**：默认使用系统原生 `Multi-Profile` 隔离，账号秒切不重载，完整支持多账号后台并发、联合工作组与 L2/L3 后台审批。**正常使用无需开启「强隔离模式」**。
+- **鸿蒙卓易通 / 旧版系统 WebView（不支持多 Profile）**：启动器会自动检测并启用**进程级独立目录隔离**，为每个账号分配独立数据目录，避免多账号共用默认目录导致串号或退出联动掉线，**无需手动开启强隔离**。
+- **何时手动开启「强隔离模式」**：仅在支持多 Profile 的设备上，若遇到切号后反复出现登录验证异常（如 `Confirmation Failed`、凭据或缓存冲突）时，可手动开启「强隔离模式」强制按账号目录隔离作为排查与兜底方案。
+- **强隔离模式注意事项**：
+  1. 切换账号时会重启隔离进程并重新加载页面，速度慢于多 Profile 秒切；
+  2. 后台自动审批（L2/L3）在独立目录模式下仅覆盖当前活动账号；
+  3. 独立目录模式与多 Profile 模式的数据目录相互独立，切换引擎不会自动迁移登录态（关闭强隔离切回多 Profile 后，原有的多 Profile 登录态仍在）。
+
+#### L3 后台审批
+
+在「全局设置 → 自动审批助手」选择 L3 并确认。L3 只对明确提供「允许一次」的普通网站访问提交单次决定；需要输入、支付、结账、凭据、命令或无法识别的请求请手动处理。已授权的 Muse 互联组沿用独立策略。
+
+- **默认安装包（内置 Muse 原生协议）**：已登录的普通 Muse 账号可直接通过本机加密通道（HTTPS 引导 + WebSocket `/v1/noise` Noise-XX + Protobuf Sentinel RPC）在后台轮询并审批，不点击页面按钮。支持当前页原子交接、回收非当前页后继续运行、零 WebView 冷启动多账号并发，以及每账号独立代理（经本地中继转发，不绕过代理直连）。普通关闭主界面后，只要前台服务存活且会话有效，原生账号仍可继续运行；不支持原生通道（如 CVM）或用户手动关闭单账号原生开关时，自动使用已加载页面的网页兼容模式。详见[原生协议架构、故障恢复与验收](docs/approval-gateway.md)。
+- **可选自定义适配服务**：若在构建时额外配置 `-PMUSE_APPROVAL_BASE_URL` 与 `-PMUSE_APPROVAL_CLIENT_ID`，也可为指定账号走设备码 OAuth + HTTPS 网关适配器；未配置时默认全部走上述内置 Muse 原生协议。
+- **保护现有功能**：语音通话、录音、互联和文件传输需要的页面保留网页路径，禁止回收。代理账号不自动改为直连，休眠账号不参与调度。
+- **停止和恢复**：原生通道检测到登录真正失效时暂停该账号，网页重新登录后自动恢复，也可在设置中点「恢复当前账号的网页审批」或按账号取消勾选「为当前账号启用原生协议审批（关闭或回收页面后继续运行）」。从最近任务划掉应用、强行停止或进程终止后不保证继续。点服务通知中的「关闭自动审批」可降回 L0，也可在全局设置关闭。
+
+熄屏后审批暂停时，可在「全局设置 → 自动审批助手 → L3」下点「打开省电设置」。在本应用的「应用信息」中，小米、Redmi、POCO 可选「省电策略 → 无限制」，其他安卓机型可在「电池」中查看「允许后台使用」或「不受限制」。调整可能增加耗电，属于可选操作，不需要授予「后台弹出界面」权限。关闭 L3 不会改回系统的省电设置。
+
+#### L3 离线验收（仅开发测试）
+
+普通用户不需要 QA 包。以下脚本仅适用于已解锁、无账号的专用测试设备，使用独立包名 `com.seekstars.muselauncher.qa`，不替换正式版。脚本只操作指定序列号，会安装 QA 主包与测试包、授予 QA 通知权限，在测试期间熄屏，结束时唤醒屏幕，不会自动解锁。
+
+```bash
+./gradlew -PtestBuildType=qa assembleQa assembleQaAndroidTest
+scripts/check-background-approval.sh SERIAL --screen-off-seconds 210
+```
+
+- **离线与本地回环**：JVM 单元测试（`NoiseXXCryptoTest`、`MuseNoiseProtobufTest`、`MuseGatewayClientIntegrationTest`）与 Android 仪器测试（`MuseNativeApprovalRuntimeTest`、`BackgroundApprovalRuntimeTest`、`ActiveWebViewProtectionTest`）分别验证 X25519 / Noise-XX 向量、Protobuf 分片、本地回环 HTTPS+WSS+代理引导、WebView 回收与界面销毁后持续审批、零页面多账号并发以及语音/互联/下载保护。
+- **真实联调与真机熄屏另测**：上述本地回环与模拟器测试不能替代真实 `muse.ai` 线上服务端及实体手机长时间熄屏测试。请按[真实账号验收步骤](docs/approval-gateway.md#真实账号验收)在真机上核对真实账号的审批结果与任务推进。
+
 ### 🔒 隐私与免责声明
 
 - 应用**不包含任何统计、上报或第三方 SDK**（仅 AndroidX WebKit / AppCompat 与 AndroidSVG）；
@@ -155,7 +205,7 @@ adb shell am start -n io.muselauncher.plus/com.seekstars.muselauncher.MainActivi
 | 🛠️ Proxy Relay & Quota Bars (v1.7.1) | Built-in local proxy relay (native **authenticated SOCKS5 / HTTP / HTTPS**, auto-recovery on network/VPN switch, 407 proxy diagnosis & one-tap clear-to-direct), expanded drawer **weekly quota progress bars + refresh date + remaining tokens (`xxxB`)**, **Hibernated Group** (goes offline while keeping login state intact, restores on explicit Wake), manual Muse character avatar/name sync, smarter fullscreen Back key priority, and HarmonyOS / WebView <115 compatibility mode |
 | 🧩 Plugin Market & Sandbox (v1.7.0) | Zero bundled games inside the APK — install on-demand from the official [muse-launcher-plugins](https://github.com/seekstars306/muse-launcher-plugins) catalog or local `.zip` packages, with 16:9 cover thumbnails, PC/Mobile compatibility badges & filters, offline thumbnail cache, and isolated Bridge v1 sandbox (Muse fuel + local storage + voice) |
 | 🔗 Merged Sessions / Workgroup (v1.6.0 · Beta) | Merge multiple isolated accounts into one unified workspace: **weekly-quota-first silent auto-handoff** (never silently spends paid balance while any member has weekly quota; prompts once before using balance only when all weekly quotas are exhausted), **cross-account image & 250 MB streamed video continuation** with native-style context stitching and ephemeral media cleanup, **unified native conversation list** (works in new and existing side chats, surfaces unavailable threads after member changes with one-tap recovery), full config parity (avatar, name, proxy, tags, shortcuts), and a minimal zero-scroll top bar. *Preliminarily tested — please report any issues via GitHub Issues.* |
-| 🔐 True Account Isolation | Dedicated AndroidX WebView `Profile` per account — cookies, storage, and login sessions never mix |
+| 🔐 True Account Isolation | Uses native AndroidX WebView `Multi-Profile` by default (instant switching & multi-account background support); automatically falls back to per-account process directory isolation on environments without `Multi-Profile` (such as HarmonyOS/DroiTong or older WebView); includes a manual **Strong Isolation Mode** toggle in Global Settings for troubleshooting switch-back login errors |
 | ↕️ Account Drag-Reorder (v1.6.0) | Long-press to drag-reorder accounts in the drawer or use the overflow **Reorder** menu (Up / Down / Top / Bottom), persisted across restarts (thanks [@does00](https://github.com/does00)) |
 | 🌍 Multi-Language Support (v1.5.1) | Switch between **System / 简体中文 / English** in Global Settings; syncs with both native UI and WebView |
 | 🌐 Per-Account Proxy | Supports `http` / `https` / `socks5` (auth supported) and `vless` / `vmess` (credentials encrypted at rest via Android Keystore AES/GCM); in this-app mode an account proxy takes priority over the global proxy, while whole-phone VPN uses the global proxy only |
@@ -165,8 +215,13 @@ adb shell am start -n io.muselauncher.plus/com.seekstars.muselauncher.MainActivi
 | 🖼️ Custom Avatars & Home Shortcuts | 1–2 chars / Emoji or PNG / JPG / WebP / SVG avatars; pin direct-to-fullscreen home screen shortcuts per account |
 | 🌗 Dark / Light Theme Sync | One-tap toggle synced in real time with `muse.ai` web pages |
 | ⚙️ Unified Global Settings | Centralized settings for theme, language, 4-level Auto-Approve Assistant (L0–L3), optional cross-account Task Board, download folder, and in-app GitHub Releases updater |
+| Auto-Approve Assistant | Off by default. L3 runs a foreground service with a built-in Muse native encrypted protocol client (`Noise_XX_25519_AESGCM_SHA256` + Protobuf Sentinel RPC) so signed-in accounts can keep approving eligible one-time site access even when pages are evicted or closed (including per-account proxies), without clicking buttons. Unsupported VMs (e.g. CVM) fall back to web compatibility mode. Authorized Muse Network groups keep their separate policy. |
+| Native & independent approval | Works out of the box in default builds via the built-in Muse native protocol (plus an optional build-time HTTPS device-code gateway adapter; see [docs/approval-gateway.md](docs/approval-gateway.md)). Atomic handoff guarantees only one writer per account; voice calls, active network groups and downloads keep their WebViews. Loopback and emulator tests pass; live `muse.ai` production server and physical-device screen-off acceptance must still be verified on device. |
+| Tasks and workbench | The task panel, local history and notifications are independent. Filter cached account status, save or archive results, and preview templates with selected memory cards. |
+| Quick Ask and comparison | Send text via a side chat, or preview one shared image (up to 8 MiB) and fill a web draft for manual sending. Compare two accounts or submit selected text for a single review. |
+| Offline workspaces | Preview `.musespace.zip` conflicts and choose local accounts explicitly. This does not transfer sign-in sessions. |
 | ⬇️ Media Downloads & Floating Return | Streamed downloads (`blob:` / `data:` / `http(s):`) to Gallery or custom folder, long-press image save, and floating "Back to Muse" button on external links |
-| ⚡ Low Resource Footprint | Memory-aware WebView LRU cap, 3-minute idle eviction, JS timer pause when idle (protecting voice calls & downloads), and R8-shrunk APK (~1.9 MB) |
+| ⚡ Low Resource Footprint | Memory-aware WebView LRU cap, 3-minute background eviction (L3 only for idle pages with verified native ownership), JS timer pause when idle (protecting voice calls & downloads), and R8 shrinking |
 
 ### 📦 Installation
 
@@ -181,6 +236,14 @@ adb shell am start -n io.muselauncher.plus/com.seekstars.muselauncher.MainActivi
 1. Tap **+** in the sidebar or drawer to create a new isolated account environment and open `muse.ai`.
 2. Tap ⚙️ on any account row to configure its avatar, name, proxy (`127.0.0.1:7890`, `http://user:pass@host:port`, `socks5://...`), tags, or pin a home screen shortcut.
 3. Open **Global Settings** at the bottom of the drawer to switch **Language** (`System` / `简体中文` / `English`), toggle theme, configure Auto-Approve (L0–L3), enable Task Board, pick a download folder, or check for updates.
+
+### 🛡️ Account Isolation & Strong Isolation Mode
+
+You can inspect the active isolation engine and WebView package under **Global Settings → Account Isolation Engine**:
+
+- **Standard Android devices (`Multi-Profile` supported — keep Strong Isolation OFF)**: Default `Multi-Profile` gives the best experience with instant switching, concurrent background features, and multi-account L2/L3 approval.
+- **Devices without `Multi-Profile` (e.g., HarmonyOS/DroiTong or older system WebView)**: Automatically switches to per-account process directory isolation so sessions never bleed across accounts — no manual toggle required.
+- **When to enable Strong Isolation Mode**: Only turn it on manually if a `Multi-Profile`-capable device still encounters switch-back login errors (such as `Confirmation Failed` or cache/session conflicts). Note that Strong Isolation restarts the process on switch, limits L2/L3 background approval to the active account, and stores sessions in separate per-account directories (existing `Multi-Profile` logins remain intact if you switch back).
 
 ### 🛠️ Build from Source
 

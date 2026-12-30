@@ -1,0 +1,1205 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>双号对比与复核</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --bg: #f7f8fa;
+        --surface: #fff;
+        --text: #17191e;
+        --muted: #5f6672;
+        --quiet: #686f7d;
+        --line: #dce1e8;
+        --soft: #e9edf3;
+        --on-action: #fff;
+        --blue: #1d64cd;
+        --blue-soft: #e3eeff;
+        --green: #087368;
+        --green-soft: #d9f3ec;
+        --amber: #a7600c;
+        --red: #b62635;
+        --red-soft: #fff0f0;
+        --shadow: 0 1px 3px #15202d0d;
+      }
+      :root.dark {
+        color-scheme: dark;
+        --bg: #121419;
+        --surface: #1d1f24;
+        --text: #e9ebee;
+        --muted: #a7aeb9;
+        --quiet: #979fad;
+        --line: #353941;
+        --soft: #272a32;
+        --on-action: #101a22;
+        --blue: #84b5ff;
+        --blue-soft: #1b3153;
+        --green: #5ad1bf;
+        --green-soft: #173d3c;
+        --amber: #f8be67;
+        --red: #ff969e;
+        --red-soft: #3a1f24;
+        --shadow: none;
+      }
+      * {
+        box-sizing: border-box;
+        min-width: 0;
+      }
+      html,
+      body {
+        min-height: 100%;
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font:
+          15px/1.55 Roboto,
+          "Noto Sans SC",
+          "Noto Sans CJK SC",
+          system-ui,
+          sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+      body {
+        overflow-wrap: anywhere;
+        -webkit-tap-highlight-color: transparent;
+      }
+      button,
+      select,
+      textarea,
+      input {
+        font: inherit;
+        color: inherit;
+      }
+      button,
+      select,
+      label {
+        cursor: pointer;
+      }
+      button {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 7px;
+        min-height: 44px;
+        padding: 5px 10px;
+        border: 0;
+        border-radius: 7px;
+        background: transparent;
+        color: var(--muted);
+        font-size: 14px;
+        font-weight: 550;
+      }
+      button:not(.btn-primary, .btn-emerald):hover:not(:disabled) {
+        background: var(--soft);
+        color: var(--text);
+      }
+      button:active:not(:disabled) {
+        background: var(--line);
+      }
+      button:disabled,
+      select:disabled {
+        opacity: 0.52;
+        cursor: default;
+      }
+      button:focus-visible,
+      select:focus-visible,
+      textarea:focus-visible,
+      input:focus-visible {
+        outline: 2px solid var(--blue);
+        outline-offset: 2px;
+      }
+      button svg {
+        width: 19px;
+        height: 19px;
+        flex: none;
+        stroke: currentColor;
+        fill: none;
+        stroke-width: 1.8;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      button.icon {
+        width: 44px;
+        padding: 0;
+        flex: none;
+      }
+      #appRoot[inert] {
+        pointer-events: none;
+      }
+      .modal-backdrop:not(.hidden) ~ .toast {
+        pointer-events: none;
+      }
+      body:has(.modal-backdrop:not(.hidden)) {
+        overflow: hidden;
+      }
+      .side-body > :empty {
+        display: none;
+      }
+      .side-body {
+        display: flex;
+        flex-direction: column;
+      }
+      .app {
+        width: min(100%, 920px);
+        margin: auto;
+        padding: 12px 16px calc(28px + env(safe-area-inset-bottom));
+      }
+      .topbar {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        position: sticky;
+        top: 0;
+        z-index: 3;
+        padding: 5px 0 9px;
+        background: var(--bg);
+      }
+      .topbar-right,
+      .segmented,
+      .account-bar,
+      .acc-slot,
+      .acc-options,
+      .composer-head,
+      .composer-actions,
+      .action-group,
+      .side-title,
+      .side-head,
+      .side-toolbar,
+      .final-head,
+      .mobile-tabs,
+      .review-selector-head,
+      .focus-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .topbar-right {
+        width: 100%;
+        justify-content: space-between;
+      }
+      #btnHistory {
+        flex: none;
+        padding-inline: 4px;
+      }
+      .segmented {
+        padding: 3px;
+        border-radius: 8px;
+        background: var(--soft);
+        gap: 2px;
+      }
+      .segmented button {
+        min-height: 38px;
+        padding: 4px 12px;
+        white-space: nowrap;
+      }
+      .segmented button.active {
+        background: var(--surface);
+        color: var(--text);
+        box-shadow: var(--shadow);
+      }
+      .btn-text {
+        width: auto;
+        min-height: 40px;
+        padding: 4px 9px;
+      }
+      .banner {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-height: 40px;
+        margin: 7px 0;
+        padding: 7px 10px;
+        border-radius: 7px;
+        background: var(--surface);
+        border: 1px solid var(--line);
+        color: var(--muted);
+        font-size: 13px;
+      }
+      .banner-error {
+        color: var(--red);
+        background: var(--red-soft);
+        border-color: transparent;
+      }
+      .hidden {
+        display: none !important;
+      }
+      .account-bar {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 44px minmax(0, 1fr);
+        gap: 7px;
+        margin: 8px 0 10px;
+      }
+      .acc-slot {
+        height: 52px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--surface);
+        padding: 4px 7px;
+        gap: 7px;
+      }
+      .acc-slot:focus-within {
+        border-color: var(--blue);
+      }
+      .acc-tag {
+        flex: none;
+        display: inline-grid;
+        place-items: center;
+        min-width: 25px;
+        height: 25px;
+        padding: 0 5px;
+        border-radius: 6px;
+        background: var(--blue-soft);
+        color: var(--blue);
+        font-size: 12px;
+        font-weight: 650;
+      }
+      .tag-b {
+        background: var(--green-soft);
+        color: var(--green);
+      }
+      .acc-slot select {
+        width: 100%;
+        height: 42px;
+        border: 0;
+        background: transparent;
+        outline: none;
+        font-size: 14px;
+        text-overflow: ellipsis;
+      }
+      .acc-options {
+        grid-column: 1/-1;
+        justify-content: space-between;
+        padding: 2px 1px;
+      }
+      .checkbox-label {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        color: var(--muted);
+        font-size: 13px;
+        min-height: 40px;
+      }
+      .checkbox-label input,
+      .block-list input {
+        width: 18px;
+        height: 18px;
+        accent-color: var(--blue);
+      }
+      .composer {
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--surface);
+        box-shadow: var(--shadow);
+        overflow: hidden;
+      }
+      .composer-head {
+        min-height: 43px;
+        justify-content: space-between;
+        padding: 3px 6px;
+        border-bottom: 1px solid var(--line);
+      }
+      .preset-row {
+        display: flex;
+        width: 100%;
+        gap: 3px;
+        overflow-x: auto;
+        scrollbar-width: none;
+      }
+      .preset-row::-webkit-scrollbar {
+        display: none;
+      }
+      .chip {
+        flex: 0 0 auto;
+        min-height: 36px;
+        padding: 4px 9px;
+        border-radius: 6px;
+        font-size: 13px;
+        color: var(--muted);
+      }
+      .prompt-input,
+      .text-area {
+        display: block;
+        width: 100%;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--surface);
+        padding: 11px 12px;
+        resize: vertical;
+        line-height: 1.6;
+        font-size: 15px;
+        outline: none;
+      }
+      .prompt-input {
+        min-height: 108px;
+        max-height: 44vh;
+        border: 0;
+        border-radius: 0;
+      }
+      .prompt-input:focus,
+      .text-area:focus {
+        outline: none;
+      }
+      .composer-actions {
+        justify-content: space-between;
+        border-top: 1px solid var(--line);
+        padding: 5px;
+      }
+      .composer-actions .action-group {
+        flex: 1;
+        justify-content: flex-end;
+        gap: 5px;
+      }
+      #btnPasteDraft {
+        order: -1;
+        margin-right: auto;
+      }
+      #btnCancelAll {
+        background: var(--red-soft);
+        min-height: 46px;
+        padding: 5px 15px;
+      }
+      .btn-primary,
+      .btn-emerald {
+        min-height: 46px;
+        padding: 5px 13px;
+        background: var(--blue);
+        color: var(--on-action);
+        border-radius: 7px;
+        font-size: 14px;
+      }
+      .btn-emerald {
+        background: var(--green);
+      }
+      .btn-primary:hover:not(:disabled),
+      .btn-emerald:hover:not(:disabled) {
+        filter: brightness(0.94);
+        color: var(--on-action);
+        background: var(--blue);
+      }
+      .btn-emerald:hover:not(:disabled) {
+        background: var(--green);
+      }
+      .btn-danger {
+        color: var(--red);
+      }
+      .btn-amber {
+        color: var(--amber);
+      }
+      .review-selector {
+        margin-top: 8px;
+        padding-top: 10px;
+        border-top: 1px solid var(--line);
+      }
+      .review-selector-head .action-group,
+      .final-head .action-group {
+        flex-wrap: wrap;
+        gap: 2px;
+      }
+      .review-selector-head .btn-text,
+      .final-head .btn-text {
+        padding-inline: 7px;
+      }
+      .review-selector-head {
+        justify-content: space-between;
+        flex-wrap: wrap;
+      }
+      .side-title {
+        gap: 7px;
+        font-weight: 600;
+      }
+      .block-list {
+        display: flex;
+        flex-direction: column;
+        margin: 8px 0;
+      }
+      .block-item {
+        display: flex;
+        align-items: flex-start;
+        gap: 9px;
+        padding: 10px 7px;
+        border-bottom: 1px solid var(--line);
+        border-radius: 5px;
+        white-space: pre-wrap;
+        font-size: 14px;
+      }
+      .block-item input {
+        flex: none;
+        margin-top: 2px;
+      }
+      .block-item.selected {
+        background: color-mix(in srgb, var(--green-soft), transparent 52%);
+      }
+      #customExcerptInput {
+        margin: 8px 0;
+      }
+      .focus-row {
+        flex-wrap: wrap;
+      }
+      .focus-input {
+        flex: 1 1 100%;
+        min-height: 66px;
+        padding: 8px 10px;
+        line-height: 1.5;
+        font-size: 14px;
+        resize: vertical;
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        background: var(--surface);
+        outline: none;
+      }
+      .focus-row label {
+        flex: 1 1 180px;
+      }
+      .focus-row button {
+        flex: 1 1 100%;
+      }
+      .mobile-tabs {
+        display: flex;
+        position: sticky;
+        top: 58px;
+        z-index: 2;
+        margin-top: 18px;
+        border-bottom: 1px solid var(--line);
+        background: var(--bg);
+        gap: 1px;
+      }
+      .mobile-tab {
+        flex: 1;
+        min-height: 44px;
+        border-radius: 0;
+        border-bottom: 2px solid transparent;
+        padding: 4px 2px;
+        gap: 6px;
+      }
+      .mobile-tab.active {
+        color: var(--blue);
+        border-color: var(--blue);
+      }
+      .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--quiet);
+      }
+      .dot.running {
+        background: var(--blue);
+      }
+      .dot.done {
+        background: var(--green);
+      }
+      .dot.error,
+      .dot.cancelled {
+        background: var(--red);
+      }
+      .results-grid {
+        display: grid;
+        grid-template-columns: 1fr;
+        gap: 0;
+        margin-top: 5px;
+      }
+      @media (max-width: 719.98px) {
+        .mobile-pane-hidden {
+          display: none !important;
+        }
+        .results-grid:has(.mobile-pane-hidden + .mobile-pane-hidden) {
+          display: none;
+        }
+        .final-card {
+          scroll-margin-top: 106px;
+        }
+      }
+      .side-card {
+        min-height: 0;
+        padding: 13px 0 14px;
+        border-bottom: 1px solid var(--line);
+      }
+      .side-head {
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .side-title {
+        flex: 1;
+        min-width: 140px;
+      }
+      .side-title > span:nth-child(2) {
+        max-width: 42vw;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .status-pill {
+        flex: none;
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .status-pill.running {
+        color: var(--blue);
+      }
+      .status-pill.done {
+        color: var(--green);
+      }
+      .status-pill.error,
+      .status-pill.cancelled {
+        color: var(--red);
+      }
+      .side-meta {
+        color: var(--quiet);
+        font-size: 12px;
+      }
+      .side-toolbar {
+        justify-content: flex-end;
+        flex-wrap: wrap;
+        gap: 3px;
+        margin-top: 4px;
+      }
+      .side-toolbar .btn-amber {
+        margin-left: auto;
+      }
+      .side-body {
+        max-height: none;
+        padding: 9px 0;
+        overflow: visible;
+        overflow-wrap: anywhere;
+      }
+      .output-text {
+        white-space: pre-wrap;
+        line-height: 1.75;
+        font-size: 15px;
+      }
+      .empty-state {
+        min-height: 58px;
+        padding: 13px 4px;
+        color: var(--quiet);
+        font-size: 14px;
+      }
+      .error-box {
+        margin: 6px 0;
+        padding: 9px 11px;
+        border-radius: 7px;
+        background: var(--red-soft);
+        color: var(--red);
+        font-size: 13px;
+      }
+      .final-card {
+        margin-top: 19px;
+        padding-top: 14px;
+        border-top: 1px solid var(--line);
+      }
+      .final-head {
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .tag-final {
+        background: var(--soft);
+        color: var(--text);
+      }
+      .final-head .action-group {
+        margin-left: auto;
+        gap: 2px;
+      }
+      .final-card .text-area {
+        min-height: 170px;
+        margin: 9px 0;
+        background: var(--surface);
+      }
+      .final-actions {
+        display: flex;
+        align-items: center;
+        gap: 1px;
+        flex-wrap: wrap;
+      }
+      .final-actions #btnCopyMd {
+        margin-left: auto;
+      }
+      #btnFavorite {
+        color: var(--amber);
+      }
+      #btnDownloadMd {
+        color: var(--blue);
+      }
+      #btnSendToB {
+        min-height: 46px;
+      }
+      .btn-amber:not(:disabled) {
+        background: var(--blue-soft);
+        color: var(--blue);
+      }
+      .side-toolbar .btn-text {
+        padding-inline: 7px;
+      }
+      .side-toolbar button svg {
+        width: 17px;
+        height: 17px;
+      }
+      .modal-backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 5;
+        display: flex;
+        align-items: flex-end;
+        justify-content: center;
+        padding-top: 24px;
+        background: #0006;
+      }
+      .modal {
+        display: flex;
+        flex-direction: column;
+        width: min(600px, 100%);
+        max-height: min(92vh, 780px);
+        padding: 10px 15px calc(13px + env(safe-area-inset-bottom));
+        border: 1px solid var(--line);
+        border-bottom: 0;
+        border-radius: 14px 14px 0 0;
+        background: var(--surface);
+        box-shadow: 0 -8px 30px #0002;
+      }
+      .modal-head {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        min-height: 48px;
+        padding-bottom: 6px;
+        border-bottom: 1px solid var(--line);
+      }
+      .modal-head strong {
+        flex: 1;
+        font-size: 16px;
+      }
+      .modal-head .action-group {
+        gap: 2px;
+      }
+      .modal-body {
+        min-height: 0;
+        overflow: auto;
+        padding: 5px 0;
+      }
+      .history-item {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        border-bottom: 1px solid var(--line);
+      }
+      .history-main {
+        flex: 1;
+        min-width: 0;
+        padding: 10px 3px;
+        text-align: left;
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        border-radius: 4px;
+      }
+      .history-prompt {
+        max-width: 100%;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        color: var(--text);
+        font-weight: 550;
+      }
+      .history-meta {
+        width: 100%;
+        text-overflow: ellipsis;
+        overflow: hidden;
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .modal-body > .empty-state {
+        text-align: center;
+        padding: 30px 8px;
+      }
+      .modal .text-area {
+        min-height: 120px;
+        margin: 10px 0;
+      }
+      .toast {
+        position: fixed;
+        z-index: 8;
+        left: 50%;
+        bottom: calc(18px + env(safe-area-inset-bottom));
+        transform: translateX(-50%);
+        width: max-content;
+        max-width: calc(100% - 32px);
+        padding: 9px 14px;
+        border-radius: 7px;
+        background: var(--text);
+        color: var(--surface);
+        box-shadow: var(--shadow);
+        font-size: 14px;
+      }
+      @media (max-width: 420px) {
+        .segmented button {
+          padding-inline: 9px;
+        }
+        .side-toolbar {
+          gap: 1px;
+        }
+        .chip {
+          padding-inline: 6px;
+        }
+        .acc-options {
+          gap: 2px;
+        }
+        #btnRefreshAccounts {
+          padding-inline: 4px;
+        }
+        #btnCopyMd {
+          padding-inline: 4px;
+        }
+        .review-selector-head .btn-text,
+        .final-head .btn-text {
+          padding-inline: 5px;
+        }
+        .side-toolbar .btn-text {
+          padding-inline: 5px;
+        }
+        :lang(en) .side-toolbar .btn-text svg,
+        :lang(en) #btnRefreshAccounts svg {
+          display: none;
+        }
+      }
+      @media (max-width: 359px) {
+        .app {
+          padding-left: 10px;
+          padding-right: 10px;
+        }
+        .acc-slot {
+          padding-inline: 5px;
+          gap: 4px;
+        }
+        .acc-slot select {
+          font-size: 13px;
+        }
+        .segmented button {
+          padding-inline: 8px;
+        }
+        .composer-actions .btn-primary {
+          padding-inline: 9px;
+        }
+        .topbar-right {
+          gap: 1px;
+        }
+        .segmented button {
+          font-size: 13px;
+        }
+        #btnHistory {
+          font-size: 13px;
+          gap: 4px;
+        }
+        :lang(en) #btnHistory svg {
+          display: none;
+        }
+        .chip {
+          padding-inline: 5px;
+        }
+        .side-toolbar .btn-text {
+          font-size: 13px;
+        }
+        .acc-options,
+        .acc-options button,
+        .checkbox-label {
+          font-size: 12px;
+        }
+        .final-actions #btnCopyMd {
+          font-size: 13px;
+        }
+      }
+      @media (min-width: 720px) {
+        .app {
+          padding: 19px 24px 34px;
+        }
+        .topbar {
+          position: static;
+          padding-bottom: 13px;
+        }
+        .account-bar {
+          grid-template-columns: minmax(0, 1fr) 44px minmax(0, 1fr) auto;
+          gap: 9px;
+        }
+        .acc-options {
+          grid-column: auto;
+          gap: 13px;
+        }
+        .mobile-tabs {
+          display: none;
+        }
+        .results-grid {
+          grid-template-columns: 1fr 1fr;
+          gap: 24px;
+          margin-top: 19px;
+        }
+        .side-card {
+          border: 0;
+          padding: 12px 0;
+        }
+        .side-card + .side-card {
+          padding-left: 24px;
+          border-left: 1px solid var(--line);
+        }
+        .side-title > span:nth-child(2) {
+          max-width: 220px;
+        }
+        .final-card {
+          margin-top: 16px;
+        }
+        .focus-row button {
+          flex: 0 0 auto;
+        }
+        .modal-backdrop {
+          align-items: center;
+          padding: 20px;
+        }
+        .modal {
+          border: 1px solid var(--line);
+          border-radius: 8px;
+          padding-bottom: 12px;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        * {
+          scroll-behavior: auto !important;
+          animation: none !important;
+          transition: none !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <!-- Icons: Lucide 0.468.0, ISC. See assets/licenses/lucide.txt. -->
+    <div class="app" id="appRoot" inert>
+      <header class="topbar">
+        <div class="topbar-right">
+          <div class="segmented" role="group" id="modeGroup">
+            <button id="btnModeCompare" class="active" type="button"></button>
+            <button id="btnModeReview" type="button"></button>
+          </div>
+          <button id="btnHistory" class="btn-text" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+              <path d="M3 3v5h5" />
+              <path d="M12 7v5l4 2" />
+            </svg>
+          </button>
+        </div>
+      </header>
+      <div id="capBanner" class="banner hidden" role="status">
+        <span id="capBannerText"></span>
+      </div>
+      <div id="errBanner" class="banner banner-error hidden" role="alert">
+        <span id="errBannerText"></span>
+      </div>
+      <section class="account-bar" aria-label="Accounts">
+        <div class="acc-slot">
+          <span id="labelSlotA" class="acc-tag tag-a" aria-hidden="true">A</span>
+          <select id="selectA" aria-label="Account A"></select>
+        </div>
+        <button id="btnSwap" class="icon" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="m16 3 4 4-4 4" />
+            <path d="M20 7H4" />
+            <path d="m8 21-4-4 4-4" />
+            <path d="M4 17h16" />
+          </svg>
+        </button>
+        <div class="acc-slot">
+          <span id="labelSlotB" class="acc-tag tag-b" aria-hidden="true">B</span>
+          <select id="selectB" aria-label="Account B"></select>
+        </div>
+        <div class="acc-options">
+          <label class="checkbox-label">
+            <input type="checkbox" id="chkNewChat" />
+            <span id="txtNewChat"></span>
+          </label>
+          <button id="btnRefreshAccounts" class="btn-text" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
+              <path d="M21 3v5h-5" />
+              <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
+              <path d="M8 16H3v5" />
+            </svg>
+          </button>
+        </div>
+      </section>
+      <section class="composer">
+        <div class="composer-head">
+          <div id="presetRow" class="preset-row"></div>
+        </div>
+        <textarea id="promptInput" class="prompt-input" rows="4" maxlength="16000"></textarea>
+        <div class="composer-actions">
+          <div class="action-group">
+            <button id="btnPrimaryRun" class="btn-primary" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  d="M3.714 3.048a.498.498 0 0 0-.683.627l2.843 7.627a2 2 0 0 1 0 1.396l-2.842 7.627a.498.498 0 0 0 .682.627l18-8.5a.5.5 0 0 0 0-.904z"
+                />
+                <path d="M6 12h16" />
+              </svg>
+            </button>
+            <button id="btnPasteDraft" class="btn-text hidden" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M15 2H9a1 1 0 0 0-1 1v2c0 .6.4 1 1 1h6c.6 0 1-.4 1-1V3c0-.6-.4-1-1-1Z" />
+                <path
+                  d="M8 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2M16 4h2a2 2 0 0 1 2 2v2M11 14h10"
+                />
+                <path d="m17 10 4 4-4 4" />
+              </svg>
+            </button>
+            <button id="btnCancelAll" class="btn-text btn-danger hidden" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <rect width="18" height="18" x="3" y="3" rx="2" />
+              </svg>
+            </button>
+          </div>
+        </div>
+      </section>
+      <nav class="mobile-tabs hidden" id="mobileTabs" aria-label="Result panes">
+        <button id="tabMobileA" class="mobile-tab active" type="button">
+          <span class="dot" id="dotMobileA"></span>
+          <span id="txtTabA"></span>
+        </button>
+        <button id="tabMobileB" class="mobile-tab" type="button">
+          <span class="dot" id="dotMobileB"></span>
+          <span id="txtTabB"></span>
+        </button>
+        <button id="tabMobileFinal" class="mobile-tab" type="button">
+          <span class="dot" id="dotMobileFinal"></span>
+          <span id="txtTabFinal"></span>
+        </button>
+      </nav>
+      <section id="resultsGrid" class="results-grid hidden">
+        <article class="side-card" id="paneA">
+          <header class="side-head">
+            <div class="side-title">
+              <span class="acc-tag tag-a">A</span>
+              <span id="headNameA"></span>
+              <span class="status-pill" id="statusA" role="status"></span>
+            </div>
+            <span id="metaA" class="side-meta"></span>
+          </header>
+          <div class="side-toolbar">
+            <button id="btnStopA" class="btn-text btn-danger hidden" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <rect width="18" height="18" x="3" y="3" rx="2" />
+              </svg>
+            </button>
+            <button id="btnRetryA" class="btn-text hidden" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" />
+                <path d="M21 3v5h-5" />
+              </svg>
+            </button>
+            <button id="btnPeekA" class="btn-text" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M14 9a2 2 0 0 1-2 2H6l-4 4V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2z" />
+                <path d="M18 9h2a2 2 0 0 1 2 2v11l-4-4h-6a2 2 0 0 1-2-2v-1" />
+              </svg>
+            </button>
+            <button id="btnCopyA" class="icon" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+                <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+              </svg>
+            </button>
+            <button id="btnPickA" class="btn-text btn-amber" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg>
+            </button>
+          </div>
+          <div class="side-body" id="bodyA">
+            <div class="error-box" role="alert"></div>
+            <div class="output-text"></div>
+            <div class="empty-state"></div>
+          </div>
+          <section id="reviewSelectorCard" class="review-selector hidden">
+            <div class="review-selector-head">
+              <div class="side-title"><span id="uiSelectTitle"></span></div>
+              <div class="action-group">
+                <button id="btnSelectAll" class="btn-text" type="button"></button>
+                <button id="btnSelectNone" class="btn-text" type="button"></button>
+                <button id="btnToggleCustomExcerpt" class="btn-text" type="button"></button>
+              </div>
+            </div>
+            <div id="reviewBlockList" class="block-list"></div>
+            <textarea
+              id="customExcerptInput"
+              aria-labelledby="uiSelectTitle"
+              class="text-area hidden"
+              rows="5"
+            ></textarea>
+            <div class="focus-row">
+              <textarea id="reviewFocusInput" class="focus-input" rows="3"></textarea>
+              <label class="checkbox-label">
+                <input type="checkbox" id="chkIncludePrompt" />
+                <span id="txtIncludePrompt"></span>
+              </label>
+              <button id="btnSendToB" class="btn-emerald" type="button">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    d="M3.714 3.048a.498.498 0 0 0-.683.627l2.843 7.627a2 2 0 0 1 0 1.396l-2.842 7.627a.498.498 0 0 0 .682.627l18-8.5a.5.5 0 0 0 0-.904z"
+                  />
+                  <path d="M6 12h16" />
+                </svg>
+              </button>
+            </div>
+          </section>
+        </article>
+        <article class="side-card" id="paneB">
+          <header class="side-head">
+            <div class="side-title">
+              <span class="acc-tag tag-b">B</span>
+              <span id="headNameB"></span>
+              <span class="status-pill" id="statusB" role="status"></span>
+            </div>
+            <span id="metaB" class="side-meta"></span>
+          </header>
+          <div class="side-toolbar">
+            <button id="btnStopB" class="btn-text btn-danger hidden" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <rect width="18" height="18" x="3" y="3" rx="2" />
+              </svg>
+            </button>
+            <button id="btnRetryB" class="btn-text hidden" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" />
+                <path d="M21 3v5h-5" />
+              </svg>
+            </button>
+            <button id="btnPeekB" class="btn-text" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M14 9a2 2 0 0 1-2 2H6l-4 4V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2z" />
+                <path d="M18 9h2a2 2 0 0 1 2 2v11l-4-4h-6a2 2 0 0 1-2-2v-1" />
+              </svg>
+            </button>
+            <button id="btnCopyB" class="icon" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+                <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+              </svg>
+            </button>
+            <button id="btnPickB" class="btn-text btn-amber" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg>
+            </button>
+          </div>
+          <div class="side-body" id="bodyB">
+            <div class="error-box" role="alert"></div>
+            <div class="output-text"></div>
+            <div class="empty-state"></div>
+          </div>
+        </article>
+      </section>
+      <section class="final-card hidden" id="paneFinal">
+        <div class="final-head">
+          <div class="side-title">
+            <span class="acc-tag tag-final" id="tagFinal"></span>
+            <span class="side-meta" id="finalSourceLabel"></span>
+          </div>
+          <div class="action-group">
+            <button id="btnUseA" class="btn-text" type="button"></button>
+            <button id="btnUseB" class="btn-text" type="button"></button>
+            <button id="btnMergeAB" class="btn-text" type="button"></button>
+          </div>
+        </div>
+        <textarea id="finalDraftInput" class="text-area" rows="6"></textarea>
+        <div class="final-actions">
+          <button id="btnFavorite" class="icon" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" />
+            </svg>
+          </button>
+          <button id="btnCopyMd" class="btn-text" type="button"></button>
+          <button id="btnCopyFinalOnly" class="icon" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+              <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+            </svg>
+          </button>
+          <button id="btnDownloadMd" class="icon" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" x2="12" y1="15" y2="3" />
+            </svg>
+          </button>
+          <button id="btnPreviewMd" class="icon" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 7v14" />
+              <path
+                d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"
+              />
+            </svg>
+          </button>
+        </div>
+      </section>
+    </div>
+    <div id="historyModal" class="modal-backdrop hidden">
+      <section class="modal" role="dialog" aria-modal="true" aria-labelledby="uiHistoryTitle">
+        <header class="modal-head">
+          <strong id="uiHistoryTitle"></strong>
+          <div class="action-group">
+            <button id="btnClearHistory" class="btn-text btn-danger" type="button"></button>
+            <button id="btnCloseHistory" class="icon" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M18 6 6 18" />
+                <path d="m6 6 12 12" />
+              </svg>
+            </button>
+          </div>
+        </header>
+        <div id="historyList" class="modal-body"></div>
+      </section>
+    </div>
+    <div id="mdModal" class="modal-backdrop hidden">
+      <section class="modal" role="dialog" aria-modal="true" aria-labelledby="uiMdModalTitle">
+        <header class="modal-head">
+          <strong id="uiMdModalTitle"></strong>
+          <div class="action-group">
+            <button id="btnMdModalCopy" class="btn-text" type="button"></button>
+            <button id="btnCloseMdModal" class="icon" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M18 6 6 18" />
+                <path d="m6 6 12 12" />
+              </svg>
+            </button>
+          </div>
+        </header>
+        <div class="modal-body">
+          <textarea
+            id="mdModalText"
+            aria-labelledby="uiMdModalTitle"
+            class="text-area"
+            rows="14"
+            readonly
+          ></textarea>
+        </div>
+      </section>
+    </div>
+    <div id="draftModal" class="modal-backdrop hidden">
+      <section class="modal" role="dialog" aria-modal="true" aria-labelledby="uiDraftModalTitle">
+        <header class="modal-head">
+          <strong id="uiDraftModalTitle"></strong>
+          <button id="btnCloseDraftModal" class="icon" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M18 6 6 18" />
+              <path d="m6 6 12 12" />
+            </svg>
+          </button>
+        </header>
+        <div class="modal-body">
+          <textarea
+            id="manualDraftInput"
+            aria-labelledby="uiDraftModalTitle"
+            class="text-area"
+            rows="9"
+            maxlength="16000"
+          ></textarea>
+          <button id="btnApplyManualDraft" class="btn-emerald" type="button"></button>
+        </div>
+      </section>
+    </div>
+    <div id="toast" class="toast hidden" role="status"></div>
+    <script src="./dual-review-core.js"></script>
+    <script src="./dual-review-ui.js"></script>
+  </body>
+</html>

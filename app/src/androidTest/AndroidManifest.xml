@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:usesCleartextTraffic="true">
+        <service
+            android:name="com.seekstars.muselauncher.ProcessDirectoryProbeService$ProcessA"
+            android:exported="true"
+            android:process=":iso_probe_a" />
+        <service
+            android:name="com.seekstars.muselauncher.ProcessDirectoryProbeService$ProcessB"
+            android:exported="true"
+            android:process=":iso_probe_b" />
+    </application>
+</manifest>
