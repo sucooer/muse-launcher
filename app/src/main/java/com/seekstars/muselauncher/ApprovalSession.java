@@ -22,6 +22,7 @@ final class ApprovalSession {
 
     ApprovalSession(AccountsStore store) {
         this.store = store;
+        approvals.setExtendedPolicy(() -> this.store != null && this.store.isAutoApproveExtendedEnabled());
         // A process restart is not consent to silently fall back to a page writer.
         if (store.getAutoApproveLevel() == AutoApproveHelper.LEVEL_FULL_BACKGROUND) {
             for (Account account : store.all()) {

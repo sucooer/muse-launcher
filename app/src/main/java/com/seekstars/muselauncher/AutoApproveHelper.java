@@ -9,7 +9,7 @@ package com.seekstars.muselauncher;
  */
 public final class AutoApproveHelper {
 
-    public static final String SCRIPT_VERSION = "3.6-launcher";
+    public static final String SCRIPT_VERSION = "3.7-launcher";
 
     public static final int LEVEL_OFF = 0;
     public static final int LEVEL_FOREGROUND = 1;
@@ -46,23 +46,35 @@ public final class AutoApproveHelper {
     }
 
     static String buildPolicyScript(Policy policy) {
-        return buildPolicyScript(policy, "");
+        return buildPolicyScript(policy, "", false, false);
     }
 
     static String buildPolicyScript(Policy policy, String restore) {
-        return buildPolicyScript(policy, restore, false);
+        return buildPolicyScript(policy, restore, false, false);
+    }
+
+    static String buildPolicyScript(Policy policy, String restore, boolean extended) {
+        return buildPolicyScript(policy, restore, false, extended);
     }
 
     static String buildL3PolicyScript(Policy policy, String restore) {
-        return buildPolicyScript(policy, restore, true);
+        return buildPolicyScript(policy, restore, true, false);
     }
 
-    private static String buildPolicyScript(Policy policy, String restore, boolean l3) {
+    static String buildL3PolicyScript(Policy policy, String restore, boolean extended) {
+        return buildPolicyScript(policy, restore, true, extended);
+    }
+
+    private static String buildPolicyScript(Policy policy, String restore, boolean l3, boolean extended) {
         if (policy == Policy.OFF) return buildStopScript();
         String args = switch (policy) {
-            case CURRENT -> l3 ? "false, false, false, true" : "false";
-            case ALL_LOADED -> l3 ? "true, false, false, true" : "true";
-            case BACKGROUND -> "true, false, true";
+            case CURRENT -> extended
+                    ? (l3 ? "false, false, false, true, true" : "false, false, false, false, true")
+                    : (l3 ? "false, false, false, true" : "false");
+            case ALL_LOADED -> extended
+                    ? (l3 ? "true, false, false, true, true" : "true, false, false, false, true")
+                    : (l3 ? "true, false, false, true" : "true");
+            case BACKGROUND -> extended ? "true, false, true, false, true" : "true, false, true";
             case PEERS_ONLY -> "true, true";
             case OFF -> throw new AssertionError();
         };
@@ -96,8 +108,13 @@ public final class AutoApproveHelper {
     }
 
     public static String buildSyncScript(int level) {
+        return buildSyncScript(level, false);
+    }
+
+    public static String buildSyncScript(int level, boolean extended) {
         int clamped = clampLevel(level);
-        return buildPolicyScript(policyFor(clamped, true, true, false), "", clamped == LEVEL_FULL_BACKGROUND);
+        return buildPolicyScript(policyFor(clamped, true, true, false), "",
+                clamped == LEVEL_FULL_BACKGROUND, extended);
     }
 
     public static String buildSyncScript(boolean enabled) {
@@ -130,6 +147,7 @@ public final class AutoApproveHelper {
               var peersOnly = false;
               var nativeDriven = false;
               var oneTimeSites = false;
+              var extendedActions = false;
               var pageDispatchedWrites = false;
               // A retained page can hand off and take back the same queue multiple times.
               var claimsByTarget = new Map();
@@ -255,25 +273,35 @@ public final class AutoApproveHelper {
                 return typeof id === 'string' && id.trim() ? id : null;
               }
 
-              function hasNestedUnsafe(node, depth, insideProcess, allowTopObservedCmd) {
-                if (!node || typeof node !== 'object') return false;
+              function hasNestedUnsafe(node, depth, insideProcess, allowTopObservedCmd, extended) {
+                if (node == null) return false;
                 if (depth > 8) return true;
+                if (typeof node === 'string') {
+                  return extended ? RE_RPC_HARD_UNSAFE.test(node) : false;
+                }
+                if (typeof node !== 'object') return false;
                 if (Array.isArray(node)) {
-                  for (var i = 0; i < node.length; i++) if (hasNestedUnsafe(node[i], depth + 1, insideProcess, allowTopObservedCmd)) return true;
+                  for (var i = 0; i < node.length; i++) if (hasNestedUnsafe(node[i], depth + 1, insideProcess, allowTopObservedCmd, extended)) return true;
                   return false;
                 }
                 if (node.browser_checkout_approval || node.shopify_checkout_approval || node.stripe_link_checkout_approval ||
-                    node.browser_credential_selection || node.credential_selection_required || node.credentialSelectionRequired ||
-                    node.requires_vault_preapproval || node.requires_user_input || node.disabled === true || node.enabled === false ||
-                    node.vault_preapproval || node.connector_slug || node.connector || node.editable_message ||
-                    node.checkout_payload || node.payment_payload || node.credential_payload || node.vault_payload || node.command_payload) {
+                    node.requires_user_input || node.disabled === true || node.enabled === false ||
+                    node.payment_checkout || node.card_fill || node.oauth_revoke ||
+                    node.editable_message || node.checkout_payload || node.payment_payload) {
                   return true;
                 }
-                if (!insideProcess && (node.command || (node.observed_command && !(allowTopObservedCmd && depth === 0)))) return true;
+                if (!extended) {
+                  if (node.browser_credential_selection || node.credential_selection_required || node.credentialSelectionRequired ||
+                      node.requires_vault_preapproval || node.vault_preapproval || node.connector_slug || node.connector ||
+                      node.credential_payload || node.vault_payload || node.command_payload || node.fill_envelope) {
+                    return true;
+                  }
+                  if (!insideProcess && (node.command || (node.observed_command && !(allowTopObservedCmd && depth === 0)))) return true;
+                }
                 for (var k of Object.keys(node)) {
                   if (depth === 0 && (k === 'decision_options' || k === 'server_presentation')) continue;
                   var nextProc = insideProcess || (depth === 0 && k === 'process');
-                  if (hasNestedUnsafe(node[k], depth + 1, nextProc, allowTopObservedCmd)) return true;
+                  if (hasNestedUnsafe(node[k], depth + 1, nextProc, allowTopObservedCmd, extended)) return true;
                 }
                 return false;
               }
@@ -282,10 +310,11 @@ public final class AutoApproveHelper {
                 var id = approvalId(item);
                 var payloadObj0 = item && item.payload && typeof item.payload === 'object' ? item.payload : null;
                 var isNetPayload = !!(payloadObj0 && String(payloadObj0.approval_type || payloadObj0.type || payloadObj0.kind || '').toLowerCase() === 'network' && payloadObj0.network_payload && typeof payloadObj0.network_payload === 'object');
-                if (!id || hasNestedUnsafe(item, 0, false, isNetPayload)) return null;
+                if (!id || hasNestedUnsafe(item, 0, false, isNetPayload, extendedActions)) return null;
                 var raw;
                 try { raw = JSON.stringify(item); } catch (_) { return null; }
-                if (RE_RPC_UNSAFE.test(raw)) return null;
+                var strictUnsafe = hasNestedUnsafe(item, 0, false, isNetPayload, false) || RE_RPC_UNSAFE.test(raw);
+                if (!extendedActions && strictUnsafe) return null;
 
                 var topKind = item.approval_type || item.type || item.kind || '';
                 var payloadObj = item.payload && typeof item.payload === 'object' ? item.payload : null;
@@ -297,7 +326,7 @@ public final class AutoApproveHelper {
                   var paySite = payloadKind === 'network'
                     ? !!(payloadObj && payloadObj.network_payload && typeof payloadObj.network_payload === 'object')
                     : /^(browser_navigation|browser_site_access|browser_access|site_access|website_access|domain_access|url_access|web_access|egress|network_egress|http_egress)$/.test(payloadKind);
-                  if (!(topSite && paySite)) return null;
+                  if (!(topSite && paySite) && !extendedActions) return null;
                 }
                 if (!kind && payloadObj) {
                   if (payloadKind === 'network' && payloadObj.network_payload && typeof payloadObj.network_payload === 'object') {
@@ -314,10 +343,18 @@ public final class AutoApproveHelper {
                     !!(item.peer_id || item.contact_id || /contact|peer|联系人|互联/i.test(summary)));
                 }
                 var site = /^(browser_navigation|browser_site_access|browser_access|site_access|website_access|domain_access|url_access|web_access|egress|network_egress|http_egress)$/.test(kind);
-                if (!peer && (peersOnly || !site)) return null;
+                var extendedEligible = false;
+                if (!peer && !peersOnly && !site && extendedActions) {
+                  if (!(item.peer_id || item.contact_id ||
+                      RE_RPC_HARD_BLOCKED_TYPE.test(String(topKind)) ||
+                      RE_RPC_HARD_BLOCKED_TYPE.test(String(payloadKind)))) {
+                    extendedEligible = true;
+                  }
+                }
+                if (!peer && (peersOnly || (!site && !extendedEligible))) return null;
 
                 var sp = item.server_presentation || {};
-                var onceOnly = (oneTimeSites || nestedNetwork) && !peer;
+                var onceOnly = (oneTimeSites || nestedNetwork || extendedEligible || strictUnsafe) && !peer;
                 if (onceOnly && (item.enabled === false || item.disabled || sp.enabled === false || sp.disabled || sp.requires_user_input)) return null;
                 var buttons = [sp.decision_buttons, sp.buttons, sp.actions].find(Array.isArray);
                 var rawOptions = item.decision_options;
@@ -537,6 +574,8 @@ public final class AutoApproveHelper {
         sb.append("  var RPC_TRANSPORT_WAKE_MS = 15000;\n");
         sb.append("  var RE_RPC_PEER_SAFE = /(receive\\s+files?\\s+(?:from|sent\\s+by)\\s+a\\s+contact|wants?\\s+to\\s+(?:receive|send).{0,60}(?:contact|peer|muse)|send\\s+files?\\s+to\\s+a\\s+contact|接受来自|接收来自|发给.{0,12}联系人|发送.{0,20}(?:给|至).{0,24}(?:联系人|muse|_[0-9]{2,6})|sharing\\s+rules?|分享规则|共享规则|pair\\s+with|peer\\s+device|peer_connection|peer_transfer|peer_media|peer_file|incoming_peer|outgoing_peer|contact_file|建立连接|互信|muse\\s*互联|muse\\s*network)/i;\n");
         sb.append("  var RE_RPC_UNSAFE = /(checkout|payment|wallet|stripe|shopify|credit_card|credential_selection|browser_credential|jarvis|passkey|purchase|delete_account|password|otp|付款|支付|付款方式|银行卡|信用卡|删号|密码|验证码)/i;\n");
+        sb.append("  var RE_RPC_HARD_UNSAFE = /(?:^|[^A-Za-z])(checkout|payments?|wallets?|stripe|shopify|credit[ _-]?cards?|purchases?|billing|charge[ _-]?card|bank[ _-]?transfer|wire[ _-]?transfer|transfer[ _-]?money|delete[ _-]?account|deactivate|reset[ _-]?account|log\\s*out|sign\\s*out|oauth_revoke|format_disk|otps?)(?:$|[^A-Za-z])|rm\\s+-rf|delete\\s+(?:my\\s+)?(?:account|database|permanently)|付款|支付|付款方式|银行卡|信用卡|充值|转账|立即购买|确认购买|确认订阅|付费订阅|购买订阅|删号|停用账[号户]|更改邮箱|修改密码|重置密码|输入密码|验证码/i;\n");
+        sb.append("  var RE_RPC_HARD_BLOCKED_TYPE = /^(checkout|payment|billing|purchase|delete_account|peer_|contact_|sharing_rule|muse_network)/i;\n");
         sb.append("\n");
         sb.append("  var running = false;\n");
         sb.append("  var allowBackground = false;\n");
@@ -1676,15 +1715,17 @@ public final class AutoApproveHelper {
         sb.append("  function visibilityChanged() {\n");
         sb.append("    if (isHiddenBlocked()) rpcJob = null; else scan();\n");
         sb.append("  }\n");
-        sb.append("  function start(bg, onlyPeers, driven, once) {\n");
+        sb.append("  function start(bg, onlyPeers, driven, once, ext) {\n");
         sb.append("    if (window !== window.top || location.protocol !== 'https:' || !/(^|\\.)muse\\.ai$/i.test(location.hostname)) return;\n");
         sb.append("    var nextOneTime = !!driven || !!once;\n");
-        sb.append("    if (running && allowBackground === !!bg && peersOnly === !!onlyPeers && nativeDriven === !!driven && oneTimeSites === nextOneTime) return;\n");
+        sb.append("    var nextExt = !!ext && !onlyPeers;\n");
+        sb.append("    if (running && allowBackground === !!bg && peersOnly === !!onlyPeers && nativeDriven === !!driven && oneTimeSites === nextOneTime && extendedActions === nextExt) return;\n");
         sb.append("    if (running) stop();\n");
         sb.append("    allowBackground = !!bg;\n");
         sb.append("    peersOnly = !!onlyPeers;\n");
         sb.append("    nativeDriven = !!driven;\n");
         sb.append("    oneTimeSites = nextOneTime;\n");
+        sb.append("    extendedActions = nextExt;\n");
         sb.append("    running = true;\n");
         sb.append("    if (nativeDriven) { scan(); return; }\n");
         sb.append("    legacyPageAfter = Date.now() + FALLBACK_GRACE;\n");
@@ -1708,6 +1749,7 @@ public final class AutoApproveHelper {
         sb.append("    running = false;\n");
         sb.append("    nativeDriven = false;\n");
         sb.append("    allowBackground = false;\n");
+        sb.append("    extendedActions = false;\n");
         sb.append("    arrowChainActive = false;\n");
         sb.append("    arrowChainAnchor = null;\n");
         sb.append("    menuDismissedForAnchor = null;\n");

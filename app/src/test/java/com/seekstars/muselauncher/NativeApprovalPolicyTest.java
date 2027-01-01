@@ -156,4 +156,32 @@ public class NativeApprovalPolicyTest {
         assertNull(decision(presented(once().put("label", once().put("scope", "domain")))));
         assertNull(decision(presented(once().put("label", new JSONObject().put("kind", "allow_always_scoped")))));
     }
+
+    @Test public void extendedModeAllowsNonInteractiveExtendedActionsOnlyWhenEnabled() throws Exception {
+        JSONObject extItem = new JSONObject()
+                .put("approval_id", "ext-1")
+                .put("status", "pending")
+                .put("approval_type", NativeApprovalPolicy.EXTENDED_TYPE)
+                .put("title", "Upload outgoing_media video using saved credential")
+                .put("decision_options", new JSONArray().put("allow_once").put("deny"));
+        assertNull("Strict mode must reject extended_action", decision(extItem, false));
+        JSONObject decided = decision(extItem, true);
+        assertNotNull("Extended mode must allow non-interactive extended_action", decided);
+        assertEquals("allow_once", decided.getString("decision"));
+
+        // Hard-blocked categories must stay rejected even in extended mode.
+        for (String blocked : new String[]{
+                "Stripe payment checkout", "Confirm purchase", "credit_card billing",
+                "Delete account permanently", "rm -rf /workspace", "Enter OTP 验证码",
+                "输入密码确认", "付款方式", "Muse network peer"
+        }) {
+            JSONObject bad = new JSONObject(extItem.toString()).put("summary", blocked);
+            assertNull("Extended mode must still block: " + blocked, decision(bad, true));
+        }
+        assertNull("Extended mode must still block requires_user_input",
+                decision(new JSONObject(extItem.toString()).put("requires_user_input", true), true));
+        assertNull("Extended mode must never upgrade to allow_always",
+                decision(new JSONObject(extItem.toString())
+                        .put("decision_options", new JSONArray().put("allow_always").put("deny")), true));
+    }
 }

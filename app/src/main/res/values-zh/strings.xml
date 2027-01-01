@@ -209,7 +209,7 @@
     <string name="gs_auto_approve_level_label">当前档位</string>
     <string name="gs_auto_approve_off">关闭</string>
     <string name="gs_auto_approve_hint">优先通过 Muse 协议自动审批网站访问与互联请求；支付、凭据与命令等敏感操作始终保持人工确认。</string>
-    <string name="gs_auto_approve_help_msg">• L0（关闭）：不自动审批普通请求，已授权互联组不受影响。\n• L1（仅当前页）：仅当前查看账号生效，省电推荐。\n• L2（多账号同步）：App 在前台时，后台已加载账号继续审批。\n• L3（原生后台）：使用原生加密通道在前台服务运行，页面关闭或回收后仍可处理普通网站单次访问（支持独立代理）；不支持时自动回退网页兼容。\n\n支付、结账、凭据、命令与需输入的请求一律保持人工确认。</string>
+    <string name="gs_auto_approve_help_msg">• L0（关闭）：不自动审批普通请求，已授权互联组不受影响。\n• L1（仅当前页）：仅当前查看账号生效，省电推荐。\n• L2（多账号同步）：App 在前台时，后台已加载账号继续审批。\n• L3（原生后台）：使用原生加密通道在前台服务运行，页面关闭或回收后仍可处理普通网站单次访问（支持独立代理）；不支持时自动回退网页兼容。\n\n• 扩展自动审批（默认关闭）：开启后对无需人工输入的外部媒体上传、Shell 命令及登录/凭据预授权自动提交单次许可（allow_once）。付款结账、删号、毁灭命令及需人工输入或选择的请求始终保持人工确认。</string>
     <string name="gs_auto_approve_l0">L0 · 关闭（默认）\n不自动审批普通请求</string>
     <string name="gs_auto_approve_l1">L1 · 仅当前页（省电推荐）\n切号或退后台暂停</string>
     <string name="gs_auto_approve_l2">L2 · 多账号同步\nApp 在前台时切号不中断</string>
@@ -254,6 +254,13 @@
     <string name="gs_auto_approve_confirm_title">开启自动审批助手</string>
     <string name="gs_auto_approve_confirm_msg">即将开启 L%1$d · %2$s。\n\n应用将通过符合条件的 Muse 连接自动审批网站访问与互联请求，有「始终允许」时优先使用。旧版页面可能自动点击审批按钮。可随时在全局设置中降级或关闭。</string>
     <string name="gs_auto_approve_confirm_ok">开启</string>
+    <string name="gs_auto_approve_ext_title">扩展自动审批（媒体 / 命令 / 凭据）</string>
+    <string name="gs_auto_approve_ext_sub_off">默认关闭 · 仅自动审批网站访问与外联</string>
+    <string name="gs_auto_approve_ext_sub_on">已开启 · 自动单次放行无需人工输入的媒体上传、命令与凭据预授权</string>
+    <string name="gs_auto_approve_ext_confirm_title">开启扩展自动审批</string>
+    <string name="gs_auto_approve_ext_confirm_msg">开启后，除普通网站访问与外联外，应用还会对无需人工输入的二元确认卡片自动提交单次许可（allow_once），包括：\n• 外部媒体/文件上传（如发布投稿）\n• Shell 命令执行\n• 登录与凭据预授权\n\n以下请求仍会强制拦截并转人工确认：\n• 付款、结账、银行卡、充值与订阅\n• 删号、停用账号、重置密码与高危毁灭命令\n• 验证码及任何需要人工输入或选择的卡片\n\n确定开启吗？</string>
+    <string name="toast_auto_approve_ext_on">已开启扩展自动审批（仅单次许可）</string>
+    <string name="toast_auto_approve_ext_off">已关闭扩展自动审批（恢复仅网站与外联）</string>
     <string name="gs_task_board_title">主任务面板（跨账号简报）</string>
     <string name="gs_task_board_sub_on">汇总各账号进行中、待审与已完成任务</string>
     <string name="gs_task_board_sub_off">隐藏入口（历史与通知仍各自独立生效）</string>

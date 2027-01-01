@@ -302,6 +302,7 @@ public class MainActivity extends AppCompatActivity {
     private TextView globalSettingsTitle;
     private TextView globalSettingsBadge;
     private int autoApproveLevel;
+    private boolean autoApproveExtended;
     private final Map<WebView, AutoApproveHelper.Policy> appliedApprovalPolicies = new java.util.WeakHashMap<>();
     private ApprovalSession approvalSession;
     private BackgroundApprovalService.Client approvalService;
@@ -818,6 +819,7 @@ public class MainActivity extends AppCompatActivity {
         globalSettingsTitle = findViewById(R.id.globalSettingsTitle);
         globalSettingsBadge = findViewById(R.id.globalSettingsBadge);
         autoApproveLevel = store.getAutoApproveLevel();
+        autoApproveExtended = store.isAutoApproveExtendedEnabled();
         systemNotificationsEnabled = store.isSystemNotificationsEnabled();
         notifyIntentToken = store.getOrCreateNotifyIntentToken();
         MuseNotificationManager.ensureChannels(this);
@@ -2125,6 +2127,22 @@ public class MainActivity extends AppCompatActivity {
         View batteryGuide = content.findViewById(R.id.gsApprovalBatteryGuide);
         content.<TextView>findViewById(R.id.gsApprovalBatteryHint).setText(batteryHint);
         content.findViewById(R.id.gsBtnApprovalBattery).setOnClickListener(v -> openApprovalBatterySettings());
+        TextView gsBtnAutoApproveExt = content.findViewById(R.id.gsBtnAutoApproveExtended);
+        if (gsBtnAutoApproveExt != null) {
+            gsBtnAutoApproveExt.setOnClickListener(v -> {
+                if (autoApproveExtended) {
+                    setAutoApproveExtended(false);
+                } else {
+                    new AlertDialog.Builder(this)
+                            .setTitle(R.string.gs_auto_approve_ext_confirm_title)
+                            .setMessage(R.string.gs_auto_approve_ext_confirm_msg)
+                            .setNegativeButton(R.string.btn_cancel, null)
+                            .setPositiveButton(R.string.gs_auto_approve_confirm_ok, (d, w) ->
+                                    setAutoApproveExtended(true))
+                            .show();
+                }
+            });
+        }
         refreshApprovalSelection(dialog);
         if (gsGroup != null) {
             gsGroup.setOnCheckedChangeListener((group, checkedId) -> {
@@ -3211,8 +3229,8 @@ public class MainActivity extends AppCompatActivity {
         AutoApproveHelper.Policy previous = appliedApprovalPolicies.put(view, policy);
         if (previous != policy && (previous != null || policy != AutoApproveHelper.Policy.OFF || stopped)) {
             String restore = nativeApprovals.restoreScript(accountId);
-            view.evaluateJavascript(l3 ? AutoApproveHelper.buildL3PolicyScript(policy, restore)
-                    : AutoApproveHelper.buildPolicyScript(policy, restore), null);
+            view.evaluateJavascript(l3 ? AutoApproveHelper.buildL3PolicyScript(policy, restore, autoApproveExtended)
+                    : AutoApproveHelper.buildPolicyScript(policy, restore, autoApproveExtended), null);
             if (policy == AutoApproveHelper.Policy.BACKGROUND) approvalService.wake();
         }
         boolean isMuseNative = approvalSession != null && approvalSession.museProvider != null
@@ -3487,11 +3505,23 @@ public class MainActivity extends AppCompatActivity {
         if (homeVal != null) {
             homeVal.setText(autoApproveLevel == AutoApproveHelper.LEVEL_OFF
                     ? getString(R.string.gs_auto_approve_off)
-                    : "L" + autoApproveLevel);
+                    : ("L" + autoApproveLevel + (autoApproveExtended ? "+" : "")));
             Context cardCtx = themedContext();
             homeVal.setTextColor(ContextCompat.getColor(cardCtx,
                     autoApproveLevel == AutoApproveHelper.LEVEL_OFF ? R.color.text_muted : R.color.blue));
         }
+        boolean activeLevel = autoApproveLevel > AutoApproveHelper.LEVEL_OFF;
+        View extDiv = dialog.findViewById(R.id.gsAutoApproveExtendedDivider);
+        View extRow = dialog.findViewById(R.id.gsRowAutoApproveExtended);
+        TextView extSub = dialog.findViewById(R.id.gsAutoApproveExtendedSub);
+        TextView extBtn = dialog.findViewById(R.id.gsBtnAutoApproveExtended);
+        if (extDiv != null) extDiv.setVisibility(activeLevel ? View.VISIBLE : View.GONE);
+        if (extRow != null) extRow.setVisibility(activeLevel ? View.VISIBLE : View.GONE);
+        if (extSub != null) {
+            extSub.setText(autoApproveExtended
+                    ? R.string.gs_auto_approve_ext_sub_on : R.string.gs_auto_approve_ext_sub_off);
+        }
+        if (extBtn != null) styleTogglePill(themedContext(), extBtn, autoApproveExtended);
         dialog.findViewById(R.id.gsApprovalBatteryGuide).setVisibility(
                 autoApproveLevel == AutoApproveHelper.LEVEL_FULL_BACKGROUND ? View.VISIBLE : View.GONE);
         android.widget.CheckBox fallback = dialog.findViewById(R.id.gsNativeApproval);
@@ -3611,6 +3641,21 @@ public class MainActivity extends AppCompatActivity {
         } else {
             toast(getString(R.string.toast_auto_approve_set, clamped, autoApproveLevelShortName(clamped)));
         }
+    }
+
+    private void setAutoApproveExtended(boolean enabled) {
+        if (autoApproveExtended == enabled) return;
+        autoApproveExtended = enabled;
+        store.setAutoApproveExtendedEnabled(enabled);
+        appliedApprovalPolicies.values().removeIf(policy -> policy != AutoApproveHelper.Policy.OFF);
+        syncLoadedApprovals();
+        if (autoApproveLevel == AutoApproveHelper.LEVEL_FULL_BACKGROUND && enabled) {
+            nativeApprovals.refreshNow();
+            if (approvalService.running()) approvalService.wake();
+        }
+        refreshApprovalSelection(globalSettingsDialog);
+        refreshGlobalSettingsBadgeUi();
+        toast(getString(enabled ? R.string.toast_auto_approve_ext_on : R.string.toast_auto_approve_ext_off));
     }
 
     private void styleLangButton(Context ctx, TextView btn, boolean selected) {

@@ -25,6 +25,7 @@ public class AccountsStore {
     private static final String KEY_SKIPPED_UPDATE_TAG = "skipped_update_tag";
     private static final String KEY_AUTO_APPROVE = "auto_approve";
     private static final String KEY_AUTO_APPROVE_LEVEL = "auto_approve_level";
+    private static final String KEY_AUTO_APPROVE_EXTENDED = "auto_approve_extended";
     private static final String KEY_NATIVE_APPROVAL = "native_approval_selected_";
     private static final String KEY_TASK_BOARD_ENABLED = "task_board_enabled";
     private static final String KEY_TASK_HISTORY_ENABLED = "task_history_enabled";
@@ -456,6 +457,15 @@ public class AccountsStore {
 
     public void setAutoApproveEnabled(boolean enabled) {
         setAutoApproveLevel(enabled ? AutoApproveHelper.LEVEL_FOREGROUND : AutoApproveHelper.LEVEL_OFF);
+    }
+
+    /** 扩展自动审批开关（默认关闭）：放行无需人工输入的媒体上传、Shell 命令与登录/凭据预授权（仅 allow_once）。 */
+    public synchronized boolean isAutoApproveExtendedEnabled() {
+        return prefs.getBoolean(KEY_AUTO_APPROVE_EXTENDED, false);
+    }
+
+    public synchronized void setAutoApproveExtendedEnabled(boolean enabled) {
+        prefs.putBoolean(KEY_AUTO_APPROVE_EXTENDED, enabled);
     }
 
     /** 主任务面板是否开启（默认关闭，仅在全局设置主动开启后启用任务探针与面板入口） */

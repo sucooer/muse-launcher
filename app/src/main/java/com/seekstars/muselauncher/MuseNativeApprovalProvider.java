@@ -71,6 +71,9 @@ final class MuseNativeApprovalProvider implements NativeApprovalClient.Provider 
         this.store = store;
         this.cookieReader = cookieReader;
         this.gateway = gateway;
+        if (this.gateway != null && this.store != null) {
+            this.gateway.setExtendedApprovalsSupplier(this.store::isAutoApproveExtendedEnabled);
+        }
         this.clock = monotonicClock;
         this.post = post;
         this.onStateChanged = onStateChanged;

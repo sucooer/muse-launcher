@@ -1032,6 +1032,104 @@ public class MuseGatewayClientIntegrationTest {
         }
     }
 
+    @Test
+    public void extendedModeApprovesMediaShellAndCredentialPreapprovalWhileHardBlockingPaymentsAndInput() throws Exception {
+        String rawJson = """
+                {
+                  "ok": true,
+                  "result": {
+                    "pending_approvals": [
+                      {
+                        "approval_id": "ap-media",
+                        "status": "pending",
+                        "outgoing_media_approval": true,
+                        "payload": {
+                          "type": "outgoing_media",
+                          "media_payload": {"destination": "member.bilibili.com", "filename": "demo.mp4"}
+                        },
+                        "display": {"summary_title": "Upload external media to Bilibili"},
+                        "decision_options": ["allow_once", "deny"]
+                      },
+                      {
+                        "approval_id": "ap-shell",
+                        "status": "pending",
+                        "payload": {
+                          "type": "command",
+                          "command_payload": {"command": "ffmpeg -i in.mp4 out.mp4"}
+                        },
+                        "display": {"summary_title": "Run shell command ffmpeg"},
+                        "decision_options": ["allow_once", "deny"]
+                      },
+                      {
+                        "approval_id": "ap-vault",
+                        "status": "pending",
+                        "requires_vault_preapproval": true,
+                        "payload": {
+                          "type": "vault_preapproval",
+                          "vault_payload": {"domain": "member.bilibili.com"}
+                        },
+                        "display": {"summary_title": "Use saved credential to sign in to Bilibili"},
+                        "decision_options": ["allow_once", "deny"]
+                      },
+                      {
+                        "approval_id": "ap-pay-hard",
+                        "status": "pending",
+                        "browser_checkout_approval": true,
+                        "payload": {"type": "checkout", "checkout_payload": {"amount": "19.99"}},
+                        "decision_options": ["allow_once", "deny"]
+                      },
+                      {
+                        "approval_id": "ap-rm-hard",
+                        "status": "pending",
+                        "payload": {"type": "command", "command_payload": {"command": "rm -rf /data"}},
+                        "decision_options": ["allow_once", "deny"]
+                      },
+                      {
+                        "approval_id": "ap-input-hard",
+                        "status": "pending",
+                        "requires_user_input": true,
+                        "payload": {"type": "credential_selection"},
+                        "decision_options": ["allow_once", "deny"]
+                      },
+                      {
+                        "approval_id": "ap-otp-hard",
+                        "status": "pending",
+                        "payload": {"type": "login"},
+                        "display": {"summary_title": "Enter SMS 验证码 to continue"},
+                        "decision_options": ["allow_once", "deny"]
+                      }
+                    ]
+                  }
+                }
+                """;
+        JSONObject raw = new JSONObject(rawJson);
+
+        // Strict mode (extended = false): ALL 7 must stay manual.
+        JSONObject strictNorm = MuseGatewayClient.normalizeSentinelApprovals(raw, 1_767_062_000_000L, null, false);
+        Map<String, JSONObject> strictPending = NativeApprovalPolicy.pending(strictNorm);
+        assertNotNull(strictPending);
+        assertEquals(7, strictPending.size());
+        for (Map.Entry<String, JSONObject> e : strictPending.entrySet()) {
+            assertNull("Strict mode must block " + e.getKey(), NativeApprovalPolicy.decision(e.getValue(), false));
+        }
+
+        // Extended mode (extended = true): media, safe shell, and non-interactive vault pass with allow_once;
+        // payment, rm -rf, requires_user_input, and OTP remain strictly blocked.
+        JSONObject extNorm = MuseGatewayClient.normalizeSentinelApprovals(raw, 1_767_062_000_000L, null, true);
+        Map<String, JSONObject> extPending = NativeApprovalPolicy.pending(extNorm);
+        assertNotNull(extPending);
+        assertEquals(7, extPending.size());
+        for (String okId : new String[]{"ap-media", "ap-shell", "ap-vault"}) {
+            JSONObject d = NativeApprovalPolicy.decision(extPending.get(okId), true);
+            assertNotNull("Extended mode should allow " + okId, d);
+            assertEquals("allow_once", d.getString("decision"));
+        }
+        for (String blockedId : new String[]{"ap-pay-hard", "ap-rm-hard", "ap-input-hard", "ap-otp-hard"}) {
+            assertNull("Extended mode must still block " + blockedId,
+                    NativeApprovalPolicy.decision(extPending.get(blockedId), true));
+        }
+    }
+
     private static void handleConnectProxy(Socket client, String expectedAuth, AtomicInteger connectCount) {
         Socket upstream = null;
         try {

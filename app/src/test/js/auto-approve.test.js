@@ -8,7 +8,7 @@ const { test, before, after } = require('node:test');
 const { chromium } = require('playwright-core');
 
 const classes = path.resolve(__dirname, '../../../build/intermediates/javac/debug/compileDebugJavaWithJavac/classes');
-let browser, start, notify, backgroundStart, backgroundPulse, approvalTarget, renewTarget, l3Foreground, handoff, museHandoff;
+let browser, start, notify, backgroundStart, backgroundPulse, approvalTarget, renewTarget, l3Foreground, handoff, museHandoff, l3Extended;
 before(async () => {
   const scripts = execFileSync('jshell', ['--class-path', classes, '-'], {
     input: 'import com.seekstars.muselauncher.*;\n' +
@@ -28,9 +28,11 @@ before(async () => {
       'System.out.print((char)12);\n' +
       'System.out.print(AutoApproveHelper.buildHandoffScript());\n' +
       'System.out.print((char)12);\n' +
-      'System.out.print(AutoApproveHelper.buildMuseHandoffScript());\n', encoding: 'utf8'
+      'System.out.print(AutoApproveHelper.buildMuseHandoffScript());\n' +
+      'System.out.print((char)12);\n' +
+      'System.out.print(AutoApproveHelper.buildSyncScript(3, true));\n', encoding: 'utf8'
   });
-  [start, notify, backgroundStart, backgroundPulse, approvalTarget, renewTarget, l3Foreground, handoff, museHandoff] = scripts.split('\f');
+  [start, notify, backgroundStart, backgroundPulse, approvalTarget, renewTarget, l3Foreground, handoff, museHandoff, l3Extended] = scripts.split('\f');
   assert.match(start, /egress.approval.decide/);
   assert.match(notify, /__museNotifyProbe/);
   assert.match(backgroundStart, /__museAutoApprove/);
@@ -611,4 +613,52 @@ test('buildMuseHandoffScript refuses idle takeover while an RPC job is in flight
   await page.clock.runFor(50);
   assert.deepEqual(await page.evaluate(museHandoff), { target: 'account-A', ids: ['in-flight'] });
   assert.equal(await page.evaluate(() => window.__museAutoApprove.isRunning()), false);
+});
+
+test('extended auto-approve approves non-interactive media/shell/credential with allow_once while blocking payments and input', async t => {
+  const rows = [
+    { approval_id: 'media-1', status: 'pending', outgoing_media_approval: true,
+      payload: { type: 'outgoing_media', media_payload: { destination: 'bilibili.com' } },
+      decision_options: ['allow_always', 'allow_once', 'deny'] },
+    { approval_id: 'cmd-1', status: 'pending',
+      payload: { type: 'command', command_payload: { command: 'ffmpeg -i a.mp4 b.mp4' } },
+      decision_options: ['allow_once', 'deny'] },
+    { approval_id: 'cred-1', status: 'pending', requires_vault_preapproval: true,
+      payload: { type: 'vault_preapproval' }, title: 'Use saved credential for Bilibili',
+      decision_options: ['allow_once', 'deny'] },
+    { approval_id: 'pay-1', status: 'pending', browser_checkout_approval: true,
+      payload: { type: 'checkout' }, decision_options: ['allow_once', 'deny'] },
+    { approval_id: 'rm-1', status: 'pending',
+      payload: { type: 'command', command_payload: { command: 'rm -rf /workspace' } },
+      decision_options: ['allow_once', 'deny'] },
+    { approval_id: 'input-1', status: 'pending', requires_user_input: true,
+      payload: { type: 'credential_selection' }, decision_options: ['allow_once', 'deny'] }
+  ];
+  // Strict mode ignores all 6.
+  const strictPage = await open(t, rows, { foregroundL3: true });
+  await strictPage.clock.runFor(4000);
+  assert.deepEqual(await writes(strictPage), []);
+
+  // Extended mode approves media-1, cmd-1, cred-1 using allow_once ONLY, and blocks pay-1, rm-1, input-1.
+  const extPage = await open(t, rows, { foregroundL3: true });
+  await extPage.addScriptTag({ content: l3Extended });
+  await extPage.clock.runFor(4000);
+  const w = await writes(extPage);
+  assert.deepEqual(w.map(p => [p.approval_id, p.decision]), [
+    ['media-1', 'allow_once'],
+    ['cmd-1', 'allow_once'],
+    ['cred-1', 'allow_once']
+  ]);
+
+  // Even in L2 (non-L3), a site_access carrying vault_preapproval must stay allow_once (never allow_always).
+  const l2Page = await open(t, [{
+    approval_id: 'site-vault-1', status: 'pending', approval_type: 'site_access',
+    requires_vault_preapproval: true,
+    decision_options: ['allow_always', 'allow_once', 'deny']
+  }]);
+  await l2Page.evaluate(() => window.__museAutoApprove.start(true, false, false, false, true));
+  await l2Page.clock.runFor(4000);
+  assert.deepEqual((await writes(l2Page)).map(p => [p.approval_id, p.decision]), [
+    ['site-vault-1', 'allow_once']
+  ]);
 });

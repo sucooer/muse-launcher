@@ -14,6 +14,7 @@ import java.util.regex.Pattern;
 /** A strict subset of AutoApproveHelper for an already authorized, target-bound account. */
 final class NativeApprovalPolicy {
     private static final String ONCE = "allow_once";
+    static final String EXTENDED_TYPE = "extended_action";
     private static final Pattern NON_BLANK = Pattern.compile("[^\\s\\p{Z}\\uFEFF]");
     private static final Pattern MANUAL = Pattern.compile(
             "(?<![A-Za-z])(checkout|payments?|wallets?|stripe|shopify|credit[ _-]?cards?|credentials?|"
@@ -21,9 +22,22 @@ final class NativeApprovalPolicy {
                     + "outgoing_media|sharing[ _-]?rules?|pair with|muse network)(?![A-Za-z])|"
                     + "付款|支付|银行卡|信用卡|删号|密码|验证码|互联|互信|联系人|共享规则|分享规则",
             Pattern.CASE_INSENSITIVE);
+    private static final Pattern HARD_MANUAL = Pattern.compile(
+            "(?<![A-Za-z])(checkout|payments?|wallets?|stripe|shopify|credit[ _-]?cards?|"
+                    + "purchases?|billing|charge[ _-]?card|bank[ _-]?transfer|wire[ _-]?transfer|transfer[ _-]?money|"
+                    + "delete[ _-]?account|deactivate|reset[ _-]?account|oauth_revoke|format_disk|"
+                    + "otps?|peers?|contacts?|sharing[ _-]?rules?|pair with|muse network)(?![A-Za-z])|"
+                    + "rm\\s+-rf|delete\\s+(?:my\\s+)?(?:account|database|permanently)|"
+                    + "付款|支付|付款方式|银行卡|信用卡|充值|转账|立即购买|确认购买|确认订阅|付费订阅|购买订阅|"
+                    + "删号|停用账[号户]|更改邮箱|修改密码|重置密码|输入密码|验证码|互联|互信|联系人|共享规则|分享规则",
+            Pattern.CASE_INSENSITIVE);
 
     static boolean containsManualKeyword(String decodedText) {
         return decodedText != null && !decodedText.isEmpty() && MANUAL.matcher(decodedText).find();
+    }
+
+    static boolean containsHardManualKeyword(String decodedText) {
+        return decodedText != null && !decodedText.isEmpty() && HARD_MANUAL.matcher(decodedText).find();
     }
 
     private NativeApprovalPolicy() {}
@@ -103,6 +117,16 @@ final class NativeApprovalPolicy {
 
     /** Never upgrade a one-off request to a session or persistent grant. */
     static JSONObject decision(JSONObject item) {
+        return decision(item, false);
+    }
+
+    /**
+     * Evaluates whether a normalized approval item can receive a one-time {@code allow_once} decision.
+     * When {@code extended} is true, non-financial / non-destructive binary approvals (such as external
+     * media uploads, shell commands, or credential pre-approvals that do not require user input) are
+     * also eligible as {@link #EXTENDED_TYPE}, while still strictly limited to {@code allow_once}.
+     */
+    static JSONObject decision(JSONObject item, boolean extended) {
         if (item == null || !unresolved(item) || !enabled(item)) return null;
         Object id = approvalId(item);
         Object type = uniqueField(item, "approval_type", "type", "kind");
@@ -110,6 +134,9 @@ final class NativeApprovalPolicy {
         switch (kind) {
             case "browser_navigation", "browser_site_access", "browser_access", "site_access",
                     "website_access", "domain_access", "url_access", "web_access" -> {}
+            case EXTENDED_TYPE -> {
+                if (!extended) return null;
+            }
             default -> { return null; }
         }
         // A new field can represent a second action or mandatory input. Leave it to the page.
@@ -136,7 +163,9 @@ final class NativeApprovalPolicy {
         for (Iterator<String> keys = item.keys(); keys.hasNext();) {
             String key = keys.next();
             Object val = item.opt(key);
-            if (val instanceof String s && containsManualKeyword(s)) return null;
+            if (val instanceof String s) {
+                if (extended ? containsHardManualKeyword(s) : containsManualKeyword(s)) return null;
+            }
         }
         String raw = item.toString();
         if (raw == null) return null;

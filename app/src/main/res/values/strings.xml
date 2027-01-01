@@ -209,7 +209,7 @@
     <string name="gs_auto_approve_level_label">Active Level</string>
     <string name="gs_auto_approve_off">Off</string>
     <string name="gs_auto_approve_hint">Approves eligible site access and network requests; payments, credentials, and commands stay manual.</string>
-    <string name="gs_auto_approve_help_msg">• L0 (Off): No general auto-approval. Authorized network groups work separately.\n• L1 (Active Tab): Approves only the current account; pauses on switch/background.\n• L2 (Multi-Account): Loaded accounts keep approving while the app is in foreground.\n• L3 (Background RPC): Runs a foreground service over the native encrypted protocol so one-time site access continues when pages close or evict (supports per-account proxies); falls back to web mode if unsupported.\n\nPayments, checkout, credentials, commands, and input requests always require manual approval.</string>
+    <string name="gs_auto_approve_help_msg">• L0 (Off): No general auto-approval. Authorized network groups work separately.\n• L1 (Active Tab): Approves only the current account; pauses on switch/background.\n• L2 (Multi-Account): Loaded accounts keep approving while the app is in foreground.\n• L3 (Background RPC): Runs a foreground service over the native encrypted protocol so one-time site access continues when pages close or evict (supports per-account proxies); falls back to web mode if unsupported.\n\n• Extended Auto-Approve (off by default): When enabled, also grants one-time (allow_once) approval for binary prompts that require no user input, including external media uploads, shell commands, and login/credential pre-approvals. Payments, checkout, account deletion, destructive commands, OTPs, and input prompts always stay manual.</string>
     <string name="gs_auto_approve_l0">L0 · Off (Default)\nNo general auto-approval</string>
     <string name="gs_auto_approve_l1">L1 · Active Tab (Recommended)\nPauses on switch or background</string>
     <string name="gs_auto_approve_l2">L2 · Multi-Account Sync\nOther tabs keep approving in foreground</string>
@@ -254,6 +254,13 @@
     <string name="gs_auto_approve_confirm_title">Enable Auto-Approve Assistant</string>
     <string name="gs_auto_approve_confirm_msg">About to enable L%1$d · %2$s.\n\nThe app will approve site access and network requests through each eligible Muse connection, preferring Always Allow when offered. Older pages may use automatic button clicks. You can lower the level or turn it off in Global Settings.</string>
     <string name="gs_auto_approve_confirm_ok">Enable</string>
+    <string name="gs_auto_approve_ext_title">Extended Auto-Approve (Media / Shell / Login)</string>
+    <string name="gs_auto_approve_ext_sub_off">Off by default · site access &amp; network egress only</string>
+    <string name="gs_auto_approve_ext_sub_on">On · one-time allow_once for non-interactive media, shell &amp; credential prompts</string>
+    <string name="gs_auto_approve_ext_confirm_title">Enable Extended Auto-Approve</string>
+    <string name="gs_auto_approve_ext_confirm_msg">In addition to site access and network requests, the app will grant one-time (allow_once) approval to binary prompts requiring no user input:\n• External media / file uploads\n• Shell commands\n• Login &amp; credential pre-approvals\n\nStill strictly blocked for manual review:\n• Payments, checkout, billing, cards &amp; purchases\n• Account deletion, password reset &amp; destructive commands\n• OTPs and any prompt requiring user input or selection\n\nEnable now?</string>
+    <string name="toast_auto_approve_ext_on">Extended auto-approve enabled (allow_once only)</string>
+    <string name="toast_auto_approve_ext_off">Extended auto-approve disabled</string>
     <string name="gs_task_board_title">Task Board (Cross-Account)</string>
     <string name="gs_task_board_sub_on">Aggregates running, review, and finished tasks</string>
     <string name="gs_task_board_sub_off">Panel hidden (history and alerts stay independent)</string>

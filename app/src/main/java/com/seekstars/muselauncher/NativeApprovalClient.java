@@ -8,6 +8,7 @@ import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongPredicate;
 import java.util.function.LongSupplier;
@@ -50,6 +51,7 @@ final class NativeApprovalClient {
     private final Map<Long, Claims> claims = new HashMap<>();
     private final Set<Long> authorizationRequired = new LinkedHashSet<>();
     private Runnable wakeup;
+    private BooleanSupplier extendedPolicy = () -> false;
     private long nextStart;
 
     private record Claims(String target, Set<String> ids) {}
@@ -86,6 +88,11 @@ final class NativeApprovalClient {
 
     /** Post a reschedule on the service looper; do not reenter the scheduler. */
     void setWakeup(Runnable wakeup) { this.wakeup = wakeup; }
+
+    /** Controls whether non-financial, non-interactive extended actions are eligible for allow_once. */
+    void setExtendedPolicy(BooleanSupplier extendedPolicy) {
+        this.extendedPolicy = extendedPolicy != null ? extendedPolicy : () -> false;
+    }
 
     private void changed() {
         if (wakeup != null) wakeup.run();
@@ -241,6 +248,18 @@ final class NativeApprovalClient {
         }
     }
 
+    /** Trigger an immediate re-poll on idle detached owners (e.g. after policy toggle). */
+    void refreshNow() {
+        boolean any = false;
+        for (Owner owner : owners.values()) {
+            if (owner.detached && owner.deadline == 0 && owner.retryAt == 0) {
+                owner.lastRead = -1;
+                any = true;
+            }
+        }
+        if (any) changed();
+    }
+
     private void disconnect(Owner owner, boolean backoff) {
         Channel old = owner.channel;
         owner.channel = null;
@@ -379,9 +398,10 @@ final class NativeApprovalClient {
             Set<String> held = claims.get(owner.id).ids;
             held.retainAll(pending.keySet());
             // One write per complete read; a later tick must confirm what is still pending.
+            boolean extended = extendedPolicy.getAsBoolean();
             for (var row : pending.entrySet()) {
                 if (held.contains(row.getKey())) continue;
-                JSONObject payload = NativeApprovalPolicy.decision(row.getValue());
+                JSONObject payload = NativeApprovalPolicy.decision(row.getValue(), extended);
                 if (payload == null) {
                     MuseL3Log.i("client-skip acct=" + owner.id + " id=" + MuseL3Log.shortHash(row.getKey())
                             + " type=" + row.getValue().optString("approval_type", "?"));

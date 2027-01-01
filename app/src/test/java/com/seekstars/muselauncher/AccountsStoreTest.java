@@ -433,4 +433,20 @@ public class AccountsStoreTest {
         assertTrue(s3.isFavoritesEnabled());
         assertTrue(s3.isTemplatesEnabled());
     }
+
+    /** 扩展自动审批默认关闭，开启/关闭持久化且独立于档位 */
+    @Test
+    public void autoApproveExtended_defaultsOffAndPersists() {
+        FakeKv kv = new FakeKv();
+        AccountsStore s1 = new AccountsStore(kv);
+        assertFalse(s1.isAutoApproveExtendedEnabled());
+
+        s1.setAutoApproveExtendedEnabled(true);
+        AccountsStore s2 = new AccountsStore(kv);
+        assertTrue(s2.isAutoApproveExtendedEnabled());
+
+        s2.setAutoApproveExtendedEnabled(false);
+        AccountsStore s3 = new AccountsStore(kv);
+        assertFalse(s3.isAutoApproveExtendedEnabled());
+    }
 }
